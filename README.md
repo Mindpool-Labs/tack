@@ -18,13 +18,15 @@ prediction formats are draft internal contracts. Packages are not published.
 5. Integrate with Bowline in observation mode before considering placement effects.
 
 The current scope is English text and JSON state. The proposed initial model-input
-budget is 2,048 tokens including questions and options; it is not implemented or
-validated yet. No GA accuracy, latency, language, or hardware claim is made.
+budget is 2,048 input tokens per independently prepared question, including the
+state, options, chat wrappers, and assistant prefix. Over-budget inputs fail without
+truncation. Answer tokens need a separate context budget before inference. No GA accuracy, latency, language, or hardware claim is made.
 
 ## Build and check
 
 Rust 1.95 or later; Python 3.10 or later for the data tools. The Python tools use
-only the standard library. Rust dependencies must be available before an offline
+only the standard library, except the optional tokenizer reference check below.
+Rust dependencies must be available before an offline
 build. Run from the repository root:
 
 ```sh
@@ -169,19 +171,19 @@ There is no public API server in this iteration.
 ## Model candidates and pilot acceptance
 
 This is a source review, not a measured ranking. No candidate is selected and no
-weights are downloaded. Model metadata is now pinned for the first compatibility
-step. The shortlist was checked on 2026-10-12:
+candidate has measured decision results. Model assets and runtime versions are
+pinned for compatibility checks. The shortlist was checked on 2026-10-12:
 
 | Candidate | Licence and size | Rust path | Main check still needed |
 | --- | --- | --- | --- |
-| [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) | [Apache-2.0](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/LICENSE); 0.6B class | Candle has a [Qwen3 implementation](https://github.com/huggingface/candle/blob/main/candle-transformers/src/models/qwen3.rs) | Pin weights and tokenizer; disable thinking; check probability and tokenizer parity |
-| [SmolLM2-360M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct) | Apache-2.0; 360M class | Its [config uses Llama](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct/blob/main/config.json); Candle has a [Llama implementation](https://github.com/huggingface/candle/blob/main/candle-transformers/src/models/llama.rs) | Exact checkpoint compatibility is inferred, not tested; check config and tokenizer parity |
+| [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) | [Apache-2.0](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/LICENSE); 0.6B class | Candle has a [Qwen3 implementation](https://github.com/huggingface/candle/blob/main/candle-transformers/src/models/qwen3.rs) | Tokenizer parity and CPU tensor loading pass; check forward and probability parity |
+| [SmolLM2-360M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct) | Apache-2.0; 360M class | Its [config uses Llama](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct/blob/main/config.json); Candle has a [Llama implementation](https://github.com/huggingface/candle/blob/main/candle-transformers/src/models/llama.rs) | Tokenizer parity and CPU tensor loading pass; check forward and probability parity |
 
 SmolLM2 is the smaller memory candidate; Qwen3 is the larger comparison candidate.
 Parameter count alone does not show speed or decision quality.
 [Candle](https://github.com/huggingface/candle) is a possible Rust runtime with CPU
-and CUDA support. Apple Silicon support and exact model loading must pass local
-checks before runtime selection. Linux CPU and NVIDIA checks will follow later.
+and CUDA support. Apple Silicon support and performance still need local
+checks before runtime selection. CPU tensor loading passes for both pinned checkpoints. Linux CPU and NVIDIA checks will follow later.
 Pin model, tokenizer, runtime revisions, file hashes, and licences before a trial.
 Offline inference must load only local files and make no network requests.
 
@@ -227,34 +229,78 @@ limit, and stop control before it starts.
 hashes for both candidates. The model cards record the declared Apache-2.0 licence.
 Qwen also supplies a separate licence file. SmolLM2's pinned repository has no
 separate licence file; its model card is the licence evidence. The weight hashes
-come from upstream file metadata; no weights have been downloaded or checked yet.
+come from upstream file metadata and were checked against local downloads.
 
-The current step fetches only model cards, configuration, and tokenizer files.
-It does not execute model code, load weights, compare token IDs, or run inference.
-The Rust runtime is still a candidate and has not been pinned or built yet.
+The metadata and weight fetch commands are separate network actions. Existing files
+are checked and never overwritten. All runtime commands read local files only.
 
 ```sh
-# Explicit network step. Existing files are checked and never overwritten.
 python3 tools/model_assets.py fetch-metadata qwen3-0.6b data/models
 python3 tools/model_assets.py fetch-metadata smollm2-360m-instruct data/models
-
-# Offline check. No download or network fallback.
-python3 tools/model_assets.py verify qwen3-0.6b data/models
-python3 tools/model_assets.py verify smollm2-360m-instruct data/models
+python3 tools/model_assets.py fetch-weights qwen3-0.6b data/models
+python3 tools/model_assets.py fetch-weights smollm2-360m-instruct data/models
+python3 tools/model_assets.py verify qwen3-0.6b data/models --require-weights
+python3 tools/model_assets.py verify smollm2-360m-instruct data/models --require-weights
 ```
 
 Files live under `DIRECTORY/MODEL_KEY/COMMIT_HASH/`. The tool rejects mutable
 revisions, unsupported paths, duplicate manifest keys, symlink files or model
-directories, missing metadata, and size or checksum mismatches. It checks
-`model_type`, vocabulary size, and layer count in the pinned configuration.
-Verified hashes identify the files; they do not prove compatibility or quality.
-`verify --require-weights` also requires the pinned weight file, but cannot fetch it.
-A failed download is not published as a model file. Local metadata stays in
-ignored `data/`; only the manifest, tool, and tests belong in Git.
+directories, missing metadata, and size or checksum mismatches. Weight downloads
+are streamed to temporary files and published only after size and hash checks.
+A failed download leaves no partial model file. Assets stay in ignored `data/`.
 
-The next gate is to pin a Rust runtime, load both tokenizers, compare token IDs
-with Python, and check local weight loading. Model selection must then use only
-development cases. The final test data remains reserved.
+## Local Rust compatibility checks
+
+The runtime pins tokenizers 0.23.2 and optional Candle 0.11.0. `prepare` validates
+one draft request, then creates one prompt per question with the full state and
+that question. It preserves caller label IDs, descriptions, option order, and score
+values. Its fixed format is `tack-single-question-json-label-v1`. Literal angle
+brackets in caller content use JSON Unicode escapes, so caller chat markers remain
+data. This encoding does not guarantee that a model will follow its instructions.
+Qwen3 thinking is disabled. Preparation checks all questions before it prints output.
+
+The provisional answer format is a JSON string containing exactly one supplied
+label ID, followed by the model end-of-turn token. Future probability scoring must
+score the complete answer sequence, including multi-token IDs and the end marker.
+First-token scores cannot distinguish all caller IDs. No scoring is implemented yet.
+
+```sh
+cargo build -p tack --offline
+# REQUEST is a JSON file with the draft Request contract.
+target/debug/tack prepare data/models qwen3-0.6b REQUEST
+
+# Install reference dependencies once, then run with local assets only.
+python3 -m venv .venv
+.venv/bin/pip install -r tools/requirements-tokenizer.txt
+.venv/bin/python tools/check_tokenizer_parity.py target/debug/tack data/models
+
+# Optional CPU checkpoint constructor check. No forward pass or generation.
+cargo build -p tack --features checkpoint --offline
+target/debug/tack check-checkpoint data/models qwen3-0.6b
+target/debug/tack check-checkpoint data/models smollm2-360m-instruct
+```
+
+For each candidate, 12 question fixtures have identical rendered prompt bytes and
+token IDs against Python tokenizers and the pinned upstream Jinja chat template.
+Fixtures cover Unicode, JSON escapes, caller IDs, score values, option order, and
+literal chat markers. Real 2,048-token inputs pass; 2,049-token inputs fail. Rust
+and Python use the same Hugging Face tokenizer core, so this checks integration
+parity, rather than an independent tokenization algorithm.
+
+`prepare` limits request files to 128 KiB and rejects duplicate decoded JSON keys.
+It verifies all pinned metadata before use. Its output binds token IDs to the
+model revision, tokenizer hash, tokenizer-config hash, and prompt hash. The
+`template_sha256` field hashes the whole pinned tokenizer configuration file.
+
+The optional checkpoint check verifies weight bytes, then constructs all expected
+model parameter tensors on CPU in f32 with Candle. Both candidates pass on the
+local Apple Silicon machine. This is a tensor loading check; it does not test a
+forward pass, probabilities, speed, or decision quality. The default build does
+not include Candle. No runtime command downloads assets or executes upstream code.
+
+The next gate is a forward and full-label probability comparison with Python on
+fixed local fixtures. Model selection must then use only development cases. The
+final test data remains reserved. Linux CPU and NVIDIA checks remain pending.
 
 ## Release boundary
 

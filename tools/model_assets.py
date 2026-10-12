@@ -1,4 +1,4 @@
-"""Fetch pinned model metadata explicitly; verify local files without network access."""
+"""Fetch pinned model assets explicitly; verify local files without network access."""
 
 import argparse
 import hashlib
@@ -152,19 +152,54 @@ def fetch_metadata(manifest, key, root):
     return verify_model(manifest, key, root)
 
 
+def fetch_weights(manifest, key, root):
+    """Explicit network action after metadata verification; never overwrite files."""
+    summary = verify_model(manifest, key, root)
+    if summary["weights_present"]:
+        return summary
+    model, folder = model_directory(manifest, key, root)
+    name = "model.safetensors"
+    pin = model["files"][name]
+    url = f"https://huggingface.co/{model['repository']}/resolve/{model['revision']}/{name}"
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=folder, prefix=".download-", delete=False) as stream:
+            temporary = Path(stream.name)
+            size = 0
+            checksum = hashlib.sha256()
+            with urllib.request.urlopen(url, timeout=30) as response:
+                while True:
+                    chunk = response.read(min(1_048_576, pin["size"] - size + 1))
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    require(size <= pin["size"], "download size mismatch: model.safetensors")
+                    checksum.update(chunk)
+                    stream.write(chunk)
+            require(size == pin["size"], "download size mismatch: model.safetensors")
+            require(checksum.hexdigest() == pin["sha256"], "download checksum mismatch: model.safetensors")
+        os.link(temporary, folder / name)
+    finally:
+        if temporary is not None:
+            temporary.unlink()
+    return verify_model(manifest, key, root, require_weights=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("fetch-metadata", "verify"))
+    parser.add_argument("command", choices=("fetch-metadata", "fetch-weights", "verify"))
     parser.add_argument("model")
     parser.add_argument("directory", type=Path)
     parser.add_argument("--manifest", type=Path, default=MANIFEST)
     parser.add_argument("--require-weights", action="store_true")
     args = parser.parse_args()
-    if args.command == "fetch-metadata" and args.require_weights:
-        parser.error("fetch-metadata never downloads weights; --require-weights is for verify")
+    if args.command != "verify" and args.require_weights:
+        parser.error("--require-weights is for verify")
     manifest = load_manifest(args.manifest)
     if args.command == "fetch-metadata":
         summary = fetch_metadata(manifest, args.model, args.directory)
+    elif args.command == "fetch-weights":
+        summary = fetch_weights(manifest, args.model, args.directory)
     else:
         summary = verify_model(manifest, args.model, args.directory, args.require_weights)
     print(json.dumps(summary, indent=2, sort_keys=True))
