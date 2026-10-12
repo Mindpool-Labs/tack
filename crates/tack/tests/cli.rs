@@ -164,3 +164,24 @@ fn report_binds_input_bytes_and_structured_records() {
         serde_json::Value::Null
     );
 }
+
+#[test]
+fn prepare_rejects_duplicate_and_oversized_requests_before_loading_assets() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("request.json");
+    for content in [
+        r#"{"version":1,"state":{"x":1,"x":2},"questions":{}}"#.to_string(),
+        "x".repeat(131_073),
+    ] {
+        std::fs::write(&path, content).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_tack"))
+            .args(["prepare", "missing-assets", "qwen3-0.6b"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("invalid request JSON") || error.contains("128 KiB"));
+    }
+}
