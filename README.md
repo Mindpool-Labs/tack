@@ -168,8 +168,10 @@ hash is still present. Library evaluation has no input-file hashes.
 
 Use `tack_core::parse_json` for text input. It rejects duplicate decoded object keys
 at every depth, including keys written with JSON escapes. The CLI uses this parser
-for both files. Direct `serde_json` deserialization of draft types does not provide
-this guarantee. CLI limits remain 1 MiB per line, 128 MiB per file, and 50,000 records.
+for both files. JSON float parsing also preserves serialized f64 values exactly,
+so reading generated predictions again retains their values and record digest.
+Direct `serde_json` deserialization of draft types does not reject duplicate keys.
+CLI limits remain 1 MiB per line, 128 MiB per file, and 50,000 records.
 There is no public API server in this iteration.
 
 ## Model candidates and pilot acceptance
@@ -449,6 +451,32 @@ Outputs use `calibrated: false` and `abstained: false`. Confidence thresholds ha
 not been fitted. Public and synthetic metrics remain separate.
 Progress counts go to stderr after each ten cases and at completion. They do not
 include request content or partial predictions.
+
+Check a complete scoring result against the fixed pilot gates without running
+inference again. The checker reads scoring JSON from stdin. For a new run:
+
+```sh
+cargo build -p tack --offline
+RAYON_NUM_THREADS=4 target/release/tack score-development data/models MODEL data/cases-development.jsonl | \
+  python3 tools/check_development_gates.py target/debug/tack data/cases-development.jsonl
+```
+
+Use the current evaluator build with exact JSON float round trips. The checker
+validates an immutable copy of the full dataset, then evaluates only development
+predictions. It verifies case IDs and order, reported model identities against
+the pins, dataset bytes, record digests, metrics, and the uniform baseline. It
+requires diagnostics for each synthetic mode and applies the existing quality
+limits without rounding or changing them. Identity fields do not attest that an
+external caller ran a particular model. Temporary input files are removed; no
+report file is created. Results go to stdout. Exit 0 means all pilot gates pass;
+exit 2 means valid evidence fails a quality gate; exit 1 means invalid evidence
+or a failed check. Neither a passing checker fixture nor parity selects a model.
+
+Run the checker integration tests with an explicitly built evaluator:
+
+```sh
+TACK_TEST_BINARY=target/debug/tack python3 -m unittest discover -s tools/tests -v
+```
 
 Check prefix-cache isolation for the default GEMM build against the original
 per-label prefill path and Python reference, including a 77-label authored fixture:
