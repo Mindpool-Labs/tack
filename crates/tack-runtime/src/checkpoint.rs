@@ -7,7 +7,13 @@ use candle_nn::VarBuilder;
 use candle_transformers::models::{llama, qwen3};
 use serde::Serialize;
 use std::collections::BTreeSet;
-use tack_core::{Request, ValidationError};
+use tack_core::{validate_dataset, Case, Request, Split, ValidationError};
+
+const CPU_BACKEND: &str = if cfg!(feature = "accelerate") {
+    "apple-accelerate"
+} else {
+    "candle-gemm"
+};
 
 #[derive(Debug, Serialize)]
 pub struct CheckpointSummary {
@@ -16,6 +22,7 @@ pub struct CheckpointSummary {
     pub runtime: &'static str,
     pub device: &'static str,
     pub precision: &'static str,
+    pub cpu_backend: &'static str,
     pub checkpoint_loaded: bool,
     pub forward_tested: bool,
 }
@@ -26,8 +33,10 @@ pub struct ScoredBatch {
     pub runtime: &'static str,
     pub device: &'static str,
     pub precision: &'static str,
+    pub cpu_backend: &'static str,
     pub weights_sha256: String,
     pub calibrated: bool,
+    pub prefix_cache_reused: bool,
     pub inputs: Vec<ScoredRequest>,
 }
 #[derive(Debug, Serialize)]
@@ -52,7 +61,9 @@ pub struct LabelScore {
     pub probability: f64,
 }
 
-// Models keep different cache types; each label starts from an empty cache.
+// Pinned Qwen ConcatKvCache and Llama Cache append by allocating new tensors.
+// Clones share immutable weights/prefix tensors; each branch replaces its own cache.
+#[derive(Clone)]
 enum Model {
     Qwen(Box<qwen3::ModelForCausalLM>),
     Llama(Box<llama::Llama>, Box<llama::Cache>, Box<llama::Cache>),
@@ -128,6 +139,7 @@ impl LocalTokenizer {
             device: "cpu",
             precision: "f32",
             checkpoint_loaded: true,
+            cpu_backend: CPU_BACKEND,
             forward_tested: false,
         })
     }
@@ -135,6 +147,18 @@ impl LocalTokenizer {
     fn scoring_inputs(&self, requests: &[Request]) -> Result<Vec<ScoredRequest>, ValidationError> {
         if requests.is_empty() || requests.len() > 16 {
             return Err(error("forward check needs 1..16 requests"));
+        }
+        self.admit_scoring_inputs(requests, 16, 64)
+    }
+
+    fn admit_scoring_inputs(
+        &self,
+        requests: &[Request],
+        max_requests: usize,
+        max_answers: usize,
+    ) -> Result<Vec<ScoredRequest>, ValidationError> {
+        if requests.is_empty() || requests.len() > max_requests {
+            return Err(error("scoring request count exceeds its limit"));
         }
         let config = checked_file(&self.folder, "config.json", &self.pin.files["config.json"])?;
         let config: serde_json::Value =
@@ -161,6 +185,7 @@ impl LocalTokenizer {
         }
         let mut result = Vec::new();
         let mut answers = 0;
+        let mut token_work = 0usize;
         for request in requests {
             let prepared = self.prepare(request)?;
             let mut questions = Vec::new();
@@ -169,8 +194,10 @@ impl LocalTokenizer {
                 let mut unique = BTreeSet::new();
                 for id in request.questions[&input.question_id].labels() {
                     answers += 1;
-                    if answers > 64 {
-                        return Err(error("forward check supports at most 64 answer sequences"));
+                    if answers > max_answers {
+                        return Err(error(format!(
+                            "scoring supports at most {max_answers} answer sequences"
+                        )));
                     }
                     let text = answer_text(id)?;
                     let encoding = self
@@ -185,6 +212,11 @@ impl LocalTokenizer {
                     }
                     ids.push(end);
                     validate_sequence_budget(input.token_count, ids.len(), context)?;
+                    // Conservative work bound includes one full prefix per label.
+                    token_work += input.token_count + ids.len();
+                    if token_work > 100_000_000 {
+                        return Err(error("scoring exceeds the 100 million token-work limit"));
+                    }
                     if !unique.insert(ids.clone()) {
                         return Err(error(
                             "distinct labels have identical answer token sequences",
@@ -217,13 +249,67 @@ impl LocalTokenizer {
     /// Diagnostic distribution over complete supplied answer sequences, not calibrated confidence.
     pub fn check_forward(&self, requests: &[Request]) -> Result<ScoredBatch, ValidationError> {
         // Admission of the whole batch precedes weight loading or forward execution.
-        let mut inputs = self.scoring_inputs(requests)?;
+        let inputs = self.scoring_inputs(requests)?;
+        self.score_inputs(inputs, false, false)
+    }
+
+    /// Diagnostic for prefix-cache parity; the reference command remains unchanged.
+    pub fn check_forward_cached(
+        &self,
+        requests: &[Request],
+    ) -> Result<ScoredBatch, ValidationError> {
+        let inputs = self.admit_scoring_inputs(requests, 16, 128)?;
+        self.score_inputs(inputs, true, false)
+    }
+
+    /// Scores every development case after validating split isolation for the full dataset.
+    /// No training, calibration, or test request reaches token preparation or inference.
+    pub fn score_development(&self, cases: &[Case]) -> Result<ScoredBatch, ValidationError> {
+        let inputs = self.admit_development(cases)?;
+        self.score_inputs(inputs, true, true)
+    }
+
+    fn admit_development(&self, cases: &[Case]) -> Result<Vec<ScoredRequest>, ValidationError> {
+        validate_dataset(cases)?;
+        let requests: Vec<_> = cases
+            .iter()
+            .filter(|case| case.split == Split::Development)
+            .map(|case| case.request.clone())
+            .collect();
+        self.admit_scoring_inputs(&requests, 1_000, 50_000)
+    }
+
+    fn score_inputs(
+        &self,
+        mut inputs: Vec<ScoredRequest>,
+        reuse_prefix: bool,
+        progress: bool,
+    ) -> Result<ScoredBatch, ValidationError> {
+        let total = inputs.len();
+        if progress {
+            eprintln!(
+                "tack: loading {} for {total} development cases ({CPU_BACKEND})",
+                self.key
+            );
+        }
         let mut model = self.load_checkpoint()?;
-        for input in &mut inputs {
+        for (case_index, input) in inputs.iter_mut().enumerate() {
             for (prepared, question) in input.prepared.questions.iter().zip(&mut input.questions) {
-                for label in &mut question.labels {
+                let prefix = if reuse_prefix {
                     model.reset();
-                    let mut logits = model.forward(&prepared.token_ids, 0)?;
+                    let logits = model.forward(&prepared.token_ids, 0)?;
+                    Some((model.clone(), logits))
+                } else {
+                    None
+                };
+                for label in &mut question.labels {
+                    let mut logits = if let Some((snapshot, logits)) = &prefix {
+                        model = snapshot.clone();
+                        logits.clone()
+                    } else {
+                        model.reset();
+                        model.forward(&prepared.token_ids, 0)?
+                    };
                     for (index, target) in label.token_ids.iter().enumerate() {
                         let lp = token_log_probability(&logits, *target)?;
                         label.target_logits.push(logits[*target as usize]);
@@ -252,6 +338,13 @@ impl LocalTokenizer {
                 }
                 question.top_label = question.labels[top].label_id.clone();
             }
+            if progress && ((case_index + 1) % 10 == 0 || case_index + 1 == total) {
+                eprintln!(
+                    "tack: {} development cases complete: {}/{total}",
+                    self.key,
+                    case_index + 1
+                );
+            }
         }
         Ok(ScoredBatch {
             format: SCORE_FORMAT,
@@ -260,6 +353,8 @@ impl LocalTokenizer {
             precision: "f32",
             weights_sha256: self.pin.files["model.safetensors"].sha256.clone(),
             calibrated: false,
+            cpu_backend: CPU_BACKEND,
+            prefix_cache_reused: reuse_prefix,
             inputs,
         })
     }
@@ -282,6 +377,7 @@ mod tests {
             let mut vocab = vec![("[UNK]".into(), 0), ("<|im_end|>".into(), 1)];
             if distinguish {
                 vocab.extend([("\"no\"".into(), 2), ("\"yes\"".into(), 3)]);
+                vocab.extend((0..77).map(|i| (format!("\"label{i}\""), i + 4)));
             }
             let model = WordLevel::builder()
                 .vocab(vocab.into_iter().collect())
@@ -350,6 +446,83 @@ mod tests {
             .0
             .contains("budgets"));
         let local = build(8192, true);
+        let wide: Request = serde_json::from_value(serde_json::json!({
+            "version": 1, "state": "state", "questions": {"q": {
+                "type": "choice", "instructions": "Choose a label", "options":
+                (0..77).map(|i| serde_json::json!({"id": format!("label{i}"), "description": format!("Label {i}")})).collect::<Vec<_>>()
+            }}
+        })).unwrap();
+        assert!(local.scoring_inputs(std::slice::from_ref(&wide)).is_err());
+        let admitted = local
+            .admit_scoring_inputs(std::slice::from_ref(&wide), 1_000, 50_000)
+            .unwrap();
+        assert_eq!(admitted[0].questions[0].labels.len(), 77);
+        let case = |id: &str, split, mut request: Request| {
+            request.state = serde_json::json!(id);
+            Case {
+                id: id.into(),
+                family: id.into(),
+                split,
+                source: tack_core::Provenance {
+                    kind: tack_core::SourceKind::Synthetic,
+                    dataset: "fixture".into(),
+                    revision: "fixture".into(),
+                    license: "Apache-2.0".into(),
+                    url: "fixture".into(),
+                },
+                targets: request
+                    .questions
+                    .iter()
+                    .map(|(id, q)| {
+                        (
+                            id.clone(),
+                            q.labels()
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, label)| (label.into(), f64::from(i == 0)))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+                request,
+                diagnostic: None,
+            }
+        };
+        // Non-development labels collide under the fixture tokenizer. Their inclusion
+        // in scoring would fail, although their dataset contracts are valid.
+        let mut excluded = wide.clone();
+        if let tack_core::Question::Choice { options, .. } =
+            &mut excluded.questions.get_mut("q").unwrap()
+        {
+            for option in options {
+                option.id = format!("unencoded-{}", option.id);
+            }
+        }
+        let cases = vec![
+            case("dev", Split::Development, wide),
+            case("test", Split::Test, excluded.clone()),
+            case("cal", Split::Calibration, excluded.clone()),
+            case("train", Split::Train, excluded),
+        ];
+        let selected = local.admit_development(&cases).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].questions[0].labels.len(), 77);
+        assert!(local.admit_development(&cases[1..]).is_err());
+        assert!(local
+            .admit_scoring_inputs(&vec![request.clone(); 1_001], 1_000, 50_000)
+            .is_err());
+        assert!(local
+            .admit_scoring_inputs(&[cases[0].request.clone()], 1_000, 76)
+            .unwrap_err()
+            .0
+            .contains("at most 76"));
+        let mut invalid_development = cases.clone();
+        invalid_development[1].split = Split::Development;
+        assert!(local
+            .score_development(&invalid_development)
+            .unwrap_err()
+            .0
+            .contains("identical answer"));
         let mut many = request.clone();
         many.questions = (0..32)
             .map(|i| (format!("q{i}"), request.questions["q"].clone()))

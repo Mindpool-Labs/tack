@@ -17,6 +17,9 @@ prediction formats are draft internal contracts. Packages are not published.
 3. Train in Python; check prediction parity with the Rust runtime.
 4. Measure Apple Silicon, Linux CPU, and NVIDIA performance and offline operation.
 5. Integrate with Bowline in observation mode before considering placement effects.
+6. After all implementation and verification work is complete, preserve needed
+   ignored data and model files, remove integrated linked worktrees, and delete
+   integrated local feature branches. Retain `dev` and `main`.
 
 The current scope is English text and JSON state. The proposed initial model-input
 budget is 2,048 input tokens per independently prepared question, including the
@@ -390,6 +393,8 @@ The longest public prompt has 1,221 tokens for Qwen3 and 1,482 for SmolLM2, belo
 the 2,048-token input limit. The longest public answer, including its end token,
 has 12 and 20 tokens respectively, below the 256-token answer limit.
 These are input checks, not quality or confidence results.
+Authored boundary requests also pass at exactly 2,048 tokens and fail at 2,049
+for both pinned tokenizers. Rejected requests produce no partial stdout.
 
 The current `check-forward` diagnostic accepts at most 64 answer sequences per
 batch. All 611 BANKING77 development requests contain 77 labels, so they cannot
@@ -397,12 +402,75 @@ use that command. The report's `ready_for_check_forward` field describes each
 request's input shape; it does not check weight availability or admit the entire
 dataset as one batch.
 
-The next gate is a development-only scoring runner that supports all 77 labels,
-reuses loaded weights, and verifies scores against the fixed parity checks. Model
-comparison then uses the existing acceptance measures, with public and synthetic
-results separate. Final test cases remain reserved. Calibration, training if needed,
-confidence controls, runtime packaging, and hardware checks follow later. Linux CPU
-and NVIDIA checks remain pending.
+The development scoring runner supports all 77 labels and loads weights once:
+
+```sh
+target/release/tack score-development data/models MODEL data/cases-development.jsonl
+```
+
+Build with `--features checkpoint`. The command validates the full dataset, selects
+only development cases, and admits all selected inputs before loading weights.
+Limits are 1,000 selected cases, 50,000 answer sequences, and 100 million estimated
+tokens of work (each label's prompt plus complete answer). Existing per-request,
+input, answer, and model context limits also apply. Any failure rejects the run;
+no case or label is dropped. The CPU f32 path uses one prompt prefill per question
+and restores a separate cache branch for each label.
+
+The default checkpoint build uses Candle's GEMM backend. On macOS, the optional
+`accelerate` feature uses Apple's local Accelerate framework. The build dependency
+`accelerate-src` is pinned to 0.3.2. After downloading that dependency once, builds
+and inference can run offline. The feature requires an Apple target; portable CPU
+builds use `checkpoint`. Outputs identify the chosen `cpu_backend`.
+
+```sh
+cargo build -p tack --release --features checkpoint --offline
+cp target/release/tack target/release/tack-baseline
+cargo build -p tack --release --features accelerate --offline
+.venv/bin/python -O tools/check_forward_parity.py target/release/tack data/models \
+  --cached --wide-labels --cpu-backend apple-accelerate \
+  --baseline-binary target/release/tack-baseline
+```
+
+Both Accelerate candidates pass the same numerical gates against the unchanged
+Rust build and Python reference, with matching tokens and top labels. The cached
+path also exactly matches per-label prefill on the original fixtures. On the local
+Apple M5 Pro (18 CPU cores, 48 GiB memory), one public development case with all
+77 labels takes 17.68 seconds for SmolLM2 and 19.41 seconds for Qwen3 using
+Accelerate, including loading. The matching GEMM runs take 34.65 and 36.01 seconds.
+These single-case timings support run planning; they do not establish median or
+p95 product latency. The runs set `RAYON_NUM_THREADS=4` and leave Accelerate's thread
+limit at its default. A limit of one did not improve this sample's run time.
+
+Output goes to stdout after the entire run succeeds. It contains model, tokenizer,
+template, runtime, precision, and scoring identities; development predictions;
+metrics and paired diagnostics; a uniform comparison; and digests of the full
+dataset bytes, selected development records, and generated predictions.
+Outputs use `calibrated: false` and `abstained: false`. Confidence thresholds have
+not been fitted. Public and synthetic metrics remain separate.
+Progress counts go to stderr after each ten cases and at completion. They do not
+include request content or partial predictions.
+
+Check prefix-cache isolation for the default GEMM build against the original
+per-label prefill path and Python reference, including a 77-label authored fixture:
+
+```sh
+cargo build -p tack --release --features checkpoint --offline
+.venv/bin/python -O tools/check_forward_parity.py target/release/tack data/models \
+  --cached --wide-labels
+```
+
+The original `check-forward` limits remain in place. The separate
+`check-forward-cached` diagnostic allows 16 requests and 128 answer sequences.
+Both GEMM models pass the seven-question cached fixture set, including all 77 labels.
+Cached scores exactly match the original Rust scores on the six original questions.
+Against Python, maximum probability differences are 0.00001062 for Qwen3 and
+0.00000523 for SmolLM2; selected-logit and token-log-probability differences remain
+below the fixed 0.001 gates. Top labels match and repeated requests have equal scores.
+Neither diagnostic selects a model. Full development comparison is the next gate;
+its results are pending. Final test cases remain reserved. Calibration, training if
+needed, confidence controls, runtime packaging, and hardware checks follow later.
+Linux CPU and NVIDIA checks remain pending. Final worktree and local-branch cleanup
+is the last task, after needed local data is preserved.
 
 ## Release boundary
 
