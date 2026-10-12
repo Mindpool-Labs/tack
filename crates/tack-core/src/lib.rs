@@ -1,0 +1,36 @@
+//! Draft decision contracts and evaluation data checks. No inference backend yet.
+
+mod contract;
+mod dataset;
+mod evaluation;
+mod json;
+
+pub use contract::{ChoiceOption, Question, Request, ScoreLevel};
+pub use dataset::{
+    validate_dataset, Case, DatasetSummary, DiagnosticKind, DiagnosticPair, Provenance, SourceKind,
+    Split,
+};
+pub use evaluation::{
+    evaluate, Answer, EvaluationDigests, EvaluationReport, InputDigests, Metrics, PairMetrics,
+    Prediction,
+};
+pub use json::parse_json;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ValidationError(pub String);
+
+pub(crate) fn require(condition: bool, message: &str) -> Result<(), ValidationError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(ValidationError(message.into()))
+    }
+}
+
+pub(crate) fn nonempty(value: &str, field: &str) -> Result<(), ValidationError> {
+    require(
+        !value.trim().is_empty(),
+        &format!("{field} must not be empty"),
+    )
+}
