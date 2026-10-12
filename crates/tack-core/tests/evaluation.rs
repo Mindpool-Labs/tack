@@ -21,6 +21,35 @@ fn prediction(high: f64, abstained: bool) -> Prediction {
 }
 
 #[test]
+fn serialized_predictions_preserve_values_and_digests_when_read_again() {
+    let mut seed = 7u64;
+    for _ in 0..128 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let high = (seed >> 11) as f64 / ((1u64 << 53) as f64);
+        let original = vec![prediction(high, false)];
+        let text = serde_json::to_string(&original).unwrap();
+        let read_back: Vec<Prediction> = tack_core::parse_json(&text).unwrap();
+        for label in ["low", "high"] {
+            assert_eq!(
+                original[0].answers["urgency"].probabilities[label].to_bits(),
+                read_back[0].answers["urgency"].probabilities[label].to_bits(),
+                "prediction changed after reading {text}"
+            );
+        }
+        let before = evaluate(&[fixture()], &original).unwrap();
+        let after = evaluate(&[fixture()], &read_back).unwrap();
+        assert_eq!(
+            before.digests.predictions_sha256,
+            after.digests.predictions_sha256
+        );
+        assert_eq!(
+            serde_json::to_value(before).unwrap(),
+            serde_json::to_value(after).unwrap()
+        );
+    }
+}
+
+#[test]
 fn measures_probability_and_ordered_score_error() {
     let report = evaluate(&[fixture()], &[prediction(0.8, false)]).unwrap();
     let metrics = &report.groups["test/synthetic/test/score"];
