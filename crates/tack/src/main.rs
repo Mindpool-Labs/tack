@@ -40,6 +40,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         #[cfg(feature = "checkpoint")]
+        [command, root, model, requests] if command == "check-forward" => {
+            let mut text = String::new();
+            File::open(requests)?.take(131_073).read_to_string(&mut text)?;
+            if text.len() > 131_072 { return Err("forward fixture file exceeds 128 KiB".into()); }
+            let requests: Vec<tack_core::Request> = parse_json(&text).map_err(|_| "invalid forward fixture JSON")?;
+            let local = tack_runtime::LocalTokenizer::load(std::path::Path::new(root), model)?;
+            println!("{}", serde_json::to_string(&local.check_forward(&requests)?)?);
+        }
+        #[cfg(feature = "checkpoint")]
         [command, root, model] if command == "check-checkpoint" => {
             let local = tack_runtime::LocalTokenizer::load(std::path::Path::new(root), model)?;
             println!("{}", serde_json::to_string(&local.check_checkpoint()?)?);
@@ -81,7 +90,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             report.input_sha256 = Some(InputDigests { data: data_digest, predictions: Some(prediction_digest) });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        _ => return Err("usage: tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack check-checkpoint MODEL_ROOT MODEL\nNo model inference backend is installed.".into()),
+        _ => return Err("usage: tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS\nNo calibrated decision backend is installed.".into()),
     }
     Ok(())
 }

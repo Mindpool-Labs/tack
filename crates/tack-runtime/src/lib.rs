@@ -1,4 +1,4 @@
-//! Pinned local tokenization and checkpoint compatibility, not decision inference.
+//! Pinned local tokenization and diagnostic model scoring, without fitted calibration.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -247,6 +247,14 @@ impl LocalTokenizer {
 mod checkpoint;
 #[cfg(feature = "checkpoint")]
 pub use checkpoint::CheckpointSummary;
+#[cfg(feature = "checkpoint")]
+pub use checkpoint::ScoredBatch;
+
+mod scoring;
+pub use scoring::{
+    answer_text, normalize_scores, token_log_probability, validate_sequence_budget,
+    MAX_ANSWER_TOKENS, SCORE_FORMAT,
+};
 
 #[cfg(test)]
 mod tests {
