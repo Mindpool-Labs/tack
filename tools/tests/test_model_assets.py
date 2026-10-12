@@ -146,6 +146,68 @@ class ModelAssetTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "symlink"):
                 assets.verify_model(manifest, "fixture", root)
 
+    def test_fetch_weights_is_explicit_streamed_and_idempotent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest, folder, content = self.fixture(root)
+            with patch.object(assets.urllib.request, "urlopen", return_value=io.BytesIO(content["model.safetensors"])) as fetch:
+                summary = assets.fetch_weights(manifest, "fixture", root)
+            self.assertTrue(summary["weights_present"])
+            self.assertEqual(fetch.call_count, 1)
+            self.assertIn("/resolve/" + "a" * 40 + "/model.safetensors", fetch.call_args.args[0])
+            with patch.object(assets.urllib.request, "urlopen", side_effect=AssertionError("network")):
+                assets.fetch_weights(manifest, "fixture", root)
+            self.assertEqual((folder / "model.safetensors").read_bytes(), content["model.safetensors"])
+
+    def test_weight_download_failures_leave_no_partial_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest, folder, content = self.fixture(root)
+            for value in (b"bad", b"x" * len(content["model.safetensors"]), content["model.safetensors"] + b"x"):
+                with patch.object(assets.urllib.request, "urlopen", return_value=io.BytesIO(value)):
+                    with self.assertRaisesRegex(ValueError, "size|checksum"):
+                        assets.fetch_weights(manifest, "fixture", root)
+                self.assertFalse((folder / "model.safetensors").exists())
+                self.assertEqual(list(folder.glob(".download-*")), [])
+
+    def test_weight_fetch_checks_metadata_before_network_and_preserves_collision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest, folder, content = self.fixture(root)
+            metadata = folder / "config.json"
+            metadata.write_bytes(b"corrupt")
+            with patch.object(assets.urllib.request, "urlopen", side_effect=AssertionError("network")):
+                with self.assertRaisesRegex(ValueError, "size|checksum"):
+                    assets.fetch_weights(manifest, "fixture", root)
+            metadata.write_bytes(content["config.json"])
+
+            def collision(source, destination):
+                Path(destination).write_bytes(b"preserve-winner")
+                raise FileExistsError("destination exists")
+
+            with patch.object(assets.urllib.request, "urlopen", return_value=io.BytesIO(content["model.safetensors"])), \
+                    patch.object(assets.os, "link", side_effect=collision):
+                with self.assertRaises(FileExistsError):
+                    assets.fetch_weights(manifest, "fixture", root)
+            self.assertEqual((folder / "model.safetensors").read_bytes(), b"preserve-winner")
+            self.assertEqual(list(folder.glob(".download-*")), [])
+
+    def test_weight_stream_reads_are_bounded(self):
+        class BoundedStream(io.BytesIO):
+            def read(self, size=-1):
+                if not 0 < size <= 1_048_576:
+                    raise AssertionError("unbounded read")
+                return super().read(size)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest, _, _ = self.fixture(root)
+            content = b"w" * 2_100_000
+            pin = manifest["models"]["fixture"]["files"]["model.safetensors"]
+            pin.update(size=len(content), sha256=hashlib.sha256(content).hexdigest())
+            with patch.object(assets.urllib.request, "urlopen", return_value=BoundedStream(content)):
+                self.assertTrue(assets.fetch_weights(manifest, "fixture", root)["weights_present"])
+
 
 if __name__ == "__main__":
     unittest.main()

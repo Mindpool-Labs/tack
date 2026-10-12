@@ -39,6 +39,19 @@ fn read_jsonl<T: serde::de::DeserializeOwned>(
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        #[cfg(feature = "checkpoint")]
+        [command, root, model] if command == "check-checkpoint" => {
+            let local = tack_runtime::LocalTokenizer::load(std::path::Path::new(root), model)?;
+            println!("{}", serde_json::to_string(&local.check_checkpoint()?)?);
+        }
+        [command, root, model, request] if command == "prepare" => {
+            let mut text = String::new();
+            File::open(request)?.take(131_073).read_to_string(&mut text)?;
+            if text.len() > 131_072 { return Err("request exceeds 128 KiB".into()); }
+            let request: tack_core::Request = parse_json(&text).map_err(|_| "invalid request JSON")?;
+            let tokenizer = tack_runtime::LocalTokenizer::load(std::path::Path::new(root), model)?;
+            println!("{}", serde_json::to_string(&tokenizer.prepare(&request)?)?);
+        }
         [command, dataset] if command == "validate" => {
             let (cases, data_digest): (Vec<Case>, _) = read_jsonl(dataset)?;
             let _ = data_digest;
@@ -68,7 +81,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             report.input_sha256 = Some(InputDigests { data: data_digest, predictions: Some(prediction_digest) });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        _ => return Err("usage: tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nNo model inference backend is installed.".into()),
+        _ => return Err("usage: tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack check-checkpoint MODEL_ROOT MODEL\nNo model inference backend is installed.".into()),
     }
     Ok(())
 }
