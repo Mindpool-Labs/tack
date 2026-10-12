@@ -1,4 +1,5 @@
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,41 @@ import build_dataset as builder
 
 
 class BuilderTests(unittest.TestCase):
+    def test_train_and_development_gold_labels_follow_request_content(self):
+        # Separate content oracle: never derive a target from record index or label ID.
+        routes = {
+            "invoice question": "Billing questions", "application crash": "Technical failures",
+            "account closure": "Account administration", "meeting invitation": "Meeting requests",
+            "shipment notice": "Delivery updates", "security alert": "Security warnings",
+        }
+        selected = [case for case in builder.synthetic_cases() if case["split"] in ("train", "development")]
+        self.assertEqual(len(selected), 336)
+        counts = {}
+        for case in selected:
+            question = case["request"]["questions"]["decision"]
+            state = case["request"]["state"]
+            mode = question["type"]
+            counts[mode] = counts.get(mode, 0) + 1
+            if mode == "yes_no":
+                rule = re.fullmatch(r"Is the item eligible\? It is eligible exactly when (.+) is at least ([0-9]+)\.", question["instructions"])
+                self.assertIsNotNone(rule, case["id"])
+                noun, threshold = rule.groups()
+                expected = "yes" if state[noun] >= int(threshold) else "no"
+                labels = ["no", "yes"]
+            else:
+                phrase = state.split(": ", 1)[1].removesuffix(".")
+                description = routes[phrase] if mode == "choice" else phrase
+                items = question["options" if mode == "choice" else "levels"]
+                matches = [item["id"] for item in items if item["description"] == description]
+                self.assertEqual(len(matches), 1, case["id"])
+                expected = matches[0]
+                labels = [item["id"] for item in items]
+                if mode == "score":
+                    values = [item["value"] for item in items]
+                    self.assertEqual(values, sorted(set(values)), case["id"])
+            self.assertEqual(case["targets"]["decision"], {label: float(label == expected) for label in labels}, case["id"])
+        self.assertEqual(counts, {"choice": 144, "yes_no": 96, "score": 96})
+
     def test_synthetic_is_deterministic_and_family_disjoint(self):
         first = builder.synthetic_cases(3)
         self.assertEqual(first, builder.synthetic_cases(3))

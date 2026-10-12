@@ -82,8 +82,20 @@ Related variants stay in one family and one split. The generator file's SHA-256 
 recorded as the source revision.
 
 These are simple rule-based diagnostic examples, not customer data or an enterprise
-quality benchmark. Gold labels follow the rules in the generator. They still need
-independent content assessment before being used as training-quality evidence.
+quality benchmark. An independent content check covered all 336 synthetic training
+and development records, including a manual read of 42 examples. Answers derived
+from request content matched every gold target in that scope. The test oracle uses
+descriptions and numeric criteria, not record numbers or the generator's target
+formula. Those 336 dataset records match the checked generator. Calibration and
+test results were not part of this content check.
+
+This check does not establish training quality. Wording repeats, record numbers
+predict repeated phrases, and all numeric yes cases are exactly at the threshold.
+Numeric no cases are one unit below it. Option reversal leaves the middle label
+in place; changed descriptions test label mapping rather than new decision rules.
+Before broader training claims, add varied wording, unrelated IDs, more option
+permutations, and numeric cases above and farther below thresholds, then review
+their content. Keep the current calibration and final test data fixed.
 The validator detects shared family keys and normalized exact states across splits;
 it does not prove the absence of semantic similarity or pretrained-model exposure.
 
