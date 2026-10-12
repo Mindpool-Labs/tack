@@ -169,7 +169,8 @@ There is no public API server in this iteration.
 ## Model candidates and pilot acceptance
 
 This is a source review, not a measured ranking. No candidate is selected and no
-weights are downloaded. The shortlist was checked on 2026-10-12:
+weights are downloaded. Model metadata is now pinned for the first compatibility
+step. The shortlist was checked on 2026-10-12:
 
 | Candidate | Licence and size | Rust path | Main check still needed |
 | --- | --- | --- | --- |
@@ -219,6 +220,41 @@ source proves general enterprise decision quality.
 The current cloud spending cap is **USD 0**. No paid training, inference, storage,
 or cloud job is authorized. A future paid run needs an approved total cap, runtime
 limit, and stop control before it starts.
+
+## Local model metadata checks
+
+`tools/models.json` pins full upstream commit hashes, file sizes, and SHA-256
+hashes for both candidates. The model cards record the declared Apache-2.0 licence.
+Qwen also supplies a separate licence file. SmolLM2's pinned repository has no
+separate licence file; its model card is the licence evidence. The weight hashes
+come from upstream file metadata; no weights have been downloaded or checked yet.
+
+The current step fetches only model cards, configuration, and tokenizer files.
+It does not execute model code, load weights, compare token IDs, or run inference.
+The Rust runtime is still a candidate and has not been pinned or built yet.
+
+```sh
+# Explicit network step. Existing files are checked and never overwritten.
+python3 tools/model_assets.py fetch-metadata qwen3-0.6b data/models
+python3 tools/model_assets.py fetch-metadata smollm2-360m-instruct data/models
+
+# Offline check. No download or network fallback.
+python3 tools/model_assets.py verify qwen3-0.6b data/models
+python3 tools/model_assets.py verify smollm2-360m-instruct data/models
+```
+
+Files live under `DIRECTORY/MODEL_KEY/COMMIT_HASH/`. The tool rejects mutable
+revisions, unsupported paths, duplicate manifest keys, symlink files or model
+directories, missing metadata, and size or checksum mismatches. It checks
+`model_type`, vocabulary size, and layer count in the pinned configuration.
+Verified hashes identify the files; they do not prove compatibility or quality.
+`verify --require-weights` also requires the pinned weight file, but cannot fetch it.
+A failed download is not published as a model file. Local metadata stays in
+ignored `data/`; only the manifest, tool, and tests belong in Git.
+
+The next gate is to pin a Rust runtime, load both tokenizers, compare token IDs
+with Python, and check local weight loading. Model selection must then use only
+development cases. The final test data remains reserved.
 
 ## Release boundary
 
