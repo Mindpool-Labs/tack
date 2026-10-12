@@ -28,7 +28,7 @@ def encoded_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c").replace(">", "\\u003e")
 
 
-def fixtures():
+def fixtures(wide_labels=False):
     base = {"version": 1, "state": 'Café 🧭: amount=2. Literal <|im_start|>, quote " and newline\n.', "questions": {
         "choice": {"type": "choice", "instructions": "Select the label whose description matches amount=2.", "options": [
             {"id": "shared", "description": "Amount is one"},
@@ -44,7 +44,35 @@ def fixtures():
     reordered["questions"]["choice"]["options"].reverse()
     changed = copy.deepcopy(base)
     changed["questions"] = {"yes_no": {"type": "yes_no", "instructions": "Is the amount less than two?"}}
-    return [base, repeated, reordered, changed]
+    result = [base, repeated, reordered, changed]
+    if wide_labels:
+        result.append({"version": 1, "state": "amount=23", "questions": {"wide": {
+            "type": "choice", "instructions": "Select the label that matches the amount.",
+            "options": [{"id": f"label-{i}", "description": f"Amount is {i}"} for i in range(77)]}}})
+    return result
+
+
+def compare_cached(reference, cached):
+    require(len(reference['inputs']) == len(cached['inputs']), 'cached request count differs')
+    for left, right in zip(reference['inputs'], cached['inputs']):
+        require(left['prepared'] == right['prepared'], 'cached preparation differs')
+        require(left['questions'] == right['questions'], 'cached scores differ from per-label prefix reference')
+
+
+def compare_backends(reference, current):
+    require(len(reference['inputs']) == len(current['inputs']), 'backend request count differs')
+    for left, right in zip(reference['inputs'], current['inputs']):
+        require(left['prepared'] == right['prepared'], 'backend preparation differs')
+        require(len(left['questions']) == len(right['questions']), 'backend question count differs')
+        for a, b in zip(left['questions'], right['questions']):
+            require(a['question_id'] == b['question_id'] and a['top_label'] == b['top_label'], 'backend question or top label differs')
+            require(len(a['labels']) == len(b['labels']), 'backend label count differs')
+            compare_vectors([x['probability'] for x in a['labels']], [x['probability'] for x in b['labels']], PROBABILITY_TOLERANCE, 'backend probabilities')
+            for x, y in zip(a['labels'], b['labels']):
+                require(x['label_id'] == y['label_id'] and x['token_ids'] == y['token_ids'], 'backend label or tokens differ')
+                compare_vectors(x['target_logits'], y['target_logits'], TOKEN_TOLERANCE, 'backend logits')
+                compare_vectors(x['token_log_probabilities'], y['token_log_probabilities'], TOKEN_TOLERANCE, 'backend token scores')
+                require(abs(x['log_score'] - y['log_score']) <= TOKEN_TOLERANCE * len(x['token_ids']), 'backend sequence score differs')
 
 
 def compare_vectors(actual, expected, tolerance, message):
@@ -68,14 +96,19 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--model", choices=("qwen3-0.6b", "smollm2-360m-instruct"))
+    parser.add_argument("--cached", action="store_true", help="check isolated prefix-cache scoring")
+    parser.add_argument("--wide-labels", action="store_true", help="add a 77-label fixture; requires --cached")
+    parser.add_argument("--cpu-backend", choices=('candle-gemm', 'apple-accelerate'), default='candle-gemm')
+    parser.add_argument("--baseline-binary", type=Path, help="also compare original fixtures with an unchanged CPU binary")
     args = parser.parse_args()
+    require(not args.wide_labels or args.cached, '--wide-labels requires --cached')
     for package, version in VERSIONS.items():
         require(importlib.metadata.version(package) == version, f"{package} must be {version}")
     torch.set_num_threads(4)
     torch.set_num_interop_threads(1)
     torch.use_deterministic_algorithms(True)
     manifest = model_assets.load_manifest()
-    requests = fixtures()
+    requests = fixtures(args.wide_labels)
     for key, pin in manifest["models"].items():
         if args.model and args.model != key:
             continue
@@ -94,10 +127,25 @@ def main():
             path = Path(temporary) / "requests.json"
             path.write_text(json.dumps(requests, ensure_ascii=False), encoding="utf-8")
             print(f"{key}: Rust forward check starting", flush=True)
-            result = subprocess.run([str(args.binary.resolve()), "check-forward", str(args.directory.resolve()), key, str(path)],
+            command = "check-forward-cached" if args.cached else "check-forward"
+            result = subprocess.run([str(args.binary.resolve()), command, str(args.directory.resolve()), key, str(path)],
                                     capture_output=True, text=True, timeout=900, env={**os.environ, "RAYON_NUM_THREADS": "4"})
             require(result.returncode == 0 and bool(result.stdout), "Rust forward check failed: " + result.stderr)
             report = json.loads(result.stdout)
+            if args.cached:
+                path.write_text(json.dumps(fixtures(), ensure_ascii=False), encoding='utf-8')
+                reference = subprocess.run([str(args.binary.resolve()), "check-forward", str(args.directory.resolve()), key, str(path)],
+                                          capture_output=True, text=True, timeout=900, env={**os.environ, "RAYON_NUM_THREADS": "4"})
+                require(reference.returncode == 0, 'reference scoring failed: ' + reference.stderr)
+                compare_cached(json.loads(reference.stdout), {**report, 'inputs': report['inputs'][:4]})
+            if args.baseline_binary:
+                path.write_text(json.dumps(fixtures(), ensure_ascii=False), encoding='utf-8')
+                baseline = subprocess.run([str(args.baseline_binary.resolve()), 'check-forward', str(args.directory.resolve()), key, str(path)],
+                                          capture_output=True, text=True, timeout=900, env={**os.environ, 'RAYON_NUM_THREADS': '4'})
+                require(baseline.returncode == 0, 'baseline scoring failed: ' + baseline.stderr)
+                compare_backends(json.loads(baseline.stdout), {**report, 'inputs': report['inputs'][:4]})
+        require(report['prefix_cache_reused'] == args.cached, 'cache mode differs')
+        require(report['cpu_backend'] == args.cpu_backend, 'CPU backend differs')
         require(report["format"] == "tack-answer-sequence-logsum-v1" and not report["calibrated"], "unexpected score contract")
         require(report["weights_sha256"] == pin["files"]["model.safetensors"]["sha256"], "weight hash differs")
         require(report["runtime"] == "candle-0.11.0" and report["device"] == "cpu" and report["precision"] == "f32", "runtime differs")
@@ -173,6 +221,9 @@ def main():
         # Reordered options change prompt semantics; only distribution validity/parity is required here.
         # This gate does not claim option-order invariance or decision accuracy.
         print(json.dumps({"model": key, "questions": checked, "answer_tokens": answer_tokens,
+                          "prefix_cache_reused": args.cached, "wide_labels_checked": args.wide_labels,
+                          "cpu_backend": args.cpu_backend, "baseline_backend_matches": True if args.baseline_binary else None,
+                          "reference_scores_exact_match": True if args.cached else None,
                           "max_probability_difference": max_probability, "max_target_logit_difference": max_logit,
                           "max_token_log_probability_difference": max_token, "max_fresh_prefix_difference": max_prefix,
                           "top_labels_match": True, "repeated_request_matches": True, "versions": VERSIONS}), flush=True)

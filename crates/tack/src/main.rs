@@ -40,13 +40,45 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         #[cfg(feature = "checkpoint")]
-        [command, root, model, requests] if command == "check-forward" => {
+        [command, root, model, requests] if command == "check-forward" || command == "check-forward-cached" => {
             let mut text = String::new();
             File::open(requests)?.take(131_073).read_to_string(&mut text)?;
             if text.len() > 131_072 { return Err("forward fixture file exceeds 128 KiB".into()); }
             let requests: Vec<tack_core::Request> = parse_json(&text).map_err(|_| "invalid forward fixture JSON")?;
             let local = tack_runtime::LocalTokenizer::load(std::path::Path::new(root), model)?;
-            println!("{}", serde_json::to_string(&local.check_forward(&requests)?)?);
+            let scores = if command == "check-forward-cached" { local.check_forward_cached(&requests)? } else { local.check_forward(&requests)? };
+            println!("{}", serde_json::to_string(&scores)?);
+        }
+        #[cfg(feature = "checkpoint")]
+        [command, root, model, dataset] if command == "score-development" => {
+            let (cases, data_digest): (Vec<Case>, _) = read_jsonl(dataset)?;
+            validate_dataset(&cases)?;
+            let local = tack_runtime::LocalTokenizer::load(std::path::Path::new(root), model)?;
+            let scores = local.score_development(&cases)?;
+            let selected: Vec<_> = cases.into_iter().filter(|case| case.split == tack_core::Split::Development).collect();
+            if scores.inputs.len() != selected.len() { return Err("scored case count differs from development selection".into()); }
+            let predictions: Vec<_> = selected.iter().zip(&scores.inputs).map(|(case, input)| Prediction {
+                case_id: case.id.clone(),
+                answers: input.questions.iter().map(|q| (q.question_id.clone(), Answer {
+                    probabilities: q.labels.iter().map(|label| (label.label_id.clone(), label.probability)).collect(),
+                    abstained: false,
+                })).collect(),
+            }).collect();
+            let mut report = evaluate(&selected, &predictions)?;
+            report.input_sha256 = Some(InputDigests { data: data_digest, predictions: None });
+            let first = &scores.inputs[0].prepared;
+            println!("{}", serde_json::to_string(&serde_json::json!({
+                "format": "tack-development-scoring-v1", "split": "development",
+                "model": first.model, "revision": first.revision,
+                "tokenizer_sha256": first.tokenizer_sha256, "template_sha256": first.template_sha256,
+                "input_format": first.format, "tokenizer_version": first.tokenizer_version,
+                "score_format": scores.format, "runtime": scores.runtime, "device": scores.device,
+                "precision": scores.precision, "weights_sha256": scores.weights_sha256,
+                "cpu_backend": scores.cpu_backend,
+                "calibrated": scores.calibrated, "prefix_cache_reused": scores.prefix_cache_reused,
+                "report": report, "predictions": predictions,
+                "uniform_report": evaluate(&selected, &uniform_predictions(&selected))?,
+            }))?);
         }
         #[cfg(feature = "checkpoint")]
         [command, root, model] if command == "check-checkpoint" => {
@@ -69,14 +101,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [command, dataset] if command == "uniform" => {
             let (cases, data_digest): (Vec<Case>, _) = read_jsonl(dataset)?;
             validate_dataset(&cases)?;
-            let predictions: Vec<_> = cases.iter().map(|case| Prediction {
-                case_id: case.id.clone(),
-                answers: case.request.questions.iter().map(|(id, q)| {
-                    let labels = q.labels();
-                    let probabilities: BTreeMap<_, _> = labels.iter().map(|label| ((*label).to_string(), 1.0 / labels.len() as f64)).collect();
-                    (id.clone(), Answer { probabilities, abstained: false })
-                }).collect(),
-            }).collect();
+            let predictions = uniform_predictions(&cases);
             let mut report = evaluate(&cases, &predictions)?;
             report.input_sha256 = Some(InputDigests { data: data_digest, predictions: None });
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({
@@ -90,9 +115,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             report.input_sha256 = Some(InputDigests { data: data_digest, predictions: Some(prediction_digest) });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        _ => return Err("usage: tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS\nNo calibrated decision backend is installed.".into()),
+        _ => return Err("usage: tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET\nNo calibrated decision backend is installed.".into()),
     }
     Ok(())
+}
+
+fn uniform_predictions(cases: &[Case]) -> Vec<Prediction> {
+    cases
+        .iter()
+        .map(|case| Prediction {
+            case_id: case.id.clone(),
+            answers: case
+                .request
+                .questions
+                .iter()
+                .map(|(id, q)| {
+                    let labels = q.labels();
+                    let probabilities: BTreeMap<_, _> = labels
+                        .iter()
+                        .map(|label| ((*label).to_string(), 1.0 / labels.len() as f64))
+                        .collect();
+                    (
+                        id.clone(),
+                        Answer {
+                            probabilities,
+                            abstained: false,
+                        },
+                    )
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 fn main() -> std::process::ExitCode {
