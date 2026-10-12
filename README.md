@@ -364,11 +364,45 @@ hash and IDs, answer IDs, scores, and `calibrated: false`. Forward parity on thi
 small fixture set does not establish accuracy, robustness, option-order invariance,
 confidence quality, speed, or parity across all possible input lengths.
 
-The next gate is development-only model comparison with the fixed scoring method.
-Rebuild the four-split dataset into a new ignored path and run its validation before
-selection. The original data file and final test cases remain reserved. Calibration,
-training if needed, confidence controls, runtime packaging, and hardware checks
-follow later. Linux CPU and NVIDIA checks remain pending.
+The four-split dataset is now available at the ignored path
+`data/cases-development.jsonl`: 784 training, 779 development, 783 calibration, and
+784 test cases. Its SHA-256 is
+`dbac4acb34d4453d49aaef571c272fe07fd1056fb5dc484c57817ba134fb3ed7`.
+A second build is byte-identical. The original data file is unchanged, and the
+calibration and test case IDs, requests, and targets match the original dataset.
+
+Check all development inputs without inference:
+
+```sh
+.venv/bin/python -O tools/check_development_admission.py \
+  target/release/tack data/models data/cases-development.jsonl
+```
+
+This check validates and hashes the same dataset bytes, then sends only development
+requests to Rust preparation. It checks exact Python/Rust prompt token IDs, answer
+token limits, and model context limits. It keeps every caller-defined label. Output
+includes the data digest, development-record digest, model pins, counts, and failures.
+A prompt-limit failure rejects the whole request. Answer-limit failures identify
+the affected question. The command writes its result to stdout.
+
+Both candidates admit all 779 development cases: 611 public and 168 synthetic.
+The longest public prompt has 1,221 tokens for Qwen3 and 1,482 for SmolLM2, below
+the 2,048-token input limit. The longest public answer, including its end token,
+has 12 and 20 tokens respectively, below the 256-token answer limit.
+These are input checks, not quality or confidence results.
+
+The current `check-forward` diagnostic accepts at most 64 answer sequences per
+batch. All 611 BANKING77 development requests contain 77 labels, so they cannot
+use that command. The report's `ready_for_check_forward` field describes each
+request's input shape; it does not check weight availability or admit the entire
+dataset as one batch.
+
+The next gate is a development-only scoring runner that supports all 77 labels,
+reuses loaded weights, and verifies scores against the fixed parity checks. Model
+comparison then uses the existing acceptance measures, with public and synthetic
+results separate. Final test cases remain reserved. Calibration, training if needed,
+confidence controls, runtime packaging, and hardware checks follow later. Linux CPU
+and NVIDIA checks remain pending.
 
 ## Release boundary
 
