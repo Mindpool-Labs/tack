@@ -1,0 +1,166 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        Self::with_nonce(nonce)
+    }
+
+    fn with_nonce(nonce: u128) -> Self {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "tack-cli-{}-{nonce}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+
+    fn dataset(&self) -> PathBuf {
+        let path = self.0.join("cases.jsonl");
+        let case = serde_json::json!({
+            "id": "one", "family": "refund", "split": "test",
+            "source": {"kind": "synthetic", "dataset": "fixture", "revision": "v1", "license": "Apache-2.0", "url": "local:fixture"},
+            "request": {"version": 1, "state": "Please refund the duplicate charge.", "questions": {
+                "decision": {"type": "yes_no", "instructions": "Is a refund requested?"}
+            }},
+            "targets": {"decision": {"no": 0.0, "yes": 1.0}}
+        });
+        std::fs::write(&path, format!("{case}\n")).unwrap();
+        path
+    }
+}
+
+#[test]
+fn fixture_directories_are_unique_when_clock_values_match() {
+    let first = Fixture::with_nonce(123456);
+    let second = Fixture::with_nonce(123456);
+    assert_ne!(first.0, second.0);
+    assert!(first.0.is_dir());
+    assert!(second.0.is_dir());
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run(command: &str, dataset: &Path, extra: Option<&Path>) -> Output {
+    let mut process = Command::new(env!("CARGO_BIN_EXE_tack"));
+    process.arg(command).arg(dataset);
+    if let Some(path) = extra {
+        process.arg(path);
+    }
+    process.output().unwrap()
+}
+
+#[test]
+fn validates_dataset_and_labels_uniform_as_a_baseline() {
+    let fixture = Fixture::new();
+    let dataset = fixture.dataset();
+    let validation = run("validate", &dataset, None);
+    assert!(validation.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&validation.stdout).unwrap();
+    assert_eq!(value["cases"], 1);
+    let uniform = run("uniform", &dataset, None);
+    assert!(uniform.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&uniform.stdout).unwrap();
+    assert_eq!(value["baseline"], "uniform");
+    assert!(value["model"].is_null());
+    assert_eq!(
+        value["report"]["groups"]["test/synthetic/fixture/yes_no"]["brier"],
+        0.5
+    );
+}
+
+#[test]
+fn scores_perfect_supplied_predictions_without_claiming_inference() {
+    let fixture = Fixture::new();
+    let dataset = fixture.dataset();
+    let predictions = fixture.0.join("predictions.jsonl");
+    std::fs::write(&predictions, "{\"case_id\":\"one\",\"answers\":{\"decision\":{\"probabilities\":{\"no\":0.0,\"yes\":1.0},\"abstained\":false}}}\n").unwrap();
+    let output = run("evaluate", &dataset, Some(&predictions));
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let metrics = &value["groups"]["test/synthetic/fixture/yes_no"];
+    assert_eq!(metrics["accuracy"], 1.0);
+    assert_eq!(metrics["brier"], 0.0);
+    assert_eq!(metrics["log_loss"], 0.0);
+}
+
+#[test]
+fn rejects_oversized_and_invalid_input_without_echoing_content() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("invalid.jsonl");
+    std::fs::write(&path, "CONTENT_MUST_NOT_BE_LOGGED\n").unwrap();
+    let output = run("validate", &path, None);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("CONTENT_MUST_NOT_BE_LOGGED"));
+    std::fs::write(&path, vec![b'x'; 1_048_577]).unwrap();
+    let output = run("validate", &path, None);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("limit"));
+}
+
+#[test]
+fn rejects_duplicate_keys_at_every_depth_including_escaped_keys() {
+    let fixture = Fixture::new();
+    let dataset = fixture.dataset();
+    let original = std::fs::read_to_string(&dataset).unwrap();
+    for (needle, replacement) in [
+        (
+            "\"state\":\"Please refund the duplicate charge.\"",
+            "\"state\":{\"nested\":[{\"x\":1,\"x\":2}]}",
+        ),
+        ("\"no\":0.0", r#""no":0.0,"n\u006f":0.0"#),
+        ("\"id\":\"one\"", "\"id\":\"one\",\"id\":\"one\""),
+    ] {
+        assert!(original.contains(needle));
+        std::fs::write(&dataset, original.replace(needle, replacement)).unwrap();
+        let output = run("validate", &dataset, None);
+        assert!(!output.status.success(), "duplicate was accepted");
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn report_binds_input_bytes_and_structured_records() {
+    let fixture = Fixture::new();
+    let dataset = fixture.dataset();
+    let predictions = fixture.0.join("predictions.jsonl");
+    let p = r#"{"case_id":"one","answers":{"decision":{"probabilities":{"no":0.0,"yes":1.0},"abstained":false}}}"#;
+    std::fs::write(&predictions, p).unwrap();
+    let output = run("evaluate", &dataset, Some(&predictions));
+    assert!(output.status.success());
+    let first: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(first["digests"]["data_sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        first["digests"]["predictions_sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    std::fs::write(&predictions, format!("{p}\n")).unwrap();
+    let output = run("evaluate", &dataset, Some(&predictions));
+    let second: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(first["digests"], second["digests"]);
+    assert_ne!(
+        first["input_sha256"]["predictions"],
+        second["input_sha256"]["predictions"]
+    );
+    assert_ne!(
+        first["input_sha256"]["predictions"],
+        serde_json::Value::Null
+    );
+}
