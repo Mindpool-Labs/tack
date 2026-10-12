@@ -5,8 +5,9 @@ It will accept state, caller-defined questions, and criteria, then return choice
 ordered scores, and yes/no probabilities. Bowline will be an optional integration
 and will retain its policy, placement, and execution authority checks.
 
-**Current status: evaluation foundation. There is no model inference, trained Tack
-checkpoint, HTTP server, calibration fit, or Bowline adapter yet.** The request and
+**Current status: evaluation and runtime parity foundation. Local diagnostic model
+scoring is available. There is no trained Tack checkpoint, fitted calibration,
+production decision API, HTTP server, or Bowline adapter yet.** The request and
 prediction formats are draft internal contracts. Packages are not published.
 
 ## Development direction
@@ -176,8 +177,8 @@ pinned for compatibility checks. The shortlist was checked on 2026-10-12:
 
 | Candidate | Licence and size | Rust path | Main check still needed |
 | --- | --- | --- | --- |
-| [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) | [Apache-2.0](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/LICENSE); 0.6B class | Candle has a [Qwen3 implementation](https://github.com/huggingface/candle/blob/main/candle-transformers/src/models/qwen3.rs) | Tokenizer parity and CPU tensor loading pass; check forward and probability parity |
-| [SmolLM2-360M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct) | Apache-2.0; 360M class | Its [config uses Llama](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct/blob/main/config.json); Candle has a [Llama implementation](https://github.com/huggingface/candle/blob/main/candle-transformers/src/models/llama.rs) | Tokenizer parity and CPU tensor loading pass; check forward and probability parity |
+| [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) | [Apache-2.0](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/LICENSE); 0.6B class | Candle has a [Qwen3 implementation](https://github.com/huggingface/candle/blob/main/candle-transformers/src/models/qwen3.rs) | Tokenizer, CPU loading, and fixed-fixture forward parity pass; measure development quality |
+| [SmolLM2-360M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct) | Apache-2.0; 360M class | Its [config uses Llama](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct/blob/main/config.json); Candle has a [Llama implementation](https://github.com/huggingface/candle/blob/main/candle-transformers/src/models/llama.rs) | Tokenizer, CPU loading, and fixed-fixture forward parity pass; measure development quality |
 
 SmolLM2 is the smaller memory candidate; Qwen3 is the larger comparison candidate.
 Parameter count alone does not show speed or decision quality.
@@ -205,7 +206,7 @@ out of selection runs. The following are internal pilot gates, not GA claims:
   The final test target is at least 95% selective accuracy at at least 80% coverage
   in each hard-target source and mode. Report counts and family-aware uncertainty;
   this small dataset cannot establish enterprise reliability.
-- Before using Rust model outputs, compare them with Python on identical local
+- Before using Rust model outputs for selection, compare them with Python on identical local
   inputs. Require identical token IDs and top labels, with maximum absolute
   probability difference at most 0.0001 in the chosen precision. Quantization
   needs a separate quality check.
@@ -262,7 +263,8 @@ Qwen3 thinking is disabled. Preparation checks all questions before it prints ou
 The provisional answer format is a JSON string containing exactly one supplied
 label ID, followed by the model end-of-turn token. Future probability scoring must
 score the complete answer sequence, including multi-token IDs and the end marker.
-First-token scores cannot distinguish all caller IDs. No scoring is implemented yet.
+First-token scores cannot distinguish all caller IDs. Diagnostic complete-sequence
+scoring is now implemented; it has no fitted calibration.
 
 ```sh
 cargo build -p tack --offline
@@ -294,13 +296,79 @@ model revision, tokenizer hash, tokenizer-config hash, and prompt hash. The
 
 The optional checkpoint check verifies weight bytes, then constructs all expected
 model parameter tensors on CPU in f32 with Candle. Both candidates pass on the
-local Apple Silicon machine. This is a tensor loading check; it does not test a
-forward pass, probabilities, speed, or decision quality. The default build does
+local Apple Silicon machine. This command checks tensor loading only. The separate forward check below tests
+raw scoring parity. Neither command measures decision quality or product speed. The default build does
 not include Candle. No runtime command downloads assets or executes upstream code.
 
-The next gate is a forward and full-label probability comparison with Python on
-fixed local fixtures. Model selection must then use only development cases. The
-final test data remains reserved. Linux CPU and NVIDIA checks remain pending.
+## Diagnostic forward and probability parity
+
+`check-forward` accepts a JSON array of draft requests and scores every supplied
+label. It is a diagnostic command, enabled by `--features checkpoint`. The whole
+fixture file is limited to 128 KiB, with 1..16 requests and at most 64 answer
+sequences across the batch. All requests and answer encodings pass admission before
+weights are loaded. Failed checks print no partial result.
+
+Each answer is a compact JSON string containing the label ID, with literal angle
+brackets escaped as in the prompt, followed by exactly one pinned end-turn token.
+Prompt and answer text are tokenized separately, without added BOS/EOS or truncation,
+then their IDs are concatenated. This is an explicit token-sequence contract; it
+need not equal tokenization of the combined text. Empty encodings, special tokens
+inside an encoded label, and distinct labels with identical answer IDs are rejected.
+The answer limit is 256 tokens including the end marker. Prompt plus answer must
+fit the pinned model context: 40,960 for Qwen3 and 8,192 for SmolLM2.
+
+For prompt length P and zero-based answer index i, use logit row P+i-1, which
+follows P+i input tokens. Rust prefills the prompt and feeds answer tokens with an incremental
+cache. Each label starts with an empty cache. Log-softmax uses the full vocabulary;
+token log probabilities are summed in f64, with no length normalization. Stable
+normalization over these complete-answer sums gives a distribution over the supplied
+answer token sequences. It is not calibrated correctness confidence or the total
+probability of all possible textual forms of a label. Longer IDs can have a scoring
+bias; development checks must measure that effect before model selection.
+
+```sh
+# One explicit package-install step; subsequent checks use local assets only.
+.venv/bin/pip install -r tools/requirements-forward.txt
+cargo build -p tack --features checkpoint --release --offline
+.venv/bin/python -O tools/check_forward_parity.py target/release/tack data/models
+# To inspect diagnostic output for a JSON array of requests:
+RAYON_NUM_THREADS=4 target/release/tack check-forward data/models qwen3-0.6b REQUESTS
+```
+
+The reference pins PyTorch 2.14.1, Transformers 5.19.0, tokenizers 0.23.2,
+Jinja2 3.1.6, safetensors 0.8.0, and NumPy 2.5.4. It loads local safetensors only,
+disables remote model code, uses CPU f32 with eager attention, evaluation mode,
+and no gradient computation. Socket connections are blocked during reference model
+loading and forward calls. Transitive package versions are not fully locked yet.
+
+The reference uses a full teacher-forced forward pass and checks prompt and answer
+IDs, selected logits, each target-token log probability, complete-answer sums,
+normalized probabilities, and top labels. A multi-token answer also passes a slow
+fresh-prefix check at each target. Checks remain active under Python optimization.
+The fixed gates are a maximum probability difference of 0.0001 and selected-logit
+and token-log-probability differences of 0.001, with matching top labels.
+
+Both candidates pass six authored question fixtures on the local Apple Silicon
+machine, across choice, ordered score, and yes/no modes. Fixtures cover shared-prefix
+IDs, Unicode, quotes, backslashes, literal chat markers, repeated requests,
+reordered options, and changed criteria. Repeated requests produce identical Rust
+scores. Changed prompts are checked for parity, without a quality claim.
+
+| Candidate | Scored answer tokens | Max probability difference | Max selected-logit difference | Max token-log-probability difference |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B | 114 | 0.00001062 | 0.00016611 | 0.00015054 |
+| SmolLM2-360M-Instruct | 126 | 0.00000523 | 0.00004066 | 0.00002816 |
+
+Outputs include model revision, weight hash, tokenizer and template hashes, prompt
+hash and IDs, answer IDs, scores, and `calibrated: false`. Forward parity on this
+small fixture set does not establish accuracy, robustness, option-order invariance,
+confidence quality, speed, or parity across all possible input lengths.
+
+The next gate is development-only model comparison with the fixed scoring method.
+Rebuild the four-split dataset into a new ignored path and run its validation before
+selection. The original data file and final test cases remain reserved. Calibration,
+training if needed, confidence controls, runtime packaging, and hardware checks
+follow later. Linux CPU and NVIDIA checks remain pending.
 
 ## Release boundary
 
