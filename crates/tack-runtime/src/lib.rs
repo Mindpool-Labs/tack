@@ -33,6 +33,8 @@ pub struct PreparedInput {
     pub tokenizer_version: &'static str,
     pub tokenizer_sha256: String,
     pub template_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trained: Option<TrainedIdentity>,
     pub questions: Vec<PreparedQuestion>,
 }
 #[derive(Debug, Serialize)]
@@ -126,6 +128,7 @@ pub struct LocalTokenizer {
     folder: PathBuf,
     tokenizer: Tokenizer,
     template_sha256: String,
+    trained: Option<TrainedIdentity>,
 }
 
 fn checked_file(folder: &Path, name: &str, pin: &FilePin) -> Result<Vec<u8>, ValidationError> {
@@ -175,6 +178,15 @@ impl LocalTokenizer {
                 return Err(error("model directory must not be a symlink"));
             }
         }
+        Self::from_folder(key, pin, folder, None)
+    }
+
+    fn from_folder(
+        key: &str,
+        pin: ModelPin,
+        folder: PathBuf,
+        trained: Option<TrainedIdentity>,
+    ) -> Result<Self, ValidationError> {
         let mut tokenizer_bytes = Vec::new();
         let mut template_sha256 = String::new();
         for (name, file) in &pin.files {
@@ -199,6 +211,7 @@ impl LocalTokenizer {
             folder,
             tokenizer,
             template_sha256,
+            trained,
         })
     }
 
@@ -238,10 +251,14 @@ impl LocalTokenizer {
             tokenizer_version: TOKENIZER_VERSION,
             tokenizer_sha256: self.pin.files["tokenizer.json"].sha256.clone(),
             template_sha256: self.template_sha256.clone(),
+            trained: self.trained.clone(),
             questions,
         })
     }
 }
+
+mod trained;
+pub use trained::TrainedIdentity;
 
 #[cfg(feature = "checkpoint")]
 mod checkpoint;

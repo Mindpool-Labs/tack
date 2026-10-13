@@ -39,6 +39,41 @@ fn read_jsonl<T: serde::de::DeserializeOwned>(
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [command, export, request] if command == "prepare-trained" => {
+            let mut text = String::new();
+            File::open(request)?.take(131_073).read_to_string(&mut text)?;
+            if text.len() > 131_072 { return Err("request exceeds 128 KiB".into()); }
+            let request: tack_core::Request = parse_json(&text).map_err(|_| "invalid request JSON")?;
+            request.validate()?;
+            let local = tack_runtime::LocalTokenizer::load_trained(std::path::Path::new(export))?;
+            println!("{}", serde_json::to_string(&local.prepare(&request)?)?);
+        }
+        #[cfg(feature = "checkpoint")]
+        [command, export, input] if command == "decide-trained" => {
+            let mut text = String::new();
+            File::open(input)?.take(262_145).read_to_string(&mut text)?;
+            if text.len() > 262_144 { return Err("decision input exceeds 256 KiB".into()); }
+            let input: tack_core::DecisionInput = parse_json(&text).map_err(|_| "invalid decision input JSON")?;
+            input.validate()?;
+            let local = tack_runtime::LocalTokenizer::load_trained(std::path::Path::new(export))?;
+            println!("{}", serde_json::to_string(&local.decide(&input)?)?);
+        }
+        #[cfg(feature = "checkpoint")]
+        [command, export, requests] if command == "check-forward-trained" || command == "check-forward-cached-trained" => {
+            let mut text = String::new();
+            File::open(requests)?.take(131_073).read_to_string(&mut text)?;
+            if text.len() > 131_072 { return Err("forward fixture file exceeds 128 KiB".into()); }
+            let requests: Vec<tack_core::Request> = parse_json(&text).map_err(|_| "invalid forward fixture JSON")?;
+            for request in &requests { request.validate()?; }
+            let local = tack_runtime::LocalTokenizer::load_trained(std::path::Path::new(export))?;
+            let scores = if command == "check-forward-cached-trained" { local.check_forward_cached(&requests)? } else { local.check_forward(&requests)? };
+            println!("{}", serde_json::to_string(&scores)?);
+        }
+        #[cfg(feature = "checkpoint")]
+        [command, export] if command == "check-checkpoint-trained" => {
+            let local = tack_runtime::LocalTokenizer::load_trained(std::path::Path::new(export))?;
+            println!("{}", serde_json::to_string(&local.check_checkpoint()?)?);
+        }
         #[cfg(feature = "checkpoint")]
         [command, root, model, input] if command == "decide" => {
             let mut text = String::new();
@@ -126,7 +161,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             report.input_sha256 = Some(InputDigests { data: data_digest, predictions: Some(prediction_digest) });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        _ => return Err("usage: tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET\nNo calibrated decision backend is installed.".into()),
+        _ => return Err("usage: tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET\nNo calibrated decision backend is installed.".into()),
     }
     Ok(())
 }
