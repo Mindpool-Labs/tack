@@ -124,7 +124,7 @@ split counts. The local extension is now available at the ignored path
 3,130 records and their byte prefix are unchanged; only training records were
 added. Its SHA-256 is
 `443f16b200d080478cd210bc8303751eaa18baf128a2d6d5106ad407d7c7520d`,
-matching the prior byte-identical repeated trial. The active comparison uses the
+matching the prior byte-identical repeated trial. The completed comparison used the
 original dataset. No model was selected or trained by creating this extension.
 An independent content check read 30 examples and checked all 156 labels from
 their request content. No label defects were found for these rules. The 72 choice
@@ -673,14 +673,49 @@ limit is 128 KiB. The contracts remain draft; no public API stability is claimed
 
 ## Model candidates and pilot acceptance
 
-This is a source review, not a measured ranking. No candidate is selected and no
-candidate has measured decision results. Model assets and runtime versions are
-pinned for compatibility checks. The shortlist was checked on 2026-10-12:
+Both pinned candidates now have complete development measurements. Neither passes
+all fixed pilot gates. Qwen is selected only for the first local training trial;
+model quality remains unaccepted. The shortlist was checked on 2026-10-12:
 
 | Candidate | Licence and size | Rust path | Main check still needed |
 | --- | --- | --- | --- |
-| [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) | [Apache-2.0](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/LICENSE); 0.6B class | Candle has a [Qwen3 implementation](https://github.com/huggingface/candle/blob/main/candle-transformers/src/models/qwen3.rs) | Tokenizer, CPU loading, and fixed-fixture forward parity pass; measure development quality |
-| [SmolLM2-360M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct) | Apache-2.0; 360M class | Its [config uses Llama](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct/blob/main/config.json); Candle has a [Llama implementation](https://github.com/huggingface/candle/blob/main/candle-transformers/src/models/llama.rs) | Tokenizer, CPU loading, and fixed-fixture forward parity pass; measure development quality |
+| [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) | [Apache-2.0](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/LICENSE); 0.6B class | Candle has a [Qwen3 implementation](https://github.com/huggingface/candle/blob/main/candle-transformers/src/models/qwen3.rs) | Base development gates fail; check trained export parity and development quality |
+| [SmolLM2-360M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct) | Apache-2.0; 360M class | Its [config uses Llama](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct/blob/main/config.json); Candle has a [Llama implementation](https://github.com/huggingface/candle/blob/main/candle-transformers/src/models/llama.rs) | Base development gates fail; retain as the smaller baseline |
+
+The complete comparison used all 779 development cases: 611 public BANKING77
+and 168 synthetic cases, with CPU f32 and Apple Accelerate. Both complete reports
+passed the evidence checker; both failed quality gates. The native uniform report
+was also recomputed independently and matched both baselines exactly.
+
+| Base candidate | Public intent accuracy | Synthetic choice accuracy | Synthetic score accuracy | Synthetic yes/no accuracy |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B | 30.28% | 95.83% | 66.67% | 50.00% |
+| SmolLM2-360M-Instruct | 4.26% | 31.94% | 37.50% | 50.00% |
+
+Qwen passes the choice-mode accuracy and changed-criteria gates, but fails option-order
+agreement (87.5%, required 95%) and mean total variation (0.1641, limit 0.02).
+Its score and yes/no accuracy fail. Public probability metrics and synthetic
+score log loss and yes/no probability metrics fail to beat uniform. Smol fails
+all pilot checks. These results do not establish general decision quality.
+
+The training-trial selection rule was fixed before Qwen completed: prefer a
+candidate that passes all pilot gates; otherwise compare the lowest synthetic
+accuracy across the three modes, then mean changed-criteria pair accuracy, then
+public accuracy. An exact tie favors the smaller model. Qwen wins the first
+comparison, 50% versus 31.94%. This selects a training experiment only.
+
+The dataset digest is `dbac4acb34d4453d49aaef571c272fe07fd1056fb5dc484c57817ba134fb3ed7`.
+Both selected-record digests are `5b23ce92de93429c94c792c8ea7e9679ff2186da471c58e6186e0ef523e688ba`.
+Prediction digests are `9c92f2afa5d5dfcb6e9ec674cf84d79760ad3f7cd5ba410fdf8c5157a8fec9db`
+for Qwen and `831911c21ab3212a7f91ba60f69e35628384c39d6bff73220c1ab6ef62bc7188`
+for Smol. The scoring binary digest is
+`5a0c6a5710dfb60ab984008a559055a4b653730d0e48f5b44d4a75629b3bbf2b`.
+
+The first Qwen trial uses the training extension, 940 steps for its 940 questions,
+seed 17, learning rate 0.00001, CPU f32, and a 21,600-second worker limit.
+The run has started; a completed export and trained parity are still pending.
+Preparation validates every training question before worker loading. Calibration
+and final test data remain reserved. No paid job is authorized.
 
 SmolLM2 is the smaller memory candidate; Qwen3 is the larger comparison candidate.
 Parameter count alone does not show speed or decision quality.
@@ -1110,9 +1145,10 @@ Cached scores exactly match the original Rust scores on the six original questio
 Against Python, maximum probability differences are 0.00001062 for Qwen3 and
 0.00000523 for SmolLM2; selected-logit and token-log-probability differences remain
 below the fixed 0.001 gates. Top labels match and repeated requests have equal scores.
-Neither diagnostic selects a model. Full development comparison is the next gate;
-its results are pending. Final test cases remain reserved. Calibration, training if
-needed, confidence controls, runtime packaging, and hardware checks follow later.
+Neither parity diagnostic selects a model. The complete base comparison above
+selects Qwen only for a training trial. Trained export verification, actual trained
+parity, and full development gates come next. Final test cases remain reserved.
+Calibration, confidence controls, runtime packaging, and hardware checks follow later.
 Linux CPU and NVIDIA checks remain pending. Final worktree and local-branch cleanup
 is the last task, after needed local data is preserved.
 
