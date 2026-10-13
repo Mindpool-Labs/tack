@@ -7,7 +7,7 @@ and will retain its policy, placement, and execution authority checks.
 
 **Current status: evaluation and runtime parity foundation. Draft offline model
 decisions and diagnostic scoring are available. There is no trained Tack checkpoint, fitted calibration,
-production decision API, HTTP server, or Bowline adapter yet.** The request and
+production decision API or Bowline adapter yet. A draft loopback HTTP server is available.** The request and
 prediction formats are draft internal contracts. Packages are not published.
 
 ## Development direction
@@ -340,6 +340,55 @@ do not prove inference execution, the best possible thresholds, or held-out qual
 checks the selection again and rejects an infeasible result. It uses the greater
 of each fitted and caller threshold, so a caller cannot weaken fitted controls.
 Round-trip and changed-metadata tests cover this library path.
+
+### Local HTTP interface
+
+Build the optional server with `cargo build -p tack --features server --offline`.
+On Apple Silicon, use `--features server,accelerate` for the local Accelerate path.
+Set `TACK_SERVER_TOKEN` to a private random token with 64 hexadecimal characters.
+Use the same token in the client `Authorization: Bearer ...` header. The token is
+not a CLI argument and is not printed by Tack. The server requires the variable.
+
+```sh
+target/debug/tack serve data/models MODEL FIT 127.0.0.1:9000
+target/debug/tack serve-trained EXPORT FIT 127.0.0.1:9000
+```
+
+Addresses must be numeric loopback addresses, such as `127.0.0.1` or `[::1]`.
+Port zero selects a free port; the selected address is printed to stderr after
+weights load. Every request needs an exact `Host` header for this address and the
+bearer token. Browser `Origin` or `Sec-Fetch-Site` headers are rejected. This
+interface is for local application clients. No CORS or remote binding is provided.
+
+`GET /health` returns `ready` and `quality_accepted: false`. Readiness means the
+worker channel is available; it does not accept model quality. `POST /v1/decide`
+requires `Content-Type: application/json` and the existing decision input with
+explicit controls. It returns the same decision JSON as `decide-fitted`, including
+uncertain results, probabilities, ordered-score expectations, and fit identity.
+The fit is fixed at startup. Changing models or fits requires a server restart.
+
+The server loads weights once. One decision can read and process a body at a time;
+additional decisions return 503. The worker retains its slot if a client disconnects
+while inference runs. Bodies are limited to 128 KiB and strict JSON rejects duplicate
+keys and unknown fields. HTTP headers are limited to 16 KiB. Header and body reads
+have five-second limits. At most 16 TCP connections are served at once. Connections
+close after one response and have a 300-second network limit. A network timeout
+can close the response without cancelling active model computation.
+
+Errors contain fixed codes and do not echo input or token contents. Status 400
+means invalid input, 401 or 403 means denied access, 413 means a rejected body,
+415 means an unsupported body format, 422 means a failed admission or decision,
+and 503 means busy or unavailable. Responses use `Cache-Control: no-store`.
+Ctrl-C stops new connections, drains open responses, then waits for active worker
+computation before exit. These limits and the local interface do not establish
+product latency, operational security acceptance, or model quality.
+
+An authored local Smol check compared all three HTTP decision modes with the same
+CLI request and fit. Complete JSON output matched, including a repeated request.
+Access checks, duplicate-key rejection, health readiness, and Ctrl-C exit passed.
+Temporary inputs were removed. The fit was authored for interface verification;
+no reserved calibration or final test records were read. This check does not
+accept trained exports or establish model quality.
 
 ### Apply a saved confidence fit offline
 
