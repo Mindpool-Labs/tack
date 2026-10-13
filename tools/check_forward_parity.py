@@ -1,4 +1,4 @@
-"""Offline CPU f32 parity on authored fixtures, never on the final test split."""
+"""Offline f32 parity on authored fixtures; Python reference stays CPU-only."""
 import argparse
 import copy
 import gc
@@ -22,6 +22,20 @@ VERSIONS = {"torch": "2.14.1", "transformers": "5.19.0", "tokenizers": "0.23.2",
 
 def require(condition, message):
     model_assets.require(condition, message)
+
+
+def valid_device_backend(device, backend):
+    return (device == 'cpu' and backend in ('candle-gemm', 'apple-accelerate')) or \
+        (device == 'metal' and backend == 'metal')
+
+
+def check_runtime_identity(report, device, backend, weights_sha256):
+    require(report['runtime'] == 'candle-0.11.0' and report['device'] == device and
+            report['precision'] == 'f32' and report['weights_sha256'] == weights_sha256,
+            'runtime, device, precision, or weights differ')
+    require(valid_device_backend(device, report['cpu_backend']), 'unsupported device/backend pair')
+    if backend is not None:
+        require(report['cpu_backend'] == backend, 'scoring backend differs')
 
 
 def encoded_json(value):
@@ -148,9 +162,13 @@ def main():
     parser.add_argument("--model", choices=("qwen3-0.6b", "smollm2-360m-instruct"))
     parser.add_argument("--cached", action="store_true", help="check isolated prefix-cache scoring")
     parser.add_argument("--wide-labels", action="store_true", help="add a 77-label fixture; requires --cached")
-    parser.add_argument("--cpu-backend", choices=('candle-gemm', 'apple-accelerate'), default='candle-gemm')
+    parser.add_argument("--device", choices=('cpu', 'metal'), default='cpu')
+    parser.add_argument("--cpu-backend", choices=('candle-gemm', 'apple-accelerate', 'metal'),
+                        help="legacy field name for the selected scoring backend")
     parser.add_argument("--baseline-binary", type=Path, help="also compare original fixtures with an unchanged CPU binary")
     args = parser.parse_args()
+    args.cpu_backend = args.cpu_backend or ('metal' if args.device == 'metal' else 'candle-gemm')
+    require(valid_device_backend(args.device, args.cpu_backend), 'unsupported device/backend pair')
     require(not args.wide_labels or args.cached, '--wide-labels requires --cached')
     for package, version in VERSIONS.items():
         require(importlib.metadata.version(package) == version, f"{package} must be {version}")
@@ -174,26 +192,32 @@ def main():
             path.write_text(json.dumps(requests, ensure_ascii=False), encoding="utf-8")
             print(f"{key}: Rust forward check starting", flush=True)
             result = subprocess.run(forward_command(args.binary, args.directory, key, path, args.cached, args.trained),
-                                    capture_output=True, text=True, timeout=900, env={**os.environ, "RAYON_NUM_THREADS": "4"})
+                                    capture_output=True, text=True, timeout=900,
+                                    env={**os.environ, "RAYON_NUM_THREADS": "4", "TACK_DEVICE": args.device})
             require(result.returncode == 0 and bool(result.stdout), "Rust forward check failed: " + result.stderr)
             report = json.loads(result.stdout)
+            expected_weights = trained['weights_sha256'] if trained else pin['files']['model.safetensors']['sha256']
+            check_runtime_identity(report, args.device, args.cpu_backend, expected_weights)
             if args.cached:
                 path.write_text(json.dumps(fixtures(), ensure_ascii=False), encoding='utf-8')
                 reference = subprocess.run(forward_command(args.binary, args.directory, key, path, False, args.trained),
-                                          capture_output=True, text=True, timeout=900, env={**os.environ, "RAYON_NUM_THREADS": "4"})
+                                          capture_output=True, text=True, timeout=900,
+                                          env={**os.environ, "RAYON_NUM_THREADS": "4", "TACK_DEVICE": args.device})
                 require(reference.returncode == 0, 'reference scoring failed: ' + reference.stderr)
-                compare_cached(json.loads(reference.stdout), {**report, 'inputs': report['inputs'][:4]})
+                reference_report = json.loads(reference.stdout)
+                check_runtime_identity(reference_report, args.device, args.cpu_backend, expected_weights)
+                compare_cached(reference_report, {**report, 'inputs': report['inputs'][:4]})
             if args.baseline_binary:
                 path.write_text(json.dumps(fixtures(), ensure_ascii=False), encoding='utf-8')
                 baseline = subprocess.run(forward_command(args.baseline_binary, args.directory, key, path, False, args.trained),
-                                          capture_output=True, text=True, timeout=900, env={**os.environ, 'RAYON_NUM_THREADS': '4'})
+                                          capture_output=True, text=True, timeout=900,
+                                          env={**os.environ, 'RAYON_NUM_THREADS': '4', 'TACK_DEVICE': 'cpu'})
                 require(baseline.returncode == 0, 'baseline scoring failed: ' + baseline.stderr)
-                compare_backends(json.loads(baseline.stdout), {**report, 'inputs': report['inputs'][:4]})
+                baseline_report = json.loads(baseline.stdout)
+                check_runtime_identity(baseline_report, 'cpu', None, expected_weights)
+                compare_backends(baseline_report, {**report, 'inputs': report['inputs'][:4]})
         require(report['prefix_cache_reused'] == args.cached, 'cache mode differs')
-        require(report['cpu_backend'] == args.cpu_backend, 'CPU backend differs')
         require(report["format"] == "tack-answer-sequence-logsum-v1" and not report["calibrated"], "unexpected score contract")
-        require(report["weights_sha256"] == (trained["weights_sha256"] if trained else pin["files"]["model.safetensors"]["sha256"]), "weight hash differs")
-        require(report["runtime"] == "candle-0.11.0" and report["device"] == "cpu" and report["precision"] == "f32", "runtime differs")
         require(len(report["inputs"]) == len(requests), "request count differs")
         print(f"{key}: Rust check finished; Python reference starting", flush=True)
         max_probability = max_token = max_logit = max_prefix = 0.0
@@ -270,7 +294,8 @@ def main():
             verify_unchanged_export(args.binary, folder, key, pin, trained)
         print(json.dumps({"model": key, **({'trained': trained} if trained else {}), "questions": checked, "answer_tokens": answer_tokens,
                           "prefix_cache_reused": args.cached, "wide_labels_checked": args.wide_labels,
-                          "cpu_backend": args.cpu_backend, "baseline_backend_matches": True if args.baseline_binary else None,
+                          "device": args.device, "cpu_backend": args.cpu_backend,
+                          "baseline_backend_matches": True if args.baseline_binary else None,
                           "reference_scores_exact_match": True if args.cached else None,
                           "max_probability_difference": max_probability, "max_target_logit_difference": max_logit,
                           "max_token_log_probability_difference": max_token, "max_fresh_prefix_difference": max_prefix,

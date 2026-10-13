@@ -1,6 +1,6 @@
 use super::{
     answer_text, checked_file, error, normalize_scores, token_log_probability,
-    validate_sequence_budget, LocalTokenizer, PreparedInput, SCORE_FORMAT,
+    validate_sequence_budget, DeviceSelection, LocalTokenizer, PreparedInput, SCORE_FORMAT,
 };
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
@@ -10,12 +10,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use tack_core::{
     validate_dataset, Answer, CalibrationArtifact, CalibrationModel, Case, ConfidenceControls,
     DecisionInput, DecisionResult, Request, Split, ValidationError,
-};
-
-const CPU_BACKEND: &str = if cfg!(feature = "accelerate") {
-    "apple-accelerate"
-} else {
-    "candle-gemm"
 };
 
 #[derive(Debug, Serialize)]
@@ -332,28 +326,36 @@ impl ConfidenceFit {
 // Clones share immutable weights/prefix tensors; each branch replaces its own cache.
 #[derive(Clone)]
 enum Model {
-    Qwen(Box<qwen3::ModelForCausalLM>),
-    Llama(Box<llama::Llama>, Box<llama::Cache>, Box<llama::Cache>),
+    Qwen(Box<qwen3::ModelForCausalLM>, Device),
+    Llama(
+        Box<llama::Llama>,
+        Box<llama::Cache>,
+        Box<llama::Cache>,
+        Device,
+    ),
 }
 impl Model {
     fn reset(&mut self) {
         match self {
-            Self::Qwen(model) => model.clear_kv_cache(),
-            Self::Llama(_, cache, empty) => *cache = empty.clone(),
+            Self::Qwen(model, _) => model.clear_kv_cache(),
+            Self::Llama(_, cache, empty, _) => *cache = empty.clone(),
         }
     }
     fn forward(&mut self, ids: &[u32], offset: usize) -> Result<Vec<f32>, ValidationError> {
-        let input = Tensor::from_slice(ids, (1, ids.len()), &Device::Cpu)
+        let device = match self {
+            Self::Qwen(_, device) | Self::Llama(_, _, _, device) => device.clone(),
+        };
+        let input = Tensor::from_slice(ids, (1, ids.len()), &device)
             .map_err(|_| error("cannot create model input"))?;
         let logits = match self {
-            Self::Qwen(model) => model.forward(&input, offset),
-            Self::Llama(model, cache, _) => model.forward(&input, offset, cache),
+            Self::Qwen(model, _) => model.forward(&input, offset),
+            Self::Llama(model, cache, _, _) => model.forward(&input, offset, cache),
         }
-        .map_err(|_| error("CPU model forward failed"))?;
+        .map_err(|_| error("model forward failed"))?;
         logits
             .flatten_all()
             .and_then(|x| x.to_vec1::<f32>())
-            .map_err(|_| error("cannot read CPU model logits"))
+            .map_err(|_| error("cannot read model logits"))
     }
 }
 
@@ -393,17 +395,32 @@ impl LocalTokenizer {
             "model.safetensors",
             &self.pin.files["model.safetensors"],
         )?;
-        let device = Device::Cpu;
+        let device = match self.device {
+            DeviceSelection::Cpu => Device::Cpu,
+            DeviceSelection::Metal => {
+                #[cfg(feature = "metal")]
+                {
+                    Device::new_metal(0).map_err(|_| error("Metal device unavailable"))?
+                }
+                #[cfg(not(feature = "metal"))]
+                {
+                    return Err(error("Metal device support is not enabled"));
+                }
+            }
+        };
         let builder = VarBuilder::from_buffered_safetensors(weights, DType::F32, &device)
             .map_err(|_| error("cannot read pinned safetensors checkpoint"))?;
         match self.pin.model_type.as_str() {
             "qwen3" => {
                 let cfg: qwen3::Config = serde_json::from_slice(&config)
                     .map_err(|_| error("invalid Qwen3 configuration"))?;
-                Ok(Model::Qwen(Box::new(
-                    qwen3::ModelForCausalLM::new(&cfg, builder)
-                        .map_err(|_| error("Qwen3 checkpoint tensor loading failed"))?,
-                )))
+                Ok(Model::Qwen(
+                    Box::new(
+                        qwen3::ModelForCausalLM::new(&cfg, builder)
+                            .map_err(|_| error("Qwen3 checkpoint tensor loading failed"))?,
+                    ),
+                    device,
+                ))
             }
             "llama" => {
                 let cfg: llama::LlamaConfig = serde_json::from_slice(&config)
@@ -418,23 +435,24 @@ impl LocalTokenizer {
                     ),
                     Box::new(cache.clone()),
                     Box::new(cache),
+                    device,
                 ))
             }
             _ => Err(error("unsupported checkpoint model")),
         }
     }
 
-    /// Loads all expected parameter tensors on CPU. No generation or probability scoring.
+    /// Loads all expected parameter tensors on the selected device. No forward pass.
     pub fn check_checkpoint(&self) -> Result<CheckpointSummary, ValidationError> {
         let _model = self.load_checkpoint()?;
         Ok(CheckpointSummary {
             model: self.key.clone(),
             revision: self.pin.revision.clone(),
             runtime: "candle-0.11.0",
-            device: "cpu",
+            device: self.device.name(),
             precision: "f32",
             checkpoint_loaded: true,
-            cpu_backend: CPU_BACKEND,
+            cpu_backend: self.device.backend(),
             forward_tested: false,
             trained: self.trained.clone(),
         })
@@ -576,9 +594,9 @@ impl LocalTokenizer {
             score_format: SCORE_FORMAT.into(),
             tokenizer_version: super::TOKENIZER_VERSION.into(),
             runtime: "candle-0.11.0".into(),
-            device: "cpu".into(),
+            device: self.device.name().into(),
             precision: "f32".into(),
-            cpu_backend: CPU_BACKEND.into(),
+            cpu_backend: self.device.backend().into(),
         };
         identity.validate()?;
         Ok(identity)
@@ -963,8 +981,9 @@ impl LocalTokenizer {
         };
         if progress.is_some() {
             eprintln!(
-                "tack: loading {} for {total} {role} cases ({CPU_BACKEND})",
-                self.key
+                "tack: loading {} for {total} {role} cases ({})",
+                self.key,
+                self.device.backend()
             );
         }
         let mut model = self.load_checkpoint()?;
@@ -1044,11 +1063,11 @@ impl LocalTokenizer {
             Ok(ScoredBatch {
                 format: SCORE_FORMAT,
                 runtime: "candle-0.11.0",
-                device: "cpu",
+                device: self.device.name(),
                 precision: "f32",
                 weights_sha256: self.pin.files["model.safetensors"].sha256.clone(),
                 calibrated: false,
-                cpu_backend: CPU_BACKEND,
+                cpu_backend: self.device.backend(),
                 prefix_cache_reused: reuse_prefix,
                 inputs,
             })
@@ -1505,10 +1524,43 @@ mod tests {
                 tokenizer,
                 template_sha256: "3".repeat(64),
                 trained: None,
+                device: DeviceSelection::Cpu,
             }
         };
         let request: Request = tack_core::parse_json(r#"{"version":1,"state":"state","questions":{"q":{"type":"yes_no","instructions":"Is this eligible?"}}}"#).unwrap();
         let mut local = build(8192, false);
+        let cpu_model = local.calibration_model().unwrap();
+        let artifact = CalibrationArtifact {
+            format: "tack-calibration-v1".into(),
+            split: Split::Calibration,
+            model: cpu_model.clone(),
+            digest_encoding: "tack-serde-json-v1".into(),
+            calibration_cases_sha256: "5".repeat(64),
+            scores_sha256: "6".repeat(64),
+            temperatures: ["choice", "score", "yes_no"]
+                .into_iter()
+                .map(|mode| {
+                    (
+                        mode.into(),
+                        tack_core::TemperatureFit {
+                            temperature: 1.0,
+                            observations: 1,
+                            before_nll: 1.0,
+                            after_nll: 1.0,
+                            at_bound: false,
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let fit = authored_fit(&artifact);
+        local.device = DeviceSelection::Metal;
+        let metal_model = local.calibration_model().unwrap();
+        assert_eq!(metal_model.device, "metal");
+        assert_eq!(metal_model.cpu_backend, "metal");
+        assert_ne!(cpu_model, metal_model);
+        assert!(fit.validate(&metal_model).is_err());
+        local.device = DeviceSelection::Cpu;
         assert!(local.check_forward(&[]).unwrap_err().0.contains("1..16"));
         assert!(local
             .check_forward(&vec![request.clone(); 17])
