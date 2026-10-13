@@ -210,7 +210,7 @@ Tests check known fitted probabilities, model mismatches, malformed metadata,
 duplicate keys, and input size. Offline inference can apply a saved artifact as
 described below. Calibration fitting commands and a library confidence threshold
 selector are available. Combined fitting commands return selected thresholds;
-saved threshold loading and inference integration remain to be built. No real calibration dataset has been fitted.
+saved fit loading and offline inference application are available. No real calibration dataset has been fitted.
 The model must be fixed before that step. Fitting loss does not establish held-out
 accuracy or enterprise reliability.
 
@@ -318,7 +318,7 @@ means invalid input or a failed run, with no partial stdout. Neither feasibility
 nor exit 0 establishes held-out quality. The commands do not write files. They
 work with base candidates or verified trained exports, but no real trained export
 has passed the combined fitting command yet. No real model thresholds have been
-selected, and saved controls are not yet applied automatically in inference.
+selected. Saved fitted controls can be applied explicitly in offline inference.
 
 An authored local Smol check used one calibration case with all three modes.
 Hard targets with explicit zero accuracy and coverage requirements returned exit 0;
@@ -339,8 +339,40 @@ do not prove inference execution, the best possible thresholds, or held-out qual
 `ThresholdSelection::effective_controls(mode, caller, calibration, expected_model)`
 checks the selection again and rejects an infeasible result. It uses the greater
 of each fitted and caller threshold, so a caller cannot weaken fitted controls.
-Round-trip and changed-metadata tests cover this library path. Loading the
-combined fit bundle and applying it in offline inference remain to be connected.
+Round-trip and changed-metadata tests cover this library path.
+
+### Apply a saved confidence fit offline
+
+```sh
+target/debug/tack decide-fitted data/models MODEL INPUT FIT
+target/debug/tack decide-fitted-trained EXPORT INPUT FIT
+```
+
+These commands use the existing decision input with explicit controls for every
+question. `FIT` is the complete output from `fit-confidence`, limited to 2 MiB.
+Strict JSON rejects duplicate keys and unknown fields. The commands check the
+bundle's internal binding and reject infeasible selections before model assets.
+The runtime then checks the fit against its actual model identity and admits the
+whole request before loading tensors. Library callers can use
+`load_confidence_fit(json, expected_model)` and `LocalTokenizer::decide_fitted`.
+The loader permits a valid infeasible fit for inspection; decisions reject it.
+
+The runtime applies the saved mode temperature to complete label scores, then
+uses the greater of each fitted and caller threshold. Output `controls` contains
+these effective controls. Optional `confidence` records the complete fit, its
+typed JSON SHA-256, and the original caller controls. Existing calibration
+metadata remains present. The bundle must state `quality_accepted: false`;
+applying a fit does not accept a model or establish held-out quality. Invalid
+inputs and failed runs return exit 1 with no partial stdout. The commands write
+no files. Real calibration fitting and trained-model acceptance remain pending.
+
+An authored local Smol check fitted one calibration case with all three modes
+and explicit zero fitting requirements, then applied the saved bundle. Decisions
+matched the calibrated command under the same effective controls. Output retained
+the exact fit and original caller controls; the older command omitted confidence
+metadata. Both fitted commands rejected a valid infeasible bundle before missing
+assets. Temporary fixtures were removed. No real calibration or final test data
+was used; this check does not establish pilot quality or trained-export acceptance.
 
 ## Split roles and diagnostic pairs
 

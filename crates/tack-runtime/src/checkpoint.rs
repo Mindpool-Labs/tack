@@ -82,6 +82,8 @@ pub struct OfflineDecision {
     pub decisions: BTreeMap<String, DecisionResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub calibration: Option<AppliedCalibration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<AppliedConfidence>,
 }
 
 /// Identifies the exact typed artifact applied. These are local calibration claims,
@@ -90,6 +92,13 @@ pub struct OfflineDecision {
 pub struct AppliedCalibration {
     pub artifact_sha256: String,
     pub artifact: CalibrationArtifact,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AppliedConfidence {
+    pub fit_sha256: String,
+    pub fit: ConfidenceFit,
+    pub caller_controls: BTreeMap<String, ConfidenceControls>,
 }
 
 fn decision_answers(
@@ -145,12 +154,66 @@ fn decision_answers(
 
 /// A fixed-model calibration fit and its source-separated threshold selection.
 /// Feasibility is a fitting-set result; quality acceptance remains a separate gate.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConfidenceFit {
-    pub format: &'static str,
+    pub format: String,
     pub quality_accepted: bool,
     pub calibration: CalibrationArtifact,
     pub selection: tack_core::ThresholdSelection,
+}
+
+/// Validate a bounded saved fit against the scoring loader's expected identity.
+/// The metadata describes fitting-set claims; it is not quality acceptance.
+pub fn load_confidence_fit(
+    input: &str,
+    expected: &CalibrationModel,
+) -> Result<ConfidenceFit, ValidationError> {
+    if input.len() > 2 * 1024 * 1024 {
+        return Err(error("confidence fit exceeds 2 MiB"));
+    }
+    let fit: ConfidenceFit =
+        tack_core::parse_json(input).map_err(|_| error("invalid confidence fit JSON"))?;
+    fit.validate(expected)?;
+    Ok(fit)
+}
+
+impl ConfidenceFit {
+    pub fn validate(&self, expected: &CalibrationModel) -> Result<(), ValidationError> {
+        if self.format != "tack-confidence-fit-v1" || self.quality_accepted {
+            return Err(error("unsupported confidence fit format or quality claim"));
+        }
+        self.selection.validate(&self.calibration, expected)
+    }
+
+    fn effective_input(
+        &self,
+        input: &DecisionInput,
+        expected: &CalibrationModel,
+    ) -> Result<DecisionInput, ValidationError> {
+        input.validate()?;
+        self.validate(expected)?;
+        let controls = input
+            .request
+            .questions
+            .iter()
+            .map(|(id, question)| {
+                Ok((
+                    id.clone(),
+                    self.selection.effective_controls(
+                        question.kind(),
+                        &input.controls[id],
+                        &self.calibration,
+                        expected,
+                    )?,
+                ))
+            })
+            .collect::<Result<_, ValidationError>>()?;
+        Ok(DecisionInput {
+            request: input.request.clone(),
+            controls,
+        })
+    }
 }
 
 // Pinned Qwen ConcatKvCache and Llama Cache append by allocating new tensors.
@@ -414,7 +477,7 @@ impl LocalTokenizer {
             requirements,
         )?;
         Ok(ConfidenceFit {
-            format: "tack-confidence-fit-v1",
+            format: "tack-confidence-fit-v1".into(),
             quality_accepted: false,
             calibration,
             selection,
@@ -519,6 +582,26 @@ impl LocalTokenizer {
         self.decide_with_calibration(input, Some(calibration))
     }
 
+    /// Apply a feasible fit and retain stricter caller controls. All validation
+    /// happens before tensor loading; metadata is rechecked on every use.
+    pub fn decide_fitted(
+        &self,
+        input: &DecisionInput,
+        fit: &ConfidenceFit,
+    ) -> Result<OfflineDecision, ValidationError> {
+        input.validate()?;
+        let effective = fit.effective_input(input, &self.calibration_model()?)?;
+        let bytes =
+            serde_json::to_vec(fit).map_err(|_| error("cannot serialize confidence fit"))?;
+        let mut output = self.decide_with_calibration(&effective, Some(&fit.calibration))?;
+        output.confidence = Some(AppliedConfidence {
+            fit_sha256: super::digest(&bytes),
+            fit: fit.clone(),
+            caller_controls: input.controls.clone(),
+        });
+        Ok(output)
+    }
+
     fn decide_with_calibration(
         &self,
         input: &DecisionInput,
@@ -564,6 +647,7 @@ impl LocalTokenizer {
             prefix_cache_reused: scores.prefix_cache_reused,
             decisions,
             calibration: applied,
+            confidence: None,
         })
     }
 
@@ -669,6 +753,28 @@ mod tests {
     use std::collections::BTreeMap;
     use tokenizers::{models::wordlevel::WordLevel, AddedToken, Tokenizer};
 
+    fn authored_fit(artifact: &CalibrationArtifact) -> ConfidenceFit {
+        let selection = tack_core::parse_json(&serde_json::json!({
+            "format":"tack-confidence-selection-v1", "split":"calibration",
+            "model":artifact.model,
+            "calibration_artifact_sha256": digest(&serde_json::to_vec(artifact).unwrap()),
+            "requirements":{"minimum_selective_accuracy":0.95,"minimum_coverage":0.8},
+            "search":"observed-probability-margin-v1", "feasible":true,
+            "modes": (["choice", "score", "yes_no"].into_iter().map(|mode| (mode.to_string(), serde_json::json!({
+                "controls":{"minimum_top_probability":0.7,"minimum_margin":0.4}, "failure":null,
+                "groups":[{"source_kind":"synthetic","dataset":"fixture","hard_targets":1,
+                    "soft_targets":0,"hard_target_families":1,"selected":1,"correct":1,
+                    "coverage":1.0,"selective_accuracy":1.0}]
+            }))).collect::<BTreeMap<_, _>>())
+        }).to_string()).unwrap();
+        ConfidenceFit {
+            format: "tack-confidence-fit-v1".into(),
+            quality_accepted: false,
+            calibration: artifact.clone(),
+            selection,
+        }
+    }
+
     #[test]
     fn calibrated_answers_use_raw_scores_before_confidence_controls() {
         let input: DecisionInput = tack_core::parse_json(r#"{"request":{"version":1,"state":"authored","questions":{"choice":{"type":"choice","instructions":"Choose","options":[{"id":"no","description":"No"},{"id":"yes","description":"Yes"}]},"score":{"type":"score","instructions":"Rate","levels":[{"id":"no","description":"Low","value":0},{"id":"yes","description":"High","value":10}]},"yes_no":{"type":"yes_no","instructions":"Yes?"}}},"controls":{"choice":{"minimum_top_probability":0.75,"minimum_margin":0},"score":{"minimum_top_probability":0.75,"minimum_margin":0},"yes_no":{"minimum_top_probability":0.75,"minimum_margin":0}}}"#).unwrap();
@@ -742,6 +848,39 @@ mod tests {
             ));
         }
         assert!((decisions["score"].expected_score.unwrap() - 20.0 / 3.0).abs() < 1e-12);
+        let fit = authored_fit(&artifact);
+        let text = serde_json::to_string(&fit).unwrap();
+        let loaded = load_confidence_fit(&text, &model).unwrap();
+        assert_eq!(serde_json::to_string(&loaded).unwrap(), text);
+        let effective = loaded.effective_input(&input, &model).unwrap();
+        for controls in effective.controls.values() {
+            assert_eq!(controls.minimum_top_probability, 0.75);
+            assert_eq!(controls.minimum_margin, 0.4);
+        }
+        assert!(effective
+            .decide(&calibrated)
+            .unwrap()
+            .values()
+            .all(|decision| matches!(
+                decision.status,
+                tack_core::DecisionStatus::Uncertain { .. }
+            )));
+        for text in [
+            text.replacen("\"quality_accepted\":false", "\"quality_accepted\":true", 1),
+            text.replacen("\"format\":", "\"extra\":true,\"format\":", 1),
+            text.replacen("\"format\":", "\"format\":\"duplicate\",\"format\":", 1),
+            " ".repeat(2 * 1024 * 1024 + 1),
+        ] {
+            assert!(load_confidence_fit(&text, &model).is_err());
+        }
+        let mut changed = loaded;
+        changed
+            .calibration
+            .temperatures
+            .get_mut("choice")
+            .unwrap()
+            .temperature = 3.0;
+        assert!(changed.effective_input(&input, &model).is_err());
         questions[0].labels.push(LabelScore {
             label_id: "no".into(),
             answer_text: "no".into(),
@@ -922,6 +1061,34 @@ mod tests {
             .0
             .contains("identity mismatch"));
         artifact.model = local.calibration_model().unwrap();
+        let fit = authored_fit(&artifact);
+        let mut invalid_fit = fit.clone();
+        invalid_fit.selection.model.cpu_backend = "other".into();
+        assert!(local
+            .decide_fitted(&decision, &invalid_fit)
+            .unwrap_err()
+            .0
+            .contains("identity mismatch"));
+        let mut infeasible = fit;
+        infeasible.selection.feasible = false;
+        for mode in infeasible.selection.modes.values_mut() {
+            mode.controls = None;
+            mode.failure = Some("no_feasible_thresholds".into());
+            for group in &mut mode.groups {
+                group.selected = None;
+                group.correct = None;
+                group.coverage = None;
+                group.selective_accuracy = None;
+            }
+        }
+        infeasible
+            .validate(&local.calibration_model().unwrap())
+            .unwrap();
+        assert!(local
+            .decide_fitted(&decision, &infeasible)
+            .unwrap_err()
+            .0
+            .contains("infeasible"));
         artifact.temperatures.get_mut("choice").unwrap().temperature = 0.0;
         assert!(local
             .decide_calibrated(&decision, &artifact)
