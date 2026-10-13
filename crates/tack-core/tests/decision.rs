@@ -1,5 +1,67 @@
 use tack_core::{decide, Answer, ConfidenceControls, DecisionStatus, Question, UncertainReason};
 
+#[test]
+fn whole_request_requires_exact_controls_and_answers() {
+    let mut input: tack_core::DecisionInput = serde_json::from_value(serde_json::json!({
+        "request":{"version":1,"state":"load=8","questions":{
+            "first":{"type":"yes_no","instructions":"Is load positive?"},
+            "last":{"type":"yes_no","instructions":"Is load negative?"}
+        }}, "controls":{
+            "first":{"minimum_top_probability":0.8,"minimum_margin":0.1},
+            "last":{"minimum_top_probability":0.8,"minimum_margin":0.1}
+        }
+    }))
+    .unwrap();
+    let mut answers: std::collections::BTreeMap<String, Answer> = [
+        (
+            "first".into(),
+            Answer {
+                probabilities: [("no".into(), 0.1), ("yes".into(), 0.9)].into(),
+                abstained: false,
+            },
+        ),
+        (
+            "last".into(),
+            Answer {
+                probabilities: [("no".into(), 0.6), ("yes".into(), 0.4)].into(),
+                abstained: false,
+            },
+        ),
+    ]
+    .into();
+    let results = input.decide(&answers).unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(
+        results["first"].status,
+        DecisionStatus::Selected {
+            label: "yes".into()
+        }
+    );
+    assert_eq!(
+        results["last"].status,
+        DecisionStatus::Uncertain {
+            reason: UncertainReason::BelowProbability
+        }
+    );
+    answers
+        .get_mut("last")
+        .unwrap()
+        .probabilities
+        .insert("yes".into(), 0.5);
+    assert!(input.decide(&answers).is_err());
+    answers.remove("last");
+    assert!(input.decide(&answers).is_err());
+    input
+        .controls
+        .insert("extra".into(), ConfidenceControls::default());
+    assert!(input.validate().is_err());
+    input.controls.remove("extra");
+    input.controls.get_mut("last").unwrap().minimum_margin = -1.0;
+    assert!(input.validate().is_err());
+    input.controls.remove("last");
+    assert!(input.validate().is_err());
+}
+
 fn question() -> Question {
     serde_json::from_value(
         serde_json::json!({"type":"score", "instructions":"Rate load", "levels":[

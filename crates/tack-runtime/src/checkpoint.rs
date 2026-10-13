@@ -6,8 +6,11 @@ use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::{llama, qwen3};
 use serde::Serialize;
-use std::collections::BTreeSet;
-use tack_core::{validate_dataset, Case, Request, Split, ValidationError};
+use std::collections::{BTreeMap, BTreeSet};
+use tack_core::{
+    validate_dataset, Answer, Case, ConfidenceControls, DecisionInput, DecisionResult, Request,
+    Split, ValidationError,
+};
 
 const CPU_BACKEND: &str = if cfg!(feature = "accelerate") {
     "apple-accelerate"
@@ -59,6 +62,22 @@ pub struct LabelScore {
     pub token_log_probabilities: Vec<f64>,
     pub log_score: f64,
     pub probability: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OfflineDecision {
+    pub format: &'static str,
+    pub prepared: PreparedInput,
+    pub controls: BTreeMap<String, ConfidenceControls>,
+    pub score_format: &'static str,
+    pub runtime: &'static str,
+    pub device: &'static str,
+    pub precision: &'static str,
+    pub cpu_backend: &'static str,
+    pub weights_sha256: String,
+    pub calibrated: bool,
+    pub prefix_cache_reused: bool,
+    pub decisions: BTreeMap<String, DecisionResult>,
 }
 
 // Pinned Qwen ConcatKvCache and Llama Cache append by allocating new tensors.
@@ -269,6 +288,54 @@ impl LocalTokenizer {
         self.score_inputs(inputs, true, true)
     }
 
+    fn admit_decision(&self, input: &DecisionInput) -> Result<Vec<ScoredRequest>, ValidationError> {
+        input.validate()?;
+        // The draft contract allows 32 questions with up to 256 labels each.
+        self.admit_scoring_inputs(std::slice::from_ref(&input.request), 1, 32 * 256)
+    }
+
+    /// Offline, uncalibrated decisions. Admit the full request before loading weights.
+    pub fn decide(&self, input: &DecisionInput) -> Result<OfflineDecision, ValidationError> {
+        let admitted = self.admit_decision(input)?;
+        let mut scores = self.score_inputs(admitted, true, false)?;
+        if scores.inputs.len() != 1 {
+            return Err(error("decision scoring returned an invalid request count"));
+        }
+        let scored = scores.inputs.remove(0);
+        let answers = scored
+            .questions
+            .iter()
+            .map(|question| {
+                (
+                    question.question_id.clone(),
+                    Answer {
+                        probabilities: question
+                            .labels
+                            .iter()
+                            .map(|label| (label.label_id.clone(), label.probability))
+                            .collect(),
+                        abstained: false,
+                    },
+                )
+            })
+            .collect();
+        let decisions = input.decide(&answers)?;
+        Ok(OfflineDecision {
+            format: "tack-offline-decision-v1",
+            prepared: scored.prepared,
+            controls: input.controls.clone(),
+            score_format: scores.format,
+            runtime: scores.runtime,
+            device: scores.device,
+            precision: scores.precision,
+            cpu_backend: scores.cpu_backend,
+            weights_sha256: scores.weights_sha256,
+            calibrated: scores.calibrated,
+            prefix_cache_reused: scores.prefix_cache_reused,
+            decisions,
+        })
+    }
+
     fn admit_development(&self, cases: &[Case]) -> Result<Vec<ScoredRequest>, ValidationError> {
         validate_dataset(cases)?;
         let requests: Vec<_> = cases
@@ -377,7 +444,7 @@ mod tests {
             let mut vocab = vec![("[UNK]".into(), 0), ("<|im_end|>".into(), 1)];
             if distinguish {
                 vocab.extend([("\"no\"".into(), 2), ("\"yes\"".into(), 3)]);
-                vocab.extend((0..77).map(|i| (format!("\"label{i}\""), i + 4)));
+                vocab.extend((0..256).map(|i| (format!("\"label{i}\""), i + 4)));
             }
             let model = WordLevel::builder()
                 .vocab(vocab.into_iter().collect())
@@ -457,6 +524,52 @@ mod tests {
             .admit_scoring_inputs(std::slice::from_ref(&wide), 1_000, 50_000)
             .unwrap();
         assert_eq!(admitted[0].questions[0].labels.len(), 77);
+        let mut decision = DecisionInput {
+            request: wide.clone(),
+            controls: [("q".into(), ConfidenceControls::default())].into(),
+        };
+        assert_eq!(
+            local.admit_decision(&decision).unwrap()[0].questions[0]
+                .labels
+                .len(),
+            77
+        );
+        if let tack_core::Question::Choice { options, .. } =
+            decision.request.questions.get_mut("q").unwrap()
+        {
+            *options = (0..256)
+                .map(|i| tack_core::ChoiceOption {
+                    id: format!("label{i}"),
+                    description: format!("Label {i}"),
+                })
+                .collect();
+        }
+        assert_eq!(
+            local.admit_decision(&decision).unwrap()[0].questions[0]
+                .labels
+                .len(),
+            256
+        );
+        decision.controls.get_mut("q").unwrap().minimum_margin = -1.0;
+        assert!(local
+            .decide(&decision)
+            .unwrap_err()
+            .0
+            .contains("confidence thresholds"));
+        decision.controls.get_mut("q").unwrap().minimum_margin = 0.0;
+        let mut bad = request.questions["q"].clone();
+        if let tack_core::Question::YesNo { instructions } = &mut bad {
+            *instructions = " ".into();
+        }
+        decision.request.questions.insert("z-invalid".into(), bad);
+        decision
+            .controls
+            .insert("z-invalid".into(), ConfidenceControls::default());
+        assert!(local
+            .decide(&decision)
+            .unwrap_err()
+            .0
+            .contains("instructions"));
         let case = |id: &str, split, mut request: Request| {
             request.state = serde_json::json!(id);
             Case {

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{contract::validate_distribution, require, Answer, Question, ValidationError};
+use crate::{contract::validate_distribution, require, Answer, Question, Request, ValidationError};
 
 /// Caller thresholds on the supplied distribution. They do not establish calibration.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -10,6 +10,62 @@ use crate::{contract::validate_distribution, require, Answer, Question, Validati
 pub struct ConfidenceControls {
     pub minimum_top_probability: f64,
     pub minimum_margin: f64,
+}
+
+impl ConfidenceControls {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        for threshold in [self.minimum_top_probability, self.minimum_margin] {
+            require(
+                threshold.is_finite() && (0.0..=1.0).contains(&threshold),
+                "confidence thresholds must be finite and in [0, 1]",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// One offline request with explicit controls for every question. No implicit thresholds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionInput {
+    pub request: Request,
+    pub controls: BTreeMap<String, ConfidenceControls>,
+}
+
+impl DecisionInput {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.request.validate()?;
+        require(
+            self.controls.keys().eq(self.request.questions.keys()),
+            "confidence controls must exactly match question IDs",
+        )?;
+        for controls in self.controls.values() {
+            controls.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Validate all inputs and answers before exposing any decisions to the caller.
+    pub fn decide(
+        &self,
+        answers: &BTreeMap<String, Answer>,
+    ) -> Result<BTreeMap<String, DecisionResult>, ValidationError> {
+        self.validate()?;
+        require(
+            answers.keys().eq(self.request.questions.keys()),
+            "answers must exactly match question IDs",
+        )?;
+        self.request
+            .questions
+            .iter()
+            .map(|(id, question)| {
+                Ok((
+                    id.clone(),
+                    decide(question, &answers[id], &self.controls[id])?,
+                ))
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -48,12 +104,7 @@ pub fn decide(
     controls: &ConfidenceControls,
 ) -> Result<DecisionResult, ValidationError> {
     question.validate()?;
-    for threshold in [controls.minimum_top_probability, controls.minimum_margin] {
-        require(
-            threshold.is_finite() && (0.0..=1.0).contains(&threshold),
-            "confidence thresholds must be finite and in [0, 1]",
-        )?;
-    }
+    controls.validate()?;
     let labels = question.labels();
     validate_distribution(&labels, &answer.probabilities)?;
     let mut ranked = labels;

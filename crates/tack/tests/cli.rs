@@ -48,6 +48,40 @@ fn fixture_directories_are_unique_when_clock_values_match() {
     assert!(second.0.is_dir());
 }
 
+#[cfg(feature = "checkpoint")]
+#[test]
+fn decide_rejects_invalid_controls_before_loading_assets_without_partial_output() {
+    let fixture = Fixture::new();
+    let input = fixture.0.join("decision.json");
+    std::fs::write(&input, r#"{"request":{"version":1,"state":"ready","questions":{"one":{"type":"yes_no","instructions":"Ready?"}}},"controls":{"one":{"minimum_top_probability":1.1,"minimum_margin":0.0}}}"#).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_tack"))
+        .args(["decide", "missing-model-root", "smollm2-360m-instruct"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("confidence thresholds"));
+    std::fs::write(&input, r#"{"request":{},"request":{},"controls":{}}"#).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_tack"))
+        .args(["decide", "missing-model-root", "smollm2-360m-instruct"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("invalid decision input JSON"));
+    std::fs::write(&input, vec![b' '; 262_145]).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_tack"))
+        .args(["decide", "missing-model-root", "smollm2-360m-instruct"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("256 KiB"));
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);

@@ -40,6 +40,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         #[cfg(feature = "checkpoint")]
+        [command, root, model, input] if command == "decide" => {
+            let mut text = String::new();
+            File::open(input)?.take(262_145).read_to_string(&mut text)?;
+            if text.len() > 262_144 { return Err("decision input exceeds 256 KiB".into()); }
+            let input: tack_core::DecisionInput = parse_json(&text).map_err(|_| "invalid decision input JSON")?;
+            input.validate()?;
+            let local = tack_runtime::LocalTokenizer::load(std::path::Path::new(root), model)?;
+            let result = local.decide(&input)?;
+            println!("{}", serde_json::to_string(&result)?);
+        }
+        #[cfg(feature = "checkpoint")]
         [command, root, model, requests] if command == "check-forward" || command == "check-forward-cached" => {
             let mut text = String::new();
             File::open(requests)?.take(131_073).read_to_string(&mut text)?;
@@ -115,7 +126,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             report.input_sha256 = Some(InputDigests { data: data_digest, predictions: Some(prediction_digest) });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        _ => return Err("usage: tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET\nNo calibrated decision backend is installed.".into()),
+        _ => return Err("usage: tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET\nNo calibrated decision backend is installed.".into()),
     }
     Ok(())
 }
