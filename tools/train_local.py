@@ -1,0 +1,239 @@
+"""Offline CPU full-weight pilot training. Train split only; no quality or calibration claim."""
+import argparse
+import hashlib
+import importlib.metadata
+import json
+import math
+import os
+from pathlib import Path
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import check_development_admission as admission
+from check_forward_parity import VERSIONS
+import model_assets
+
+require = model_assets.require
+
+
+def train_cases(records):
+    selected = [case for case in records if case['split'] == 'train']
+    require(bool(selected), 'dataset has no training cases')
+    require(len({case['id'] for case in selected}) == len(selected), 'duplicate training case ID')
+    return selected
+
+
+def sequence_nll(logits, prompt_length, answer_ids):
+    """Sum next-token NLL for the full JSON label and EOS; prompt tokens carry no loss."""
+    import torch
+    require(prompt_length >= 1 and bool(answer_ids), 'empty prompt or answer')
+    require(logits.ndim == 3 and logits.shape[0] == 1, 'loss needs a single sequence')
+    require(logits.shape[1] >= prompt_length + len(answer_ids) - 1, 'logits omit answer predictions')
+    positions = logits[0, prompt_length - 1:prompt_length + len(answer_ids) - 1].float()
+    targets = torch.tensor(answer_ids, dtype=torch.long, device=positions.device)
+    return torch.nn.functional.cross_entropy(positions, targets, reduction='sum')
+
+
+def train_loop(model, examples, steps, learning_rate, seed):
+    import torch
+    require(bool(examples) and 1 <= steps <= 10_000, 'training needs examples and 1..10000 steps')
+    require(math.isfinite(learning_rate) and 0 < learning_rate <= 0.1, 'invalid learning rate')
+    torch.manual_seed(seed)
+    torch.use_deterministic_algorithms(True)
+    model.train()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
+    order = list(range(len(examples)))
+    randomizer = random.Random(seed)
+    first = last = None
+    for step in range(steps):
+        if step % len(order) == 0:
+            randomizer.shuffle(order)
+        example = examples[order[step % len(order)]]
+        optimizer.zero_grad(set_to_none=True)
+        question_loss = 0.0
+        for answer in example['answers']:
+            ids = example['prompt_ids'] + answer['ids']
+            tokens = torch.tensor([ids], dtype=torch.long, device='cpu')
+            logits = model(input_ids=tokens, use_cache=False).logits
+            loss = sequence_nll(logits, len(example['prompt_ids']), answer['ids']) * answer['weight']
+            require(bool(torch.isfinite(loss)), 'nonfinite training loss')
+            loss.backward()
+            question_loss += float(loss.detach())
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+        optimizer.step()
+        first = question_loss if first is None else first
+        last = question_loss
+    return {'steps': steps, 'first_step_nll': first, 'last_step_nll': last}
+
+
+def prepare_examples(binary, directory, key, pin, cases, tokenizer, config, temporary):
+    examples = []
+    end = tokenizer.token_to_id('<|im_end|>')
+    special = {id for id, token in tokenizer.get_added_tokens_decoder().items() if token.special}
+    require(end in special and config['eos_token_id'] == end, 'invalid pinned end token')
+    for case in cases:
+        require(case['split'] == 'train', 'non-training case reached preparation')
+        path = temporary / 'request.json'
+        path.write_text(json.dumps(case['request'], ensure_ascii=False), encoding='utf-8')
+        result = subprocess.run([str(binary.resolve()), 'prepare', str(directory.resolve()), key, str(path)],
+                                capture_output=True, text=True, timeout=30)
+        require(result.returncode == 0, 'Rust training preparation failed: ' + result.stderr)
+        prepared = json.loads(result.stdout, object_pairs_hook=model_assets.unique_object)
+        require(prepared['model'] == key and prepared['revision'] == pin['revision'], 'model identity differs')
+        require(prepared['format'] == 'tack-single-question-json-label-v1' and prepared['tokenizer_version'] == '0.23.2', 'input format differs')
+        require(prepared['tokenizer_sha256'] == pin['files']['tokenizer.json']['sha256'] and
+                prepared['template_sha256'] == pin['files']['tokenizer_config.json']['sha256'], 'tokenizer metadata differs')
+        require([item['question_id'] for item in prepared['questions']] == sorted(case['request']['questions']), 'prepared questions differ')
+        for item in prepared['questions']:
+            question_id = item['question_id']
+            question = case['request']['questions'][question_id]
+            require(json.loads(item['messages'][1]['content']) == {'version': 1, 'state': case['request']['state'], 'questions': {question_id: question}}, 'prepared question content differs')
+            prompt_ids = tokenizer.encode(item['prompt'], add_special_tokens=False).ids
+            require(prompt_ids == item['token_ids'] and len(prompt_ids) == item['token_count'], 'Rust/Python token IDs differ')
+            require(hashlib.sha256(item['prompt'].encode()).hexdigest() == item['prompt_sha256'], 'prompt hash differs')
+            require(1 <= len(prompt_ids) <= 2048, 'invalid prompt token budget')
+            lengths = admission.answer_lengths(tokenizer, question, end, special)
+            require(len(prompt_ids) + max(lengths) <= config['max_position_embeddings'], 'answer exceeds model context')
+            answers = []
+            for label in admission.answer_ids(question):
+                weight = case['targets'][question_id][label]
+                if weight > 0:
+                    text = json.dumps(label, ensure_ascii=False, separators=(',', ':')).replace('<', '\\u003c').replace('>', '\\u003e')
+                    answers.append({'ids': tokenizer.encode(text, add_special_tokens=False).ids + [end], 'weight': weight})
+            require(bool(answers), 'question has no positive target')
+            examples.append({'case_id': case['id'], 'question_id': question_id, 'prompt_ids': prompt_ids, 'answers': answers})
+            require(len(examples) <= 2_000, 'pilot training supports at most 2000 questions')
+    return examples
+
+
+def hash_file(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as source:
+        for block in iter(lambda: source.read(1_048_576), b''):
+            digest.update(block)
+    return {'size': path.stat().st_size, 'sha256': digest.hexdigest()}
+
+
+def publish_directory(source, output):
+    """Exclusive directory creation; training.json is the completion marker, linked last."""
+    output.mkdir()
+    linked = []
+    try:
+        files = sorted(path for path in source.iterdir() if path.name != 'training.json')
+        for path in files + [source / 'training.json']:
+            require(path.is_file() and not path.is_symlink(), 'invalid checkpoint export file')
+            destination = output / path.name
+            os.link(path, destination)
+            linked.append(destination)
+    except BaseException:
+        for path in reversed(linked):
+            path.unlink()
+        output.rmdir()
+        raise
+
+
+def worker(path):
+    import torch
+    from transformers import AutoModelForCausalLM
+    task = json.loads(path.read_text(), object_pairs_hook=model_assets.unique_object)
+    torch.set_num_threads(4)
+    torch.set_num_interop_threads(1)
+    torch.manual_seed(task['seed'])
+    model = AutoModelForCausalLM.from_pretrained(task['folder'], local_files_only=True,
+                                                trust_remote_code=False, use_safetensors=True,
+                                                dtype=torch.float32, attn_implementation='eager')
+    result = train_loop(model, task['examples'], task['steps'], task['learning_rate'], task['seed'])
+    model.eval()
+    model.save_pretrained(task['export'], push_to_hub=False, max_shard_size='50GB')
+    print(json.dumps(result, allow_nan=False))
+
+
+def main():
+    os.environ.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', HF_HUB_DISABLE_TELEMETRY='1', TOKENIZERS_PARALLELISM='false')
+    if len(sys.argv) == 3 and sys.argv[1] == '--worker':
+        worker(Path(sys.argv[2]))
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('binary', type=Path)
+    parser.add_argument('dataset', type=Path)
+    parser.add_argument('directory', type=Path)
+    parser.add_argument('--model', required=True, choices=('qwen3-0.6b', 'smollm2-360m-instruct'))
+    parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--steps', required=True, type=int)
+    parser.add_argument('--max-seconds', required=True, type=int)
+    parser.add_argument('--learning-rate', type=float, default=0.00001)
+    parser.add_argument('--seed', type=int, default=17)
+    args = parser.parse_args()
+    try:
+        require(1 <= args.steps <= 10_000 and 1 <= args.max_seconds <= 86_400, 'invalid step or time limit')
+        require(math.isfinite(args.learning_rate) and 0 < args.learning_rate <= 0.1, 'invalid learning rate')
+        require(0 <= args.seed <= 2**32 - 1, 'invalid seed')
+        require(not args.output.exists() and not args.output.is_symlink(), 'output already exists')
+        for package, version in VERSIONS.items():
+            require(importlib.metadata.version(package) == version, f'{package} must be {version}')
+        from tokenizers import Tokenizer
+        manifest = model_assets.load_manifest()
+        model_assets.verify_model(manifest, args.model, args.directory, require_weights=True)
+        pin = manifest['models'][args.model]
+        folder = (args.directory / args.model / pin['revision']).resolve()
+        tokenizer = Tokenizer.from_file(str(folder / 'tokenizer.json'))
+        tokenizer.no_padding()
+        tokenizer.no_truncation()
+        config = json.loads((folder / 'config.json').read_text())
+        with args.dataset.open('rb') as source:
+            data = source.read(admission.MAX_DATA_BYTES + 1)
+        require(len(data) <= admission.MAX_DATA_BYTES, 'dataset exceeds 128 MiB')
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.tack-training-', dir=args.output.parent) as temporary:
+            temporary = Path(temporary)
+            snapshot = temporary / 'dataset.jsonl'
+            snapshot.write_bytes(data)
+            validation = subprocess.run([str(args.binary.resolve()), 'validate', str(snapshot)], capture_output=True, text=True, timeout=30)
+            require(validation.returncode == 0, 'Rust dataset validation failed: ' + validation.stderr)
+            require(set(json.loads(validation.stdout)['splits']) == {'train','development','calibration','test'}, 'training requires all four splits')
+            cases = train_cases(admission.parse_records(data))
+            examples = prepare_examples(args.binary, args.directory, args.model, pin, cases, tokenizer, config, temporary)
+            export = temporary / 'export'
+            task = {'folder': str(folder), 'export': str(export), 'examples': examples,
+                    'steps': args.steps, 'learning_rate': args.learning_rate, 'seed': args.seed}
+            task_path = temporary / 'task.json'
+            task_path.write_text(json.dumps(task, allow_nan=False))
+            result = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--worker', str(task_path)],
+                                    capture_output=True, text=True, timeout=args.max_seconds)
+            require(result.returncode == 0, 'training worker failed: ' + result.stderr[-2000:])
+            losses = json.loads(result.stdout)
+            # Keep the pinned inference configuration and tokenizer unchanged.
+            shutil.copyfile(folder / 'config.json', export / 'config.json')
+            for name in ('tokenizer.json','tokenizer_config.json','generation_config.json','README.md','LICENSE'):
+                if (folder / name).exists():
+                    shutil.copyfile(folder / name, export / name)
+            require((export / 'model.safetensors').is_file(), 'training did not export a single safetensors checkpoint')
+            summary = {'format': 'tack-training-v1', 'base_model': args.model, 'base_revision': pin['revision'],
+                       'base_weights_sha256': pin['files']['model.safetensors']['sha256'],
+                       'data_sha256': hashlib.sha256(data).hexdigest(), 'split': 'train',
+                       'training_cases': len(cases), 'training_questions': len(examples),
+                       'training_sources': [json.loads(source) for source in sorted({json.dumps(case['source'], sort_keys=True) for case in cases})],
+                       'training_records_sha256': hashlib.sha256(json.dumps(cases, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode()).hexdigest(),
+                       'record_digest_encoding': 'python-json-sort-keys-array-v1', 'objective': 'complete-answer-token-nll-sum-v1',
+                       'runtime_versions': VERSIONS, 'device': 'cpu', 'precision': 'f32',
+                       'input_format': 'tack-single-question-json-label-v1',
+                       'optimizer': {'name': 'adamw', 'betas': [0.9, 0.999], 'eps': 1e-8, 'weight_decay': 0.01},
+                       'gradient_norm_limit': 1.0, 'torch_threads': 4, 'torch_interop_threads': 1,
+                       'deterministic_algorithms': True, 'training_tool_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                       'learning_rate': args.learning_rate, 'seed': args.seed, 'max_seconds': args.max_seconds,
+                       'calibrated': False, 'quality_accepted': False, **losses,
+                       'files': {path.name: hash_file(path) for path in export.iterdir()}}
+            (export / 'training.json').write_text(json.dumps(summary, sort_keys=True, allow_nan=False) + '\n')
+            publish_directory(export, args.output)
+            print(json.dumps(summary, sort_keys=True, allow_nan=False))
+        return 0
+    except (ValueError, OSError, ImportError, subprocess.SubprocessError) as error:
+        print('local training failed: ' + str(error).strip(), file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
