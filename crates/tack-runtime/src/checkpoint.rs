@@ -284,6 +284,32 @@ impl LocalTokenizer {
         self.score_inputs(inputs, true, false)
     }
 
+    /// Identity of the configured scoring pipeline. Scoring verifies checkpoint bytes
+    /// before loading tensors; this accessor alone does not run or accept the model.
+    pub fn calibration_model(&self) -> Result<tack_core::CalibrationModel, ValidationError> {
+        let identity = tack_core::CalibrationModel {
+            model: self.key.clone(),
+            revision: self.pin.revision.clone(),
+            weights_sha256: self.pin.files["model.safetensors"].sha256.clone(),
+            tokenizer_sha256: self.pin.files["tokenizer.json"].sha256.clone(),
+            template_sha256: self.template_sha256.clone(),
+            system_sha256: super::digest(super::SYSTEM.as_bytes()),
+            training_manifest_sha256: self
+                .trained
+                .as_ref()
+                .map(|trained| trained.training_manifest_sha256.clone()),
+            input_format: super::INPUT_FORMAT.into(),
+            score_format: SCORE_FORMAT.into(),
+            tokenizer_version: super::TOKENIZER_VERSION.into(),
+            runtime: "candle-0.11.0".into(),
+            device: "cpu".into(),
+            precision: "f32".into(),
+            cpu_backend: CPU_BACKEND.into(),
+        };
+        identity.validate()?;
+        Ok(identity)
+    }
+
     /// Scores every development case after validating split isolation for the full dataset.
     /// No training, calibration, or test request reaches token preparation or inference.
     pub fn score_development(&self, cases: &[Case]) -> Result<ScoredBatch, ValidationError> {
