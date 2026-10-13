@@ -40,6 +40,20 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         #[cfg(feature = "checkpoint")]
+        [command, root, model, input, fit] if command == "decide-fitted" => {
+            let input = read_decision_input(input)?;
+            let fit = read_confidence_fit(fit)?;
+            let local = tack_runtime::LocalTokenizer::load(std::path::Path::new(root), model)?;
+            println!("{}", serde_json::to_string(&local.decide_fitted(&input, &fit)?)?);
+        }
+        #[cfg(feature = "checkpoint")]
+        [command, export, input, fit] if command == "decide-fitted-trained" => {
+            let input = read_decision_input(input)?;
+            let fit = read_confidence_fit(fit)?;
+            let local = tack_runtime::LocalTokenizer::load_trained(std::path::Path::new(export))?;
+            println!("{}", serde_json::to_string(&local.decide_fitted(&input, &fit)?)?);
+        }
+        #[cfg(feature = "checkpoint")]
         [command, root, model, dataset, requirements] if command == "fit-confidence" => {
             let requirements = read_threshold_requirements(requirements)?;
             let (cases, _): (Vec<Case>, _) = read_jsonl(dataset)?;
@@ -196,7 +210,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             report.input_sha256 = Some(InputDigests { data: data_digest, predictions: Some(prediction_digest) });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        _ => return Err("usage: tack verify-trained EXPORT | tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack fit-confidence MODEL_ROOT MODEL DATASET REQUIREMENTS | tack fit-confidence-trained EXPORT DATASET REQUIREMENTS | tack fit-calibration MODEL_ROOT MODEL DATASET | tack fit-calibration-trained EXPORT DATASET | tack decide-calibrated MODEL_ROOT MODEL INPUT CALIBRATION | tack decide-calibrated-trained EXPORT INPUT CALIBRATION | tack score-development-trained EXPORT DATASET | tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET".into()),
+        _ => return Err("usage: tack verify-trained EXPORT | tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack decide-fitted MODEL_ROOT MODEL INPUT FIT | tack decide-fitted-trained EXPORT INPUT FIT | tack fit-confidence MODEL_ROOT MODEL DATASET REQUIREMENTS | tack fit-confidence-trained EXPORT DATASET REQUIREMENTS | tack fit-calibration MODEL_ROOT MODEL DATASET | tack fit-calibration-trained EXPORT DATASET | tack decide-calibrated MODEL_ROOT MODEL INPUT CALIBRATION | tack decide-calibrated-trained EXPORT INPUT CALIBRATION | tack score-development-trained EXPORT DATASET | tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET".into()),
     }
     Ok(0)
 }
@@ -242,6 +256,28 @@ fn read_calibration_artifact(
     }
     let artifact = parse_json(&text).map_err(|_| "invalid calibration artifact JSON")?;
     Ok(artifact)
+}
+
+#[cfg(feature = "checkpoint")]
+fn read_confidence_fit(
+    path: &str,
+) -> Result<tack_runtime::ConfidenceFit, Box<dyn std::error::Error>> {
+    let mut text = String::new();
+    File::open(path)?
+        .take(2_097_153)
+        .read_to_string(&mut text)?;
+    if text.len() > 2_097_152 {
+        return Err("confidence fit exceeds 2 MiB".into());
+    }
+    let fit: tack_runtime::ConfidenceFit =
+        parse_json(&text).map_err(|_| "invalid confidence fit JSON")?;
+    // Check the internal claims before assets. The runtime checks the loader's
+    // actual identity again before tensors; this identity is not trusted here.
+    fit.validate(&fit.calibration.model)?;
+    if !fit.selection.feasible {
+        return Err("confidence fit is infeasible".into());
+    }
+    Ok(fit)
 }
 
 #[cfg(feature = "checkpoint")]
