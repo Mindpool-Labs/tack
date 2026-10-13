@@ -9,10 +9,11 @@ and will retain its policy, placement, and execution authority checks.
 decisions and diagnostic scoring are available. A local Qwen pilot checkpoint has
 completed training and Python/Rust parity. Its first full trained-development trial
 failed all four yes/no gates. A second three-epoch trial is running.
-Optional Rust Metal inference now passes its authored parity fixtures. CPU remains
-the default. Python model training remains CPU-only; no Metal training path is
-implemented. There is no accepted model, fitted calibration, production decision
-API or Bowline adapter yet. A draft loopback HTTP server is available.** The request and
+Optional Rust Metal inference now passes its authored parity fixtures and a trained
+Qwen parity check. CPU remains the default. A one-step full-model MPS training probe
+passed, but Python's training runner remains CPU-only; no MPS training path is
+implemented. There is no accepted model, fitted calibration, production decision API
+or Bowline adapter yet. A draft loopback HTTP server is available.** The request and
 prediction formats are draft internal contracts. Packages are not published.
 
 ## Development direction
@@ -1248,11 +1249,32 @@ selects Qwen only for training trials. Trained export verification and actual
 trained parity passed. The first full trained-development run completed and failed
 quality gates; a second three-epoch trial is running. Final test cases remain
 reserved.
-Calibration, confidence controls, product-performance measurements, and runtime
-packaging remain. Metal parity passed only on authored fixtures; Linux CPU and NVIDIA
-checks remain pending. Python training still uses CPU; a tiny PyTorch MPS check did
-not add an MPS training path. Final worktree and local-branch cleanup
-is the last task, after needed local data is preserved.
+The trained Qwen v1 export passed this Metal parity command:
+
+```sh
+.venv/bin/python -O tools/check_forward_parity.py target/metal/release/tack data/training/qwen3-pilot-v1 \
+  --model qwen3-0.6b --trained --cached --wide-labels --device metal --cpu-backend metal \
+  --baseline-binary target/release/tack
+```
+
+It checked seven authored questions against Python CPU f32, including all 77 labels
+and 566 answer tokens. Scores for the six original questions also matched the CPU
+binary within the fixed limits; cached and separate Rust scores matched exactly.
+Against Python, maximum absolute probability,
+logit, and token log-probability differences were 6.067131330788483e-7,
+6.66528320323323e-5, and 6.675692883106876e-5. Top labels and repeated requests
+matched. The fixed parity gates did not change. This is a parity check, not a speed
+or quality claim.
+
+A separate one-step probe used the full pinned Qwen model on a MacBook Pro M5 Pro
+with 48 GB memory. It placed all parameters on MPS in f32 and trained on one already
+prepared training question with a 149-token prompt and six answer tokens. With
+deterministic algorithms enabled, loss, gradients, and weights remained finite after
+an AdamW step. It did not export a checkpoint. This does not add MPS support to the
+training runner or prove determinism across full runs. The CPU training trial remains
+in progress. Calibration, confidence controls, product-performance measurements,
+Linux CPU and NVIDIA checks, runtime packaging, and final worktree and local-branch
+cleanup remain.
 
 ## Release boundary
 
