@@ -357,6 +357,29 @@ whole request before loading tensors. Library callers can use
 `load_confidence_fit(json, expected_model)` and `LocalTokenizer::decide_fitted`.
 The loader permits a valid infeasible fit for inspection; decisions reject it.
 
+Library callers can use `LocalTokenizer::session(&fit)` to load weights once, then
+call `LocalSession::decide(&input)` for each request. Session creation checks the
+model identity and rejects an infeasible fit before loading tensors. The session
+owns a fixed copy of the fit. Each request passes the existing full admission
+checks before scoring and returns the same output as `decide_fitted`. Decisions
+require exclusive access to the session. Cached tensors are cleared after scoring,
+including scoring errors. This is a sequential library interface; a server and
+product latency measurements remain pending.
+
+The local-weight session check runs only when its asset path is supplied:
+
+```sh
+TACK_SESSION_MODELS="$PWD/data/models" RAYON_NUM_THREADS=4 cargo test -p tack-runtime \
+  --features accelerate --offline --lib loaded_session_matches
+```
+
+On other CPU targets, use `--features checkpoint`. The check uses authored requests
+and fits, and does not read calibration or final test records. It checks repeated
+requests, changed state, rejected inputs, recovery from a scoring error, and exact
+one-shot output equality for both pinned models. Temporary hard links let it check
+that decisions continue after the session's temporary weight path is removed.
+The original model files are preserved. This does not establish model quality.
+
 The runtime applies the saved mode temperature to complete label scores, then
 uses the greater of each fitted and caller threshold. Output `controls` contains
 these effective controls. Optional `confidence` records the complete fit, its
