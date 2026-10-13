@@ -155,6 +155,31 @@ path and is explicitly reported as a baseline with no model. It does not measure
 Tack accuracy or establish confidence calibration. Score expectation error alone
 does not measure distribution quality; Brier and log loss are reported alongside it.
 
+## Temperature scaling foundation
+
+The draft core library has `temperature_probabilities(log_scores, temperature)`
+and `fit_temperature(examples)` for scalar calibration math. They use complete
+finite label scores before softmax. Temperatures are restricted to `[0.05, 20]`.
+Positive temperature preserves mathematical rankings and ties. Very small floating
+point probabilities can underflow to zero; the method does not add a probability
+floor or drop labels.
+
+The fitter accepts 1 to 50,000 examples with 2 to 256 labels each, exact target-label
+coverage, and valid hard or soft target distributions. It minimizes mean target-
+weighted negative log likelihood in inverse-temperature space with 96 deterministic
+golden-section iterations. Identity and both bounds are candidates. Identity is
+retained if no tested candidate lowers the loss. The result contains the temperature,
+example count, before/after fitting loss, and whether the selected value is a bound.
+These losses use log scores directly, not rounded output probabilities.
+
+Analytic binary and multiclass tests check known fitted temperatures. Other tests
+check identity, score offsets, bounds, deterministic fitting, and invalid inputs.
+This is math only. It has no model binding, split selection, fitting CLI, confidence
+threshold selection, or inference integration yet. No real calibration dataset has
+been fitted. Callers of the math function must enforce data roles. The later model
+workflow must fix the model first and fit only on calibration data. Fitting loss
+does not establish held-out accuracy or enterprise reliability.
+
 ## Split roles and diagnostic pairs
 
 The draft Rust library also has `decide(question, answer, controls)` for supplied
