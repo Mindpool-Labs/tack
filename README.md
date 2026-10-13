@@ -99,6 +99,36 @@ their content. Keep the current calibration and final test data fixed.
 The validator detects shared family keys and normalized exact states across splits;
 it does not prove the absence of semantic similarity or pretrained-model exposure.
 
+The separate training-extension builder appends 156 training-only examples to a
+new file. It includes 72 choice cases with four task phrasings per category and
+all six option orders, 30 yes/no cases with two criterion phrasings and margins
+below, at, and above thresholds, and 54 ordered-score cases with explicit numeric
+ranges. Choice and score label IDs are neutral hash strings. It does not change
+the original generator, existing records, development selection, calibration,
+or final test data. It does not start training or establish model quality.
+
+```sh
+cargo build -p tack --offline
+python3 tools/build_training_extension.py target/debug/tack data/cases-development.jsonl \
+  --output data/cases-training-extension.jsonl
+```
+
+The builder validates the full input and combined data with Rust before publishing
+the new file. It preserves the original byte prefix, including record order and
+line endings, and adds a delimiter if the input lacks its final newline. Publishing
+refuses to replace an existing path. Temporary files are removed. Its stdout
+summary contains source and output digests, source attribution, added counts, and
+split counts. A temporary trial on the current dataset preserved all 3,130 records
+and produced byte-identical repeated outputs with 940 training, 779 development,
+783 calibration, and 784 test records. No permanent extended dataset has been
+created in this iteration. The active comparison uses the original dataset.
+An independent content check read 30 examples and checked all 156 labels from
+their request content. No label defects were found for these rules. The 72 choice
+records still contain only 12 distinct requests, and numeric wording remains
+regular. Content correctness supports limited training use; it does not establish
+training benefit or enterprise quality. Input limits, timeouts, missing splits,
+duplicate extension, and overwrite refusal have focused tests.
+
 ## Evaluate supplied predictions
 
 ```sh
