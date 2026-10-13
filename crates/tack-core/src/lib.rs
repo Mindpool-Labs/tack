@@ -7,6 +7,7 @@ mod dataset;
 mod decision;
 mod evaluation;
 mod json;
+mod thresholds;
 
 pub use calibration::{
     fit_temperature, temperature_probabilities, CalibrationExample, TemperatureFit,
@@ -28,6 +29,10 @@ pub use evaluation::{
     Prediction,
 };
 pub use json::parse_json;
+pub use thresholds::{
+    select_confidence_thresholds, ModeThresholds, ThresholdGroup, ThresholdRequirements,
+    ThresholdSelection,
+};
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
