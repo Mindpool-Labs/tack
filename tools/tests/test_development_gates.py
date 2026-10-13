@@ -15,6 +15,14 @@ import model_assets
 
 
 class GatePolicyTests(unittest.TestCase):
+    def test_device_backend_pairs_are_explicit(self):
+        self.assertTrue(gates.valid_device_backend('cpu', 'candle-gemm'))
+        self.assertTrue(gates.valid_device_backend('cpu', 'apple-accelerate'))
+        self.assertTrue(gates.valid_device_backend('metal', 'metal'))
+        for device, backend in [('metal', 'candle-gemm'), ('metal', 'apple-accelerate'),
+                                ('cpu', 'metal'), ('cuda', 'cuda')]:
+            self.assertFalse(gates.valid_device_backend(device, backend), (device, backend))
+
     def reports(self):
         groups = {f'development/synthetic/fixture/{mode}': {'questions': 20, 'accuracy': 0.95,
                   'brier': 0.1, 'log_loss': 0.2} for mode in ('choice', 'score', 'yes_no')}
@@ -185,6 +193,20 @@ class RustGateIntegrationTests(unittest.TestCase):
         self.assertEqual(result['development_cases'], 8)
         self.assertEqual(result['development_sources'], {'synthetic': 7, 'public': 1})
         self.assertEqual(result['digests'], self.scored['report']['digests'])
+
+    def test_metal_metadata_is_schema_admitted_without_claiming_gpu_execution(self):
+        scored = copy.deepcopy(self.scored)
+        scored['device'] = 'metal'
+        scored['cpu_backend'] = 'metal'
+        result = gates.check(self.binary, self.data, scored, self.manifest)
+        self.assertEqual(result['device'], 'metal')
+        self.assertTrue(result['pilot_gates_pass'])
+        for device, backend in [('metal', 'candle-gemm'), ('metal', 'apple-accelerate'),
+                                ('cpu', 'metal')]:
+            invalid = copy.deepcopy(scored)
+            invalid['device'], invalid['cpu_backend'] = device, backend
+            with self.assertRaisesRegex(ValueError, 'device/backend pair'):
+                gates.check(self.binary, self.data, invalid, self.manifest)
 
     def test_trained_reports_keep_verified_lineage_and_reject_missing_export(self):
         pin = self.manifest['models'][self.scored['model']]

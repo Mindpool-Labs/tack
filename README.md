@@ -9,8 +9,10 @@ and will retain its policy, placement, and execution authority checks.
 decisions and diagnostic scoring are available. A local Qwen pilot checkpoint has
 completed training and Python/Rust parity. Its first full trained-development trial
 failed all four yes/no gates. A second three-epoch trial is running.
-There is no accepted model, fitted calibration, production decision API or Bowline
-adapter yet. A draft loopback HTTP server is available.** The request and
+Optional Rust Metal inference now passes its authored parity fixtures. CPU remains
+the default. Python model training remains CPU-only; no Metal training path is
+implemented. There is no accepted model, fitted calibration, production decision
+API or Bowline adapter yet. A draft loopback HTTP server is available.** The request and
 prediction formats are draft internal contracts. Packages are not published.
 
 ## Development direction
@@ -869,7 +871,8 @@ The checker uses Rust to verify the export bytes, requires an exact match with t
 reported trained identity and weight hash, and recomputes all development metrics.
 It keeps the same pilot quality gates and returns the verified lineage. These checks
 bind the supplied evidence to files; they do not attest how predictions were made.
-No trained candidate has yet passed this complete inference and gate path.
+The first trained candidate completed this path and failed its quality gates. A
+second three-epoch trial is running.
 
 The existing parity checker also accepts `--trained`. Its directory argument then
 names one pilot export and `--model` is required. Rust verifies the files first;
@@ -1118,7 +1121,7 @@ only development cases, and admits all selected inputs before loading weights.
 Limits are 1,000 selected cases, 50,000 answer sequences, and 100 million estimated
 tokens of work (each label's prompt plus complete answer). Existing per-request,
 input, answer, and model context limits also apply. Any failure rejects the run;
-no case or label is dropped. The CPU f32 path uses one prompt prefill per question
+no case or label is dropped. The f32 path uses one prompt prefill per question
 and restores a separate cache branch for each label.
 
 The default checkpoint build uses Candle's GEMM backend. On macOS, the optional
@@ -1145,6 +1148,49 @@ Accelerate, including loading. The matching GEMM runs take 34.65 and 36.01 secon
 These single-case timings support run planning; they do not establish median or
 p95 product latency. The runs set `RAYON_NUM_THREADS=4` and leave Accelerate's thread
 limit at its default. A limit of one did not improve this sample's run time.
+
+### Optional Metal inference
+
+The optional `metal` feature adds Apple Metal inference to the Candle runtime. CPU
+remains the default. Set `TACK_DEVICE=cpu` to select CPU or `TACK_DEVICE=metal` to
+select Metal. The runtime reads this setting when it loads the tokenizer and keeps
+that selection for the loaded instance. An invalid setting is rejected. Selecting
+Metal requires a build with Metal support and an available Metal device. Otherwise,
+it returns an error without switching to CPU. Model weights and cache use f32 on the
+selected device; probability calculations remain on the CPU. Calibration and
+confidence-fit identity includes the device and backend, so CPU fits do not match
+Metal inference. The legacy
+`cpu_backend` output field contains `metal` for Metal runs.
+
+Build a CPU baseline if `target/release/tack` is not already the intended CPU
+checkpoint binary, then build Metal into its own target directory and compare it
+with both that CPU binary and the Python CPU f32 reference:
+
+```sh
+# Optional, when a CPU baseline is not already available at target/release/tack.
+cargo build -p tack --release --features checkpoint --locked --offline
+cargo build -p tack --release --features metal --locked --offline --target-dir target/metal
+.venv/bin/python -O tools/check_forward_parity.py target/metal/release/tack data/models \
+  --device metal --cpu-backend metal --cached --wide-labels \
+  --baseline-binary target/release/tack
+```
+
+Both pinned model families passed the seven authored questions across all three
+modes against the Python CPU f32 reference, including the 77-label fixture. For the
+six questions in the original four-request fixture, Metal also matched the CPU
+binary and its separate Rust prefix-scoring path against cached scores. Repeated
+Metal requests returned identical scores. Top labels matched each applicable
+comparison. The fixed maximum probability limit remains `0.0001`; the
+selected-logit and token-log-probability limits remain `0.001`.
+
+| Model | Maximum probability difference | Maximum selected-logit difference | Maximum token-log-probability difference |
+| --- | ---: | ---: | ---: |
+| Qwen3-0.6B | 0.0000038765 | 0.0002347357 | 0.0002117158 |
+| SmolLM2-360M-Instruct | 0.0000060851 | 0.0000434420 | 0.0000260809 |
+
+This verifies only the tested Metal operations and fixtures. It does not establish
+full trained-model parity, decision quality, broad operation coverage, or a speed
+gain. Load time, decision latency, and peak memory still need measurement.
 
 Output goes to stdout after the entire run succeeds. It contains model, tokenizer,
 template, runtime, precision, and scoring identities; development predictions;
@@ -1202,8 +1248,10 @@ selects Qwen only for training trials. Trained export verification and actual
 trained parity passed. The first full trained-development run completed and failed
 quality gates; a second three-epoch trial is running. Final test cases remain
 reserved.
-Calibration, confidence controls, runtime packaging, and hardware checks follow later.
-Linux CPU and NVIDIA checks remain pending. Final worktree and local-branch cleanup
+Calibration, confidence controls, product-performance measurements, and runtime
+packaging remain. Metal parity passed only on authored fixtures; Linux CPU and NVIDIA
+checks remain pending. Python training still uses CPU; a tiny PyTorch MPS check did
+not add an MPS training path. Final worktree and local-branch cleanup
 is the last task, after needed local data is preserved.
 
 ## Release boundary

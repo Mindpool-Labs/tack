@@ -129,6 +129,61 @@ pub struct LocalTokenizer {
     tokenizer: Tokenizer,
     template_sha256: String,
     trained: Option<TrainedIdentity>,
+    #[cfg(feature = "checkpoint")]
+    device: DeviceSelection,
+}
+
+#[cfg(any(feature = "checkpoint", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeviceSelection {
+    Cpu,
+    Metal,
+}
+
+#[cfg(any(feature = "checkpoint", test))]
+impl DeviceSelection {
+    #[cfg(feature = "checkpoint")]
+    fn from_environment() -> Result<Self, ValidationError> {
+        Self::parse(std::env::var_os("TACK_DEVICE").as_deref())
+    }
+
+    #[cfg(any(feature = "checkpoint", test))]
+    fn parse(value: Option<&std::ffi::OsStr>) -> Result<Self, ValidationError> {
+        let Some(value) = value else {
+            return Ok(Self::Cpu);
+        };
+        match value
+            .to_str()
+            .ok_or_else(|| error("TACK_DEVICE must be valid Unicode"))?
+        {
+            "cpu" => Ok(Self::Cpu),
+            "metal" if cfg!(feature = "metal") => Ok(Self::Metal),
+            "metal" => Err(error("Metal device support is not enabled")),
+            _ => Err(error("TACK_DEVICE must be cpu or metal")),
+        }
+    }
+
+    #[cfg(feature = "checkpoint")]
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Metal => "metal",
+        }
+    }
+
+    #[cfg(feature = "checkpoint")]
+    pub(crate) fn backend(self) -> &'static str {
+        match self {
+            Self::Cpu => {
+                if cfg!(feature = "accelerate") {
+                    "apple-accelerate"
+                } else {
+                    "candle-gemm"
+                }
+            }
+            Self::Metal => "metal",
+        }
+    }
 }
 
 fn checked_file(folder: &Path, name: &str, pin: &FilePin) -> Result<Vec<u8>, ValidationError> {
@@ -191,6 +246,8 @@ impl LocalTokenizer {
         folder: PathBuf,
         trained: Option<TrainedIdentity>,
     ) -> Result<Self, ValidationError> {
+        #[cfg(feature = "checkpoint")]
+        let device = DeviceSelection::from_environment()?;
         let mut tokenizer_bytes = Vec::new();
         let mut template_sha256 = String::new();
         for (name, file) in &pin.files {
@@ -216,6 +273,8 @@ impl LocalTokenizer {
             tokenizer,
             template_sha256,
             trained,
+            #[cfg(feature = "checkpoint")]
+            device,
         })
     }
 
@@ -287,6 +346,41 @@ pub use scoring::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_selection_defaults_to_cpu_and_rejects_invalid_values() {
+        assert_eq!(DeviceSelection::parse(None).unwrap(), DeviceSelection::Cpu);
+        assert_eq!(
+            DeviceSelection::parse(Some(std::ffi::OsStr::new("cpu"))).unwrap(),
+            DeviceSelection::Cpu
+        );
+        assert!(DeviceSelection::parse(Some(std::ffi::OsStr::new("cuda"))).is_err());
+        assert!(DeviceSelection::parse(Some(std::ffi::OsStr::new("CPU"))).is_err());
+    }
+
+    #[test]
+    fn metal_device_selection_requires_compiled_support() {
+        let result = DeviceSelection::parse(Some(std::ffi::OsStr::new("metal")));
+        if cfg!(feature = "metal") {
+            assert_eq!(result.unwrap(), DeviceSelection::Metal);
+        } else {
+            assert!(result
+                .unwrap_err()
+                .0
+                .contains("Metal device support is not enabled"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn device_selection_rejects_non_unicode_values() {
+        use std::os::unix::ffi::OsStrExt;
+        let invalid = std::ffi::OsStr::from_bytes(b"cpu\xff");
+        assert!(DeviceSelection::parse(Some(invalid))
+            .unwrap_err()
+            .0
+            .contains("valid Unicode"));
+    }
 
     #[test]
     fn asset_bytes_must_match_size_hash_and_regular_file() {

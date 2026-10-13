@@ -20,3 +20,4 @@ accelerate-src = { version = "=0.3.2", optional = true }
 [features]
 checkpoint = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers"]
 accelerate = ["checkpoint", "dep:accelerate-src", "candle-core/accelerate"]
+metal = ["checkpoint", "candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]

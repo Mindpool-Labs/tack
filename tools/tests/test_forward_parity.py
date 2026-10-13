@@ -10,6 +10,26 @@ import check_forward_parity as parity
 
 
 class ForwardParityTests(unittest.TestCase):
+    def test_device_backend_pairs_are_explicit(self):
+        self.assertTrue(parity.valid_device_backend('cpu', 'candle-gemm'))
+        self.assertTrue(parity.valid_device_backend('cpu', 'apple-accelerate'))
+        self.assertTrue(parity.valid_device_backend('metal', 'metal'))
+        for device, backend in [('metal', 'candle-gemm'), ('metal', 'apple-accelerate'),
+                                ('cpu', 'metal'), ('cuda', 'cuda')]:
+            self.assertFalse(parity.valid_device_backend(device, backend), (device, backend))
+
+    def test_runtime_identity_checks_selected_device_backend_precision_and_weights(self):
+        report = {'runtime': 'candle-0.11.0', 'device': 'metal', 'precision': 'f32',
+                  'cpu_backend': 'metal', 'weights_sha256': 'weights'}
+        parity.check_runtime_identity(report, 'metal', 'metal', 'weights')
+        for field, value in [('device', 'cpu'), ('cpu_backend', 'candle-gemm'),
+                             ('precision', 'f16'), ('weights_sha256', 'other')]:
+            changed = {**report, field: value}
+            with self.assertRaises(ValueError, msg=field):
+                parity.check_runtime_identity(changed, 'metal', 'metal', 'weights')
+        parity.check_runtime_identity({**report, 'device': 'cpu', 'cpu_backend': 'apple-accelerate'},
+                                      'cpu', None, 'weights')
+
     def test_trained_profile_binds_verified_export_and_requires_explicit_model(self):
         manifest = {'models': {'candidate': {'revision': 'revision', 'files': {
             'model.safetensors': {'sha256': 'base'}}}}}

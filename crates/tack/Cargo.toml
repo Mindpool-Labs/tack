@@ -21,5 +21,6 @@ subtle = { version = "=2.6.1", optional = true }
 [features]
 checkpoint = ["tack-runtime/checkpoint"]
 accelerate = ["checkpoint", "tack-runtime/accelerate"]
+metal = ["checkpoint", "tack-runtime/metal"]
 
 server = ["checkpoint", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tokio", "dep:subtle"]
