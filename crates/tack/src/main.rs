@@ -40,6 +40,22 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         #[cfg(feature = "checkpoint")]
+        [command, root, model, dataset, fit] if command == "score-test-fitted" => {
+            let fit = read_confidence_fit(fit)?;
+            let (cases, digest): (Vec<Case>, _) = read_jsonl(dataset)?;
+            validate_dataset(&cases)?;
+            let local = tack_runtime::LocalTokenizer::load(std::path::Path::new(root), model)?;
+            return print_heldout(&local, &cases, digest, &fit);
+        }
+        #[cfg(feature = "checkpoint")]
+        [command, export, dataset, fit] if command == "score-test-fitted-trained" => {
+            let fit = read_confidence_fit(fit)?;
+            let (cases, digest): (Vec<Case>, _) = read_jsonl(dataset)?;
+            validate_dataset(&cases)?;
+            let local = tack_runtime::LocalTokenizer::load_trained(std::path::Path::new(export))?;
+            return print_heldout(&local, &cases, digest, &fit);
+        }
+        #[cfg(feature = "checkpoint")]
         [command, root, model, input, fit] if command == "decide-fitted" => {
             let input = read_decision_input(input)?;
             let fit = read_confidence_fit(fit)?;
@@ -210,7 +226,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             report.input_sha256 = Some(InputDigests { data: data_digest, predictions: Some(prediction_digest) });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        _ => return Err("usage: tack verify-trained EXPORT | tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack decide-fitted MODEL_ROOT MODEL INPUT FIT | tack decide-fitted-trained EXPORT INPUT FIT | tack fit-confidence MODEL_ROOT MODEL DATASET REQUIREMENTS | tack fit-confidence-trained EXPORT DATASET REQUIREMENTS | tack fit-calibration MODEL_ROOT MODEL DATASET | tack fit-calibration-trained EXPORT DATASET | tack decide-calibrated MODEL_ROOT MODEL INPUT CALIBRATION | tack decide-calibrated-trained EXPORT INPUT CALIBRATION | tack score-development-trained EXPORT DATASET | tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET".into()),
+        _ => return Err("usage: tack verify-trained EXPORT | tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack score-test-fitted MODEL_ROOT MODEL DATASET FIT | tack score-test-fitted-trained EXPORT DATASET FIT | tack decide-fitted MODEL_ROOT MODEL INPUT FIT | tack decide-fitted-trained EXPORT INPUT FIT | tack fit-confidence MODEL_ROOT MODEL DATASET REQUIREMENTS | tack fit-confidence-trained EXPORT DATASET REQUIREMENTS | tack fit-calibration MODEL_ROOT MODEL DATASET | tack fit-calibration-trained EXPORT DATASET | tack decide-calibrated MODEL_ROOT MODEL INPUT CALIBRATION | tack decide-calibrated-trained EXPORT INPUT CALIBRATION | tack score-development-trained EXPORT DATASET | tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET".into()),
     }
     Ok(0)
 }
@@ -341,6 +357,26 @@ fn print_development(
     }
     println!("{}", serde_json::to_string(&output)?);
     Ok(())
+}
+
+#[cfg(feature = "checkpoint")]
+fn print_heldout(
+    local: &tack_runtime::LocalTokenizer,
+    cases: &[Case],
+    data: String,
+    fit: &tack_runtime::ConfidenceFit,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let mut result = local.score_test_fitted(cases, fit)?;
+    result.report.input_sha256 = Some(InputDigests {
+        data,
+        predictions: None,
+    });
+    println!("{}", serde_json::to_string(&result)?);
+    Ok(if result.point_estimate_pilot_passed {
+        0
+    } else {
+        2
+    })
 }
 
 fn uniform_predictions(cases: &[Case]) -> Vec<Prediction> {
