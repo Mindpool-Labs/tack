@@ -1,4 +1,4 @@
-"""Offline CPU full-weight pilot training. Train split only; no quality or calibration claim."""
+"""Offline CPU or Apple MPS full-weight pilot training. Train split only; no quality or calibration claim."""
 import argparse
 import hashlib
 import importlib.metadata
@@ -17,6 +17,17 @@ from check_forward_parity import VERSIONS
 import model_assets
 
 require = model_assets.require
+
+
+def select_device(name):
+    require(name in ('cpu', 'mps'), 'unsupported training device')
+    if name == 'cpu':
+        return 'cpu'
+    require(os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK') != '1',
+            'MPS training does not allow PyTorch CPU fallback')
+    import torch
+    require(torch.backends.mps.is_available(), 'MPS training device is unavailable')
+    return 'mps'
 
 
 def train_cases(records):
@@ -44,6 +55,7 @@ def train_loop(model, examples, steps, learning_rate, seed):
     torch.manual_seed(seed)
     torch.use_deterministic_algorithms(True)
     model.train()
+    device = next(model.parameters()).device
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
     order = list(range(len(examples)))
     randomizer = random.Random(seed)
@@ -56,7 +68,7 @@ def train_loop(model, examples, steps, learning_rate, seed):
         question_loss = 0.0
         for answer in example['answers']:
             ids = example['prompt_ids'] + answer['ids']
-            tokens = torch.tensor([ids], dtype=torch.long, device='cpu')
+            tokens = torch.tensor([ids], dtype=torch.long, device=device)
             logits = model(input_ids=tokens, use_cache=False).logits
             loss = sequence_nll(logits, len(example['prompt_ids']), answer['ids']) * answer['weight']
             require(bool(torch.isfinite(loss)), 'nonfinite training loss')
@@ -139,14 +151,16 @@ def worker(path):
     import torch
     from transformers import AutoModelForCausalLM
     task = json.loads(path.read_text(), object_pairs_hook=model_assets.unique_object)
+    device = select_device(task.get('device', 'cpu'))
     torch.set_num_threads(4)
     torch.set_num_interop_threads(1)
     torch.manual_seed(task['seed'])
     model = AutoModelForCausalLM.from_pretrained(task['folder'], local_files_only=True,
                                                 trust_remote_code=False, use_safetensors=True,
-                                                dtype=torch.float32, attn_implementation='eager')
+                                                dtype=torch.float32, attn_implementation='eager').to(device)
     result = train_loop(model, task['examples'], task['steps'], task['learning_rate'], task['seed'])
     model.eval()
+    model.to('cpu')
     model.save_pretrained(task['export'], push_to_hub=False, max_shard_size='50GB')
     print(json.dumps(result, allow_nan=False))
 
@@ -166,8 +180,10 @@ def main():
     parser.add_argument('--max-seconds', required=True, type=int)
     parser.add_argument('--learning-rate', type=float, default=0.00001)
     parser.add_argument('--seed', type=int, default=17)
+    parser.add_argument('--device', choices=('cpu', 'mps'), default='cpu')
     args = parser.parse_args()
     try:
+        device = select_device(args.device)
         require(1 <= args.steps <= 10_000 and 1 <= args.max_seconds <= 86_400, 'invalid step or time limit')
         require(math.isfinite(args.learning_rate) and 0 < args.learning_rate <= 0.1, 'invalid learning rate')
         require(0 <= args.seed <= 2**32 - 1, 'invalid seed')
@@ -198,7 +214,8 @@ def main():
             examples = prepare_examples(args.binary, args.directory, args.model, pin, cases, tokenizer, config, temporary)
             export = temporary / 'export'
             task = {'folder': str(folder), 'export': str(export), 'examples': examples,
-                    'steps': args.steps, 'learning_rate': args.learning_rate, 'seed': args.seed}
+                    'steps': args.steps, 'learning_rate': args.learning_rate, 'seed': args.seed,
+                    'device': device}
             task_path = temporary / 'task.json'
             task_path.write_text(json.dumps(task, allow_nan=False))
             result = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--worker', str(task_path)],
@@ -218,7 +235,7 @@ def main():
                        'training_sources': [json.loads(source) for source in sorted({json.dumps(case['source'], sort_keys=True) for case in cases})],
                        'training_records_sha256': hashlib.sha256(json.dumps(cases, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode()).hexdigest(),
                        'record_digest_encoding': 'python-json-sort-keys-array-v1', 'objective': 'complete-answer-token-nll-sum-v1',
-                       'runtime_versions': VERSIONS, 'device': 'cpu', 'precision': 'f32',
+                       'runtime_versions': VERSIONS, 'device': device, 'precision': 'f32',
                        'input_format': 'tack-single-question-json-label-v1',
                        'optimizer': {'name': 'adamw', 'betas': [0.9, 0.999], 'eps': 1e-8, 'weight_decay': 0.01},
                        'gradient_norm_limit': 1.0, 'torch_threads': 4, 'torch_interop_threads': 1,

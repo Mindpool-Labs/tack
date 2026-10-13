@@ -135,7 +135,7 @@ fn validate_record(record: &TrainingRecord, base: &ModelPin) -> Result<(), Valid
         record.input_format == INPUT_FORMAT
             && record.record_digest_encoding == "python-json-sort-keys-array-v1"
             && record.objective == "complete-answer-token-nll-sum-v1"
-            && record.device == "cpu"
+            && matches!(record.device.as_str(), "cpu" | "mps")
             && record.precision == "f32",
         "unsupported training format or method",
     )?;
@@ -385,6 +385,30 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.folder).unwrap();
         }
+    }
+
+    #[test]
+    fn training_device_admits_cpu_and_mps_f32_only() {
+        let f = Fixture::new();
+        let mut record: TrainingRecord = serde_json::from_value(f.record.clone()).unwrap();
+        assert!(validate_record(&record, &f.pin).is_ok());
+
+        record.device = "mps".into();
+        assert!(validate_record(&record, &f.pin).is_ok());
+
+        for device in ["cuda", "unknown"] {
+            record.device = device.into();
+            assert!(
+                validate_record(&record, &f.pin).is_err(),
+                "accepted device {device}"
+            );
+        }
+        record.device = "mps".into();
+        record.precision = "f16".into();
+        assert!(
+            validate_record(&record, &f.pin).is_err(),
+            "accepted MPS/f16 training"
+        );
     }
 
     #[test]
