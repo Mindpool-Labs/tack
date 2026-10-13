@@ -319,3 +319,22 @@ fn calibrated_decisions_reject_bad_artifacts_before_loading_assets() {
         }
     }
 }
+
+#[cfg(feature = "checkpoint")]
+#[test]
+fn calibration_fitting_validates_dataset_before_loading_model_assets() {
+    let fixture = Fixture::new();
+    let dataset = fixture.0.join("invalid.jsonl");
+    std::fs::write(&dataset, "{\"id\":1,\"id\":2}\n").unwrap();
+    for command in ["fit-calibration", "fit-calibration-trained"] {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_tack"));
+        process.args([command, "missing-model-root"]);
+        if command == "fit-calibration" {
+            process.arg("smollm2-360m-instruct");
+        }
+        let result = process.arg(&dataset).output().unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("invalid JSON record"));
+    }
+}
