@@ -207,10 +207,9 @@ the artifact again on each use, validates the question and exact label coverage,
 and applies that mode's temperature. The expected identity must come from the
 runtime loader used for scoring. Saved JSON round trips preserve the f64 values.
 Tests check known fitted probabilities, model mismatches, malformed metadata,
-duplicate keys, and input size. This is library support; the offline inference
-command is not connected to saved calibration yet.
-There is no fitting CLI, confidence threshold selection, or
-calibrated inference integration yet. No real calibration dataset has been fitted.
+duplicate keys, and input size. Offline inference can apply a saved artifact as
+described below. There is no fitting CLI or confidence threshold selection yet.
+No real calibration dataset has been fitted.
 The model must be fixed before that step. Fitting loss does not establish held-out
 accuracy or enterprise reliability.
 
@@ -263,8 +262,37 @@ weight and prompt hashes, runtime, device, precision, scoring format, the suppli
 controls, and the decisions. It states `calibrated: false`. Selected results
 contain a label; uncertain results contain a reason. Probabilities remain available
 in both cases; score questions also retain their expected score. This is a draft candidate-model interface,
-not a trained Tack model or a measured reliability claim. Calibration fitting,
+not a trained Tack model or a measured reliability claim. Calibration fitting on real data,
 threshold selection, server support, and Bowline integration remain to be built.
+
+The separate calibrated commands apply a saved artifact to a base or trained model:
+
+```sh
+target/debug/tack decide-calibrated data/models MODEL INPUT CALIBRATION
+target/debug/tack decide-calibrated-trained EXPORT INPUT CALIBRATION
+```
+
+They validate the decision input and read at most 1 MiB of strict calibration JSON
+before opening model assets. The runtime checks the artifact against its full
+configured model identity, then admits the full request before loading tensors.
+Every label's complete raw sequence log score enters the saved temperature for
+that question's mode. Caller confidence controls apply to the resulting calibrated
+probabilities. Score expectations use those probabilities as well.
+
+The output retains format `tack-offline-decision-v1` and adds `calibration`, with
+the complete applied artifact and its `artifact_sha256`. This digest hashes compact
+Rust typed JSON serialization, not the original file bytes. `calibrated: true`
+means the saved temperature was applied. It does not mean the model or fitting
+claims passed quality acceptance. The original commands remain uncalibrated and
+omit `calibration`. No artifact grants policy or execution authority.
+
+A temporary authored smoke check used SmolLM2 and a hand-set temperature of two
+for each mode. All three distributions matched the complete raw-score temperature
+calculation within `1e-12`; controls returned uncertain results and output included
+the applied artifact identity. A weight-identity mismatch failed with empty stdout.
+This verifies command operation, not calibration quality. The temporary fixture
+was removed; no calibration or final test records were used. A real trained export
+has not yet passed this command.
 
 A temporary local smoke check ran both pinned candidates on one authored request
 with choice, score, and yes/no questions. Both returned all three results with

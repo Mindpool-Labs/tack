@@ -39,6 +39,20 @@ fn read_jsonl<T: serde::de::DeserializeOwned>(
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        #[cfg(feature = "checkpoint")]
+        [command, root, model, input, calibration] if command == "decide-calibrated" => {
+            let input = read_decision_input(input)?;
+            let calibration = read_calibration_artifact(calibration)?;
+            let local = tack_runtime::LocalTokenizer::load(std::path::Path::new(root), model)?;
+            println!("{}", serde_json::to_string(&local.decide_calibrated(&input, &calibration)?)?);
+        }
+        #[cfg(feature = "checkpoint")]
+        [command, export, input, calibration] if command == "decide-calibrated-trained" => {
+            let input = read_decision_input(input)?;
+            let calibration = read_calibration_artifact(calibration)?;
+            let local = tack_runtime::LocalTokenizer::load_trained(std::path::Path::new(export))?;
+            println!("{}", serde_json::to_string(&local.decide_calibrated(&input, &calibration)?)?);
+        }
         [command, export] if command == "verify-trained" => {
             let local = tack_runtime::LocalTokenizer::load_trained(std::path::Path::new(export))?;
             println!("{}", serde_json::to_string(local.trained_identity().ok_or("missing trained identity")?)?);
@@ -148,9 +162,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             report.input_sha256 = Some(InputDigests { data: data_digest, predictions: Some(prediction_digest) });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        _ => return Err("usage: tack verify-trained EXPORT | tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack score-development-trained EXPORT DATASET | tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET\nNo calibrated decision backend is installed.".into()),
+        _ => return Err("usage: tack verify-trained EXPORT | tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack decide-calibrated MODEL_ROOT MODEL INPUT CALIBRATION | tack decide-calibrated-trained EXPORT INPUT CALIBRATION | tack score-development-trained EXPORT DATASET | tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET".into()),
     }
     Ok(())
+}
+
+#[cfg(feature = "checkpoint")]
+fn read_decision_input(path: &str) -> Result<tack_core::DecisionInput, Box<dyn std::error::Error>> {
+    let mut text = String::new();
+    File::open(path)?.take(262_145).read_to_string(&mut text)?;
+    if text.len() > 262_144 {
+        return Err("decision input exceeds 256 KiB".into());
+    }
+    let input: tack_core::DecisionInput =
+        parse_json(&text).map_err(|_| "invalid decision input JSON")?;
+    input.validate()?;
+    Ok(input)
+}
+
+#[cfg(feature = "checkpoint")]
+fn read_calibration_artifact(
+    path: &str,
+) -> Result<tack_core::CalibrationArtifact, Box<dyn std::error::Error>> {
+    let mut text = String::new();
+    File::open(path)?
+        .take(1_048_577)
+        .read_to_string(&mut text)?;
+    if text.len() > 1_048_576 {
+        return Err("calibration artifact exceeds 1 MiB".into());
+    }
+    let artifact = parse_json(&text).map_err(|_| "invalid calibration artifact JSON")?;
+    Ok(artifact)
 }
 
 #[cfg(feature = "checkpoint")]
