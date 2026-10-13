@@ -357,7 +357,35 @@ impl Model {
     }
 }
 
+/// A sequential offline session with one loaded checkpoint and a fixed confidence fit.
+/// Each decision uses an independent cache. Exclusive access prevents overlapping requests.
+pub struct LocalSession<'a> {
+    local: &'a LocalTokenizer,
+    fit: ConfidenceFit,
+    model: Model,
+}
+
+impl LocalSession<'_> {
+    pub fn decide(&mut self, input: &DecisionInput) -> Result<OfflineDecision, ValidationError> {
+        self.local
+            .decide_fitted_using_model(input, &self.fit, Some(&mut self.model))
+    }
+}
+
 impl LocalTokenizer {
+    /// Validate a feasible fit before loading weights once for repeated decisions.
+    pub fn session(&self, fit: &ConfidenceFit) -> Result<LocalSession<'_>, ValidationError> {
+        fit.validate(&self.calibration_model()?)?;
+        if !fit.selection.feasible {
+            return Err(error("confidence fit is infeasible"));
+        }
+        Ok(LocalSession {
+            local: self,
+            fit: fit.clone(),
+            model: self.load_checkpoint()?,
+        })
+    }
+
     fn load_checkpoint(&self) -> Result<Model, ValidationError> {
         let config = checked_file(&self.folder, "config.json", &self.pin.files["config.json"])?;
         let weights = checked_file(
@@ -797,11 +825,20 @@ impl LocalTokenizer {
         input: &DecisionInput,
         fit: &ConfidenceFit,
     ) -> Result<OfflineDecision, ValidationError> {
+        self.decide_fitted_using_model(input, fit, None)
+    }
+
+    fn decide_fitted_using_model(
+        &self,
+        input: &DecisionInput,
+        fit: &ConfidenceFit,
+        model: Option<&mut Model>,
+    ) -> Result<OfflineDecision, ValidationError> {
         input.validate()?;
         let effective = fit.effective_input(input, &self.calibration_model()?)?;
         let bytes =
             serde_json::to_vec(fit).map_err(|_| error("cannot serialize confidence fit"))?;
-        let mut output = self.decide_with_calibration(&effective, Some(&fit.calibration))?;
+        let mut output = self.decide_using_model(&effective, Some(&fit.calibration), model)?;
         output.confidence = Some(AppliedConfidence {
             fit_sha256: super::digest(&bytes),
             fit: fit.clone(),
@@ -814,6 +851,15 @@ impl LocalTokenizer {
         &self,
         input: &DecisionInput,
         calibration: Option<&CalibrationArtifact>,
+    ) -> Result<OfflineDecision, ValidationError> {
+        self.decide_using_model(input, calibration, None)
+    }
+
+    fn decide_using_model(
+        &self,
+        input: &DecisionInput,
+        calibration: Option<&CalibrationArtifact>,
+        loaded: Option<&mut Model>,
     ) -> Result<OfflineDecision, ValidationError> {
         input.validate()?;
         let model = calibration.map(|_| self.calibration_model()).transpose()?;
@@ -833,7 +879,10 @@ impl LocalTokenizer {
             None
         };
         let admitted = self.admit_decision(input)?;
-        let mut scores = self.score_inputs(admitted, true, None)?;
+        let mut scores = match loaded {
+            Some(model) => self.score_inputs_with_model(model, admitted, true, None)?,
+            None => self.score_inputs(admitted, true, None)?,
+        };
         if scores.inputs.len() != 1 {
             return Err(error("decision scoring returned an invalid request count"));
         }
@@ -902,7 +951,7 @@ impl LocalTokenizer {
 
     fn score_inputs(
         &self,
-        mut inputs: Vec<ScoredRequest>,
+        inputs: Vec<ScoredRequest>,
         reuse_prefix: bool,
         progress: Option<Split>,
     ) -> Result<ScoredBatch, ValidationError> {
@@ -919,70 +968,93 @@ impl LocalTokenizer {
             );
         }
         let mut model = self.load_checkpoint()?;
-        for (case_index, input) in inputs.iter_mut().enumerate() {
-            for (prepared, question) in input.prepared.questions.iter().zip(&mut input.questions) {
-                let prefix = if reuse_prefix {
-                    model.reset();
-                    let logits = model.forward(&prepared.token_ids, 0)?;
-                    Some((model.clone(), logits))
-                } else {
-                    None
-                };
-                for label in &mut question.labels {
-                    let mut logits = if let Some((snapshot, logits)) = &prefix {
-                        model = snapshot.clone();
-                        logits.clone()
-                    } else {
+        self.score_inputs_with_model(&mut model, inputs, reuse_prefix, progress)
+    }
+
+    fn score_inputs_with_model(
+        &self,
+        model: &mut Model,
+        mut inputs: Vec<ScoredRequest>,
+        reuse_prefix: bool,
+        progress: Option<Split>,
+    ) -> Result<ScoredBatch, ValidationError> {
+        let total = inputs.len();
+        let role = match progress {
+            Some(Split::Calibration) => "calibration",
+            Some(Split::Test) => "test",
+            _ => "development",
+        };
+        model.reset();
+        let result = (|| {
+            for (case_index, input) in inputs.iter_mut().enumerate() {
+                for (prepared, question) in
+                    input.prepared.questions.iter().zip(&mut input.questions)
+                {
+                    let prefix = if reuse_prefix {
                         model.reset();
-                        model.forward(&prepared.token_ids, 0)?
+                        let logits = model.forward(&prepared.token_ids, 0)?;
+                        Some((model.clone(), logits))
+                    } else {
+                        None
                     };
-                    for (index, target) in label.token_ids.iter().enumerate() {
-                        let lp = token_log_probability(&logits, *target)?;
-                        label.target_logits.push(logits[*target as usize]);
-                        label.token_log_probabilities.push(lp);
-                        if index + 1 < label.token_ids.len() {
-                            // Logits after this token predict the next answer token.
-                            logits = model.forward(&[*target], prepared.token_count + index)?;
+                    for label in &mut question.labels {
+                        let mut logits = if let Some((snapshot, logits)) = &prefix {
+                            *model = snapshot.clone();
+                            logits.clone()
+                        } else {
+                            model.reset();
+                            model.forward(&prepared.token_ids, 0)?
+                        };
+                        for (index, target) in label.token_ids.iter().enumerate() {
+                            let lp = token_log_probability(&logits, *target)?;
+                            label.target_logits.push(logits[*target as usize]);
+                            label.token_log_probabilities.push(lp);
+                            if index + 1 < label.token_ids.len() {
+                                // Logits after this token predict the next answer token.
+                                logits = model.forward(&[*target], prepared.token_count + index)?;
+                            }
+                        }
+                        label.log_score = label.token_log_probabilities.iter().sum();
+                    }
+                    let scores: Vec<_> = question
+                        .labels
+                        .iter()
+                        .map(|label| label.log_score)
+                        .collect();
+                    let probabilities = normalize_scores(&scores)?;
+                    let mut top = 0;
+                    for (index, (label, probability)) in
+                        question.labels.iter_mut().zip(probabilities).enumerate()
+                    {
+                        label.probability = probability;
+                        if scores[index] > scores[top] {
+                            top = index;
                         }
                     }
-                    label.log_score = label.token_log_probabilities.iter().sum();
+                    question.top_label = question.labels[top].label_id.clone();
                 }
-                let scores: Vec<_> = question
-                    .labels
-                    .iter()
-                    .map(|label| label.log_score)
-                    .collect();
-                let probabilities = normalize_scores(&scores)?;
-                let mut top = 0;
-                for (index, (label, probability)) in
-                    question.labels.iter_mut().zip(probabilities).enumerate()
-                {
-                    label.probability = probability;
-                    if scores[index] > scores[top] {
-                        top = index;
-                    }
+                if progress.is_some() && ((case_index + 1) % 10 == 0 || case_index + 1 == total) {
+                    eprintln!(
+                        "tack: {} {role} cases complete: {}/{total}",
+                        self.key,
+                        case_index + 1
+                    );
                 }
-                question.top_label = question.labels[top].label_id.clone();
             }
-            if progress.is_some() && ((case_index + 1) % 10 == 0 || case_index + 1 == total) {
-                eprintln!(
-                    "tack: {} {role} cases complete: {}/{total}",
-                    self.key,
-                    case_index + 1
-                );
-            }
-        }
-        Ok(ScoredBatch {
-            format: SCORE_FORMAT,
-            runtime: "candle-0.11.0",
-            device: "cpu",
-            precision: "f32",
-            weights_sha256: self.pin.files["model.safetensors"].sha256.clone(),
-            calibrated: false,
-            cpu_backend: CPU_BACKEND,
-            prefix_cache_reused: reuse_prefix,
-            inputs,
-        })
+            Ok(ScoredBatch {
+                format: SCORE_FORMAT,
+                runtime: "candle-0.11.0",
+                device: "cpu",
+                precision: "f32",
+                weights_sha256: self.pin.files["model.safetensors"].sha256.clone(),
+                calibrated: false,
+                cpu_backend: CPU_BACKEND,
+                prefix_cache_reused: reuse_prefix,
+                inputs,
+            })
+        })();
+        model.reset();
+        result
     }
 }
 
@@ -1146,6 +1218,110 @@ mod tests {
             quality_accepted: false,
             calibration: artifact.clone(),
             selection,
+        }
+    }
+
+    // Explicit opt-in: this test needs local pinned weights; it never downloads them.
+    #[test]
+    fn loaded_session_matches_one_shot_and_survives_rejected_requests() {
+        let Some(root) = std::env::var_os("TACK_SESSION_MODELS") else {
+            return;
+        };
+        for key in ["smollm2-360m-instruct", "qwen3-0.6b"] {
+            let local = LocalTokenizer::load(std::path::Path::new(&root), key).unwrap();
+            let artifact = CalibrationArtifact {
+                format: "tack-calibration-v1".into(),
+                split: Split::Calibration,
+                model: local.calibration_model().unwrap(),
+                digest_encoding: "tack-serde-json-v1".into(),
+                calibration_cases_sha256: "5".repeat(64),
+                scores_sha256: "6".repeat(64),
+                temperatures: ["choice", "score", "yes_no"]
+                    .into_iter()
+                    .map(|mode| {
+                        (
+                            mode.into(),
+                            tack_core::TemperatureFit {
+                                temperature: 2.0,
+                                observations: 1,
+                                before_nll: 1.0,
+                                after_nll: 0.9,
+                                at_bound: false,
+                            },
+                        )
+                    })
+                    .collect(),
+            };
+            let fit = authored_fit(&artifact);
+            let input: DecisionInput = tack_core::parse_json(r#"{"request":{"version":1,"state":"temperature is 12","questions":{"q":{"type":"yes_no","instructions":"Is the temperature at least 10?"}}},"controls":{"q":{"minimum_top_probability":0,"minimum_margin":0}}}"#).unwrap();
+            let expected =
+                serde_json::to_value(local.decide_fitted(&input, &fit).unwrap()).unwrap();
+            let temporary = std::env::temp_dir().join(format!(
+                "tack-session-{}-{}-{}",
+                std::process::id(),
+                key,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            struct Cleanup(std::path::PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            std::fs::create_dir(&temporary).unwrap();
+            let _cleanup = Cleanup(temporary.clone());
+            let folder = temporary.join(key).join(&local.pin.revision);
+            std::fs::create_dir_all(&folder).unwrap();
+            for name in local.pin.files.keys() {
+                std::fs::hard_link(local.folder.join(name), folder.join(name)).unwrap();
+            }
+            let loaded = LocalTokenizer::load(&temporary, key).unwrap();
+            let mut session = loaded.session(&fit).unwrap();
+            // Removing only this temporary hard link proves requests do not reload weights.
+            std::fs::remove_file(folder.join("model.safetensors")).unwrap();
+            assert!(loaded.decide_fitted(&input, &fit).is_err());
+            assert_eq!(
+                serde_json::to_value(session.decide(&input).unwrap()).unwrap(),
+                expected
+            );
+            let mut changed = input.clone();
+            changed.request.state = serde_json::json!("temperature is 2");
+            let changed_expected =
+                serde_json::to_value(local.decide_fitted(&changed, &fit).unwrap()).unwrap();
+            assert_eq!(
+                serde_json::to_value(session.decide(&changed).unwrap()).unwrap(),
+                changed_expected
+            );
+            let mut invalid = input.clone();
+            invalid.controls.get_mut("q").unwrap().minimum_margin = -1.0;
+            assert!(session.decide(&invalid).is_err());
+            assert_eq!(
+                serde_json::to_value(session.decide(&input).unwrap()).unwrap(),
+                expected
+            );
+            // A forward error after prefill must also clear all cached tensors.
+            let mut admitted = local.admit_decision(&input).unwrap();
+            admitted[0].questions[0].labels[0].token_ids[0] = u32::MAX;
+            assert!(local
+                .score_inputs_with_model(&mut session.model, admitted, true, None)
+                .is_err());
+            assert_eq!(
+                serde_json::to_value(session.decide(&input).unwrap()).unwrap(),
+                expected
+            );
+            // The session owns its fit, so subsequent caller mutations cannot change it.
+            let mut changed_fit = fit;
+            changed_fit.quality_accepted = true;
+            assert!(changed_fit
+                .validate(&local.calibration_model().unwrap())
+                .is_err());
+            assert_eq!(
+                serde_json::to_value(session.decide(&input).unwrap()).unwrap(),
+                expected
+            );
         }
     }
 
@@ -1443,6 +1619,12 @@ mod tests {
             .unwrap_err()
             .0
             .contains("identity mismatch"));
+        assert!(local
+            .session(&invalid_fit)
+            .err()
+            .unwrap()
+            .0
+            .contains("identity mismatch"));
         let mut infeasible = fit;
         infeasible.selection.feasible = false;
         for mode in infeasible.selection.modes.values_mut() {
@@ -1461,6 +1643,12 @@ mod tests {
         assert!(local
             .decide_fitted(&decision, &infeasible)
             .unwrap_err()
+            .0
+            .contains("infeasible"));
+        assert!(local
+            .session(&infeasible)
+            .err()
+            .unwrap()
             .0
             .contains("infeasible"));
         artifact.temperatures.get_mut("choice").unwrap().temperature = 0.0;

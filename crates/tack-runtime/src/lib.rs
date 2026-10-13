@@ -272,7 +272,8 @@ pub use checkpoint::CheckpointSummary;
 pub use checkpoint::ScoredBatch;
 #[cfg(feature = "checkpoint")]
 pub use checkpoint::{
-    load_confidence_fit, AppliedCalibration, AppliedConfidence, ConfidenceFit, OfflineDecision,
+    load_confidence_fit, AppliedCalibration, AppliedConfidence, ConfidenceFit, LocalSession,
+    OfflineDecision,
 };
 #[cfg(feature = "checkpoint")]
 pub use checkpoint::{HeldoutEvaluation, HeldoutGroup};
