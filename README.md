@@ -157,6 +157,22 @@ does not measure distribution quality; Brier and log loss are reported alongside
 
 ## Split roles and diagnostic pairs
 
+The draft Rust library also has `decide(question, answer, controls)` for supplied
+probabilities. `ConfidenceControls` sets a minimum top probability and a minimum
+margin between the highest and second-highest probabilities, each in `[0, 1]`.
+Threshold equality passes. The default thresholds are zero; exact top ties still
+return an uncertain result. Reasons have fixed priority: caller abstention, tied
+top labels, probability below threshold, then margin below threshold. Invalid
+questions, distributions, or thresholds fail before a result is returned.
+
+A selected result contains the caller's label ID. An uncertain result contains
+its reason and no selected label. Both retain the full distribution, top
+probability, and margin. Score questions also retain the expected value on the
+caller's ordered scale. Choice and yes/no questions have no expected score.
+These controls neither fit calibration nor establish measured accuracy. There
+is no automatic threshold choice or grant of execution authority. This library
+step is not yet connected to model inference or a server.
+
 Use `train` for fitting weights, `development` for model and prompt selection,
 `calibration` for probability fitting and confidence thresholds, and `test` for
 one final check after all settings are fixed. Do not use final test results to
