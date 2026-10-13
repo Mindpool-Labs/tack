@@ -1,6 +1,7 @@
 //! Draft decision contracts and evaluation data checks. No inference backend yet.
 
 mod calibration;
+mod calibration_binding;
 mod contract;
 mod dataset;
 mod decision;
@@ -9,6 +10,10 @@ mod json;
 
 pub use calibration::{
     fit_temperature, temperature_probabilities, CalibrationExample, TemperatureFit,
+};
+pub use calibration_binding::{
+    fit_calibration, request_digest, CalibrationArtifact, CalibrationModel, CalibrationScores,
+    CaseLogScores,
 };
 pub use contract::{ChoiceOption, Question, Request, ScoreLevel};
 pub use dataset::{
