@@ -12,8 +12,8 @@ pub use calibration::{
     fit_temperature, temperature_probabilities, CalibrationExample, TemperatureFit,
 };
 pub use calibration_binding::{
-    fit_calibration, request_digest, CalibrationArtifact, CalibrationModel, CalibrationScores,
-    CaseLogScores,
+    fit_calibration, load_calibration, request_digest, CalibrationArtifact, CalibrationModel,
+    CalibrationScores, CaseLogScores,
 };
 pub use contract::{ChoiceOption, Question, Request, ScoreLevel};
 pub use dataset::{

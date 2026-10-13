@@ -223,3 +223,110 @@ fn multiple_cases_keep_source_order_and_question_weights_per_mode() {
         .0
         .contains("order mismatch"));
 }
+
+#[test]
+fn saved_artifact_round_trips_and_applies_the_mode_temperature() {
+    let (cases, model, scores) = fixture();
+    let fitted = fit_calibration(&cases, &scores, &model).unwrap();
+    let text = serde_json::to_string(&fitted).unwrap();
+    let loaded = tack_core::load_calibration(&text, &model).unwrap();
+    assert_eq!(serde_json::to_string(&loaded).unwrap(), text);
+    for (id, question) in &cases[2].request.questions {
+        let probabilities = loaded
+            .probabilities(question, &scores.cases[0].questions[id], &model)
+            .unwrap();
+        assert!((probabilities["yes"] - 0.75).abs() < 1e-6);
+    }
+    let mut wrong = model.clone();
+    wrong.weights_sha256 = "0".repeat(64);
+    assert!(tack_core::load_calibration(&text, &wrong).is_err());
+    assert!(loaded
+        .probabilities(
+            &cases[2].request.questions["choice"],
+            &scores.cases[0].questions["choice"],
+            &wrong
+        )
+        .is_err());
+}
+
+#[test]
+fn saved_artifact_rejects_invalid_metadata_and_duplicate_keys() {
+    let (cases, model, scores) = fixture();
+    let fitted = fit_calibration(&cases, &scores, &model).unwrap();
+    let original = serde_json::to_value(&fitted).unwrap();
+    for (pointer, value) in [
+        ("/format", serde_json::json!("unknown")),
+        ("/split", serde_json::json!("test")),
+        ("/digest_encoding", serde_json::json!("unknown")),
+        ("/calibration_cases_sha256", serde_json::json!("bad")),
+        ("/scores_sha256", serde_json::json!("A".repeat(64))),
+        ("/temperatures/choice/temperature", serde_json::json!(0.0)),
+        ("/temperatures/choice/observations", serde_json::json!(0)),
+        (
+            "/temperatures/choice/observations",
+            serde_json::json!(50000),
+        ),
+        ("/temperatures/choice/before_nll", serde_json::json!(-1.0)),
+        ("/temperatures/choice/after_nll", serde_json::json!(100.0)),
+        ("/temperatures/choice/at_bound", serde_json::json!(true)),
+    ] {
+        let mut changed = original.clone();
+        *changed.pointer_mut(pointer).unwrap() = value;
+        assert!(
+            tack_core::load_calibration(&changed.to_string(), &model).is_err(),
+            "accepted {pointer}"
+        );
+    }
+    let mut extra = original.clone();
+    extra["unknown"] = serde_json::json!(true);
+    assert!(tack_core::load_calibration(&extra.to_string(), &model).is_err());
+    extra = original.clone();
+    extra["temperatures"]["choice"]["unknown"] = serde_json::json!(true);
+    assert!(tack_core::load_calibration(&extra.to_string(), &model).is_err());
+    extra = original.clone();
+    extra["temperatures"]
+        .as_object_mut()
+        .unwrap()
+        .remove("score");
+    assert!(tack_core::load_calibration(&extra.to_string(), &model).is_err());
+    let text = serde_json::to_string(&fitted).unwrap();
+    let duplicate = text.replacen("{", "{\"format\":\"tack-calibration-v1\",", 1);
+    assert!(tack_core::load_calibration(&duplicate, &model).is_err());
+    assert!(tack_core::load_calibration(&" ".repeat(1024 * 1024 + 1), &model).is_err());
+}
+
+#[test]
+fn application_uses_distinct_mode_fits_and_rechecks_mutated_artifacts() {
+    let (cases, model, scores) = fixture();
+    let mut artifact = fit_calibration(&cases, &scores, &model).unwrap();
+    for (mode, temperature, expected_yes) in [
+        ("choice", 2.0, 2.0 / 3.0),
+        ("score", 0.5, 16.0 / 17.0),
+        ("yes_no", 1.0, 0.8),
+    ] {
+        artifact.temperatures.get_mut(mode).unwrap().temperature = temperature;
+        let probabilities = artifact
+            .probabilities(
+                &cases[2].request.questions[mode],
+                &scores.cases[0].questions[mode],
+                &model,
+            )
+            .unwrap();
+        assert!((probabilities["yes"] - expected_yes).abs() < 1e-12);
+    }
+    let question = &cases[2].request.questions["choice"];
+    let mut incomplete = scores.cases[0].questions["choice"].clone();
+    incomplete.remove("no");
+    assert!(artifact
+        .probabilities(question, &incomplete, &model)
+        .is_err());
+    let mut nonfinite = scores.cases[0].questions["choice"].clone();
+    nonfinite.insert("no".into(), f64::INFINITY);
+    assert!(artifact
+        .probabilities(question, &nonfinite, &model)
+        .is_err());
+    artifact.temperatures.get_mut("score").unwrap().temperature = f64::NAN;
+    assert!(artifact
+        .probabilities(question, &scores.cases[0].questions["choice"], &model)
+        .is_err());
+}
