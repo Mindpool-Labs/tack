@@ -8,8 +8,8 @@ use candle_transformers::models::{llama, qwen3};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use tack_core::{
-    validate_dataset, Answer, Case, ConfidenceControls, DecisionInput, DecisionResult, Request,
-    Split, ValidationError,
+    validate_dataset, Answer, CalibrationArtifact, CalibrationModel, Case, ConfidenceControls,
+    DecisionInput, DecisionResult, Request, Split, ValidationError,
 };
 
 const CPU_BACKEND: &str = if cfg!(feature = "accelerate") {
@@ -80,6 +80,67 @@ pub struct OfflineDecision {
     pub calibrated: bool,
     pub prefix_cache_reused: bool,
     pub decisions: BTreeMap<String, DecisionResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<AppliedCalibration>,
+}
+
+/// Identifies the exact typed artifact applied. These are local calibration claims,
+/// not a quality acceptance or a proof that scores were produced by the named model.
+#[derive(Debug, Serialize)]
+pub struct AppliedCalibration {
+    pub artifact_sha256: String,
+    pub artifact: CalibrationArtifact,
+}
+
+fn decision_answers(
+    input: &DecisionInput,
+    questions: &[ScoredQuestion],
+    calibration: Option<(&CalibrationArtifact, &CalibrationModel)>,
+) -> Result<BTreeMap<String, Answer>, ValidationError> {
+    let mut answers = BTreeMap::new();
+    for scored in questions {
+        let question = input
+            .request
+            .questions
+            .get(&scored.question_id)
+            .ok_or_else(|| error("scored decision question ID mismatch"))?;
+        let probabilities = if let Some((artifact, model)) = calibration {
+            let mut log_scores = BTreeMap::new();
+            for label in &scored.labels {
+                if log_scores
+                    .insert(label.label_id.clone(), label.log_score)
+                    .is_some()
+                {
+                    return Err(error("duplicate scored decision label"));
+                }
+            }
+            artifact.probabilities(question, &log_scores, model)?
+        } else {
+            let mut probabilities = BTreeMap::new();
+            for label in &scored.labels {
+                if probabilities
+                    .insert(label.label_id.clone(), label.probability)
+                    .is_some()
+                {
+                    return Err(error("duplicate scored decision label"));
+                }
+            }
+            probabilities
+        };
+        if answers
+            .insert(
+                scored.question_id.clone(),
+                Answer {
+                    probabilities,
+                    abstained: false,
+                },
+            )
+            .is_some()
+        {
+            return Err(error("duplicate scored decision question"));
+        }
+    }
+    Ok(answers)
 }
 
 // Pinned Qwen ConcatKvCache and Llama Cache append by allocating new tensors.
@@ -325,29 +386,49 @@ impl LocalTokenizer {
 
     /// Offline, uncalibrated decisions. Admit the full request before loading weights.
     pub fn decide(&self, input: &DecisionInput) -> Result<OfflineDecision, ValidationError> {
+        self.decide_with_calibration(input, None)
+    }
+
+    /// Apply a fixed-model calibration artifact before caller confidence controls.
+    /// Validate the artifact and full request before loading model tensors.
+    pub fn decide_calibrated(
+        &self,
+        input: &DecisionInput,
+        calibration: &CalibrationArtifact,
+    ) -> Result<OfflineDecision, ValidationError> {
+        self.decide_with_calibration(input, Some(calibration))
+    }
+
+    fn decide_with_calibration(
+        &self,
+        input: &DecisionInput,
+        calibration: Option<&CalibrationArtifact>,
+    ) -> Result<OfflineDecision, ValidationError> {
+        input.validate()?;
+        let model = calibration.map(|_| self.calibration_model()).transpose()?;
+        let applied = if let Some(artifact) = calibration {
+            artifact.validate(
+                model
+                    .as_ref()
+                    .ok_or_else(|| error("missing calibration model identity"))?,
+            )?;
+            let bytes = serde_json::to_vec(artifact)
+                .map_err(|_| error("cannot serialize calibration artifact"))?;
+            Some(AppliedCalibration {
+                artifact_sha256: super::digest(&bytes),
+                artifact: artifact.clone(),
+            })
+        } else {
+            None
+        };
         let admitted = self.admit_decision(input)?;
         let mut scores = self.score_inputs(admitted, true, false)?;
         if scores.inputs.len() != 1 {
             return Err(error("decision scoring returned an invalid request count"));
         }
         let scored = scores.inputs.remove(0);
-        let answers = scored
-            .questions
-            .iter()
-            .map(|question| {
-                (
-                    question.question_id.clone(),
-                    Answer {
-                        probabilities: question
-                            .labels
-                            .iter()
-                            .map(|label| (label.label_id.clone(), label.probability))
-                            .collect(),
-                        abstained: false,
-                    },
-                )
-            })
-            .collect();
+        let binding = calibration.zip(model.as_ref());
+        let answers = decision_answers(input, &scored.questions, binding)?;
         let decisions = input.decide(&answers)?;
         Ok(OfflineDecision {
             format: "tack-offline-decision-v1",
@@ -359,9 +440,10 @@ impl LocalTokenizer {
             precision: scores.precision,
             cpu_backend: scores.cpu_backend,
             weights_sha256: scores.weights_sha256,
-            calibrated: scores.calibrated,
+            calibrated: applied.is_some(),
             prefix_cache_reused: scores.prefix_cache_reused,
             decisions,
+            calibration: applied,
         })
     }
 
@@ -464,6 +546,96 @@ mod tests {
     use tokenizers::{models::wordlevel::WordLevel, AddedToken, Tokenizer};
 
     #[test]
+    fn calibrated_answers_use_raw_scores_before_confidence_controls() {
+        let input: DecisionInput = tack_core::parse_json(r#"{"request":{"version":1,"state":"authored","questions":{"choice":{"type":"choice","instructions":"Choose","options":[{"id":"no","description":"No"},{"id":"yes","description":"Yes"}]},"score":{"type":"score","instructions":"Rate","levels":[{"id":"no","description":"Low","value":0},{"id":"yes","description":"High","value":10}]},"yes_no":{"type":"yes_no","instructions":"Yes?"}}},"controls":{"choice":{"minimum_top_probability":0.75,"minimum_margin":0},"score":{"minimum_top_probability":0.75,"minimum_margin":0},"yes_no":{"minimum_top_probability":0.75,"minimum_margin":0}}}"#).unwrap();
+        let model: CalibrationModel = serde_json::from_value(serde_json::json!({
+            "model":"fixture", "revision":"v1", "weights_sha256":"1".repeat(64),
+            "tokenizer_sha256":"2".repeat(64), "template_sha256":"3".repeat(64),
+            "system_sha256":"4".repeat(64), "training_manifest_sha256":null,
+            "input_format":"fixture", "score_format":"fixture", "tokenizer_version":"fixture",
+            "runtime":"fixture", "device":"cpu", "precision":"f32", "cpu_backend":"fixture"
+        }))
+        .unwrap();
+        let artifact = CalibrationArtifact {
+            format: "tack-calibration-v1".into(),
+            split: Split::Calibration,
+            model: model.clone(),
+            digest_encoding: "tack-serde-json-v1".into(),
+            calibration_cases_sha256: "5".repeat(64),
+            scores_sha256: "6".repeat(64),
+            temperatures: ["choice", "score", "yes_no"]
+                .into_iter()
+                .map(|mode| {
+                    (
+                        mode.into(),
+                        tack_core::TemperatureFit {
+                            temperature: 2.0,
+                            observations: 1,
+                            before_nll: 1.0,
+                            after_nll: 0.9,
+                            at_bound: false,
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let mut questions: Vec<_> = input
+            .request
+            .questions
+            .keys()
+            .map(|id| ScoredQuestion {
+                question_id: id.clone(),
+                top_label: "yes".into(),
+                labels: [("no", 0.0, 0.2), ("yes", 4.0_f64.ln(), 0.8)]
+                    .into_iter()
+                    .map(|(id, log_score, probability)| LabelScore {
+                        label_id: id.into(),
+                        answer_text: id.into(),
+                        token_ids: vec![],
+                        target_logits: vec![],
+                        token_log_probabilities: vec![],
+                        log_score,
+                        probability,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let raw = decision_answers(&input, &questions, None).unwrap();
+        let raw_decisions = input.decide(&raw).unwrap();
+        let calibrated = decision_answers(&input, &questions, Some((&artifact, &model))).unwrap();
+        let decisions = input.decide(&calibrated).unwrap();
+        for id in input.request.questions.keys() {
+            assert!((calibrated[id].probabilities["yes"] - 2.0 / 3.0).abs() < 1e-12);
+            assert!(matches!(
+                raw_decisions[id].status,
+                tack_core::DecisionStatus::Selected { .. }
+            ));
+            assert!(matches!(
+                decisions[id].status,
+                tack_core::DecisionStatus::Uncertain {
+                    reason: tack_core::UncertainReason::BelowProbability
+                }
+            ));
+        }
+        assert!((decisions["score"].expected_score.unwrap() - 20.0 / 3.0).abs() < 1e-12);
+        questions[0].labels.push(LabelScore {
+            label_id: "no".into(),
+            answer_text: "no".into(),
+            token_ids: vec![],
+            target_logits: vec![],
+            token_log_probabilities: vec![],
+            log_score: 0.0,
+            probability: 0.2,
+        });
+        assert!(
+            decision_answers(&input, &questions, Some((&artifact, &model)))
+                .unwrap_err()
+                .0
+                .contains("duplicate")
+        );
+    }
+
+    #[test]
     fn preflight_rejects_colliding_answers_and_context_overflow_without_weights() {
         let folder = std::env::temp_dir().join(format!("tack-scoring-{}", std::process::id()));
         std::fs::create_dir(&folder).unwrap();
@@ -502,15 +674,23 @@ mod tests {
                             "tokenizer.json".into(),
                             FilePin {
                                 size: 1,
-                                sha256: "fixture".into(),
+                                sha256: "2".repeat(64),
                                 role: "metadata".into(),
+                            },
+                        ),
+                        (
+                            "model.safetensors".into(),
+                            FilePin {
+                                size: 1,
+                                sha256: "1".repeat(64),
+                                role: "weights".into(),
                             },
                         ),
                     ]),
                 },
                 folder: folder.clone(),
                 tokenizer,
-                template_sha256: "fixture".into(),
+                template_sha256: "3".repeat(64),
                 trained: None,
             }
         };
@@ -587,6 +767,43 @@ mod tests {
             .0
             .contains("confidence thresholds"));
         decision.controls.get_mut("q").unwrap().minimum_margin = 0.0;
+        let mut artifact = CalibrationArtifact {
+            format: "tack-calibration-v1".into(),
+            split: Split::Calibration,
+            model: local.calibration_model().unwrap(),
+            digest_encoding: "tack-serde-json-v1".into(),
+            calibration_cases_sha256: "5".repeat(64),
+            scores_sha256: "6".repeat(64),
+            temperatures: ["choice", "score", "yes_no"]
+                .into_iter()
+                .map(|mode| {
+                    (
+                        mode.into(),
+                        tack_core::TemperatureFit {
+                            temperature: 1.0,
+                            observations: 1,
+                            before_nll: 1.0,
+                            after_nll: 1.0,
+                            at_bound: false,
+                        },
+                    )
+                })
+                .collect(),
+        };
+        // No weight file exists. Identity rejection must occur before any load attempt.
+        artifact.model.weights_sha256 = "0".repeat(64);
+        assert!(local
+            .decide_calibrated(&decision, &artifact)
+            .unwrap_err()
+            .0
+            .contains("identity mismatch"));
+        artifact.model = local.calibration_model().unwrap();
+        artifact.temperatures.get_mut("choice").unwrap().temperature = 0.0;
+        assert!(local
+            .decide_calibrated(&decision, &artifact)
+            .unwrap_err()
+            .0
+            .contains("temperature"));
         let mut bad = request.questions["q"].clone();
         if let tack_core::Question::YesNo { instructions } = &mut bad {
             *instructions = " ".into();

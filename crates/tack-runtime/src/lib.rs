@@ -1,4 +1,4 @@
-//! Pinned local tokenization and diagnostic model scoring, without fitted calibration.
+//! Pinned local tokenization, model scoring, and fixed-model calibration application.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -269,9 +269,9 @@ mod checkpoint;
 #[cfg(feature = "checkpoint")]
 pub use checkpoint::CheckpointSummary;
 #[cfg(feature = "checkpoint")]
-pub use checkpoint::OfflineDecision;
-#[cfg(feature = "checkpoint")]
 pub use checkpoint::ScoredBatch;
+#[cfg(feature = "checkpoint")]
+pub use checkpoint::{AppliedCalibration, OfflineDecision};
 
 mod scoring;
 pub use scoring::{

@@ -288,3 +288,34 @@ fn trained_development_rejects_invalid_dataset_before_loading_export() {
     assert!(result.stdout.is_empty());
     assert!(String::from_utf8_lossy(&result.stderr).contains("invalid JSON record"));
 }
+
+#[cfg(feature = "checkpoint")]
+#[test]
+fn calibrated_decisions_reject_bad_artifacts_before_loading_assets() {
+    let fixture = Fixture::new();
+    let input = fixture.0.join("input.json");
+    let calibration = fixture.0.join("calibration.json");
+    std::fs::write(&input, r#"{"request":{"version":1,"state":"ready","questions":{"q":{"type":"yes_no","instructions":"Ready?"}}},"controls":{"q":{"minimum_top_probability":0.8,"minimum_margin":0.0}}}"#).unwrap();
+    for text in [
+        r#"{"format":"one","format":"two"}"#.to_string(),
+        " ".repeat(1_048_577),
+    ] {
+        std::fs::write(&calibration, text).unwrap();
+        for command in ["decide-calibrated", "decide-calibrated-trained"] {
+            let mut process = Command::new(env!("CARGO_BIN_EXE_tack"));
+            process.args([command, "missing-model-root"]);
+            if command == "decide-calibrated" {
+                process.arg("smollm2-360m-instruct");
+            }
+            let result = process.arg(&input).arg(&calibration).output().unwrap();
+            assert!(!result.status.success());
+            assert!(result.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("calibration"),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(!String::from_utf8_lossy(&result.stderr).contains("usage:"));
+        }
+    }
+}
