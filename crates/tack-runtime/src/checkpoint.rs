@@ -28,6 +28,8 @@ pub struct CheckpointSummary {
     pub cpu_backend: &'static str,
     pub checkpoint_loaded: bool,
     pub forward_tested: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trained: Option<super::TrainedIdentity>,
 }
 
 #[derive(Debug, Serialize)]
@@ -160,6 +162,7 @@ impl LocalTokenizer {
             checkpoint_loaded: true,
             cpu_backend: CPU_BACKEND,
             forward_tested: false,
+            trained: self.trained.clone(),
         })
     }
 
@@ -482,6 +485,7 @@ mod tests {
                 folder: folder.clone(),
                 tokenizer,
                 template_sha256: "fixture".into(),
+                trained: None,
             }
         };
         let request: Request = tack_core::parse_json(r#"{"version":1,"state":"state","questions":{"q":{"type":"yes_no","instructions":"Is this eligible?"}}}"#).unwrap();
