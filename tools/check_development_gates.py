@@ -31,6 +31,11 @@ def number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
+def valid_device_backend(device, backend):
+    return (device == 'cpu' and backend in ('candle-gemm', 'apple-accelerate')) or \
+        (device == 'metal' and backend == 'metal')
+
+
 def assess(report, uniform):
     """Call only after both reports have been recomputed and verified by Rust."""
     groups = report['groups']
@@ -121,9 +126,9 @@ def check(binary, data, scored, manifest, trained_export=None):
                             ('template_sha256', pin['files']['tokenizer_config.json']['sha256']),
                             ('input_format', 'tack-single-question-json-label-v1'), ('tokenizer_version', '0.23.2'),
                             ('score_format', 'tack-answer-sequence-logsum-v1'), ('runtime', 'candle-0.11.0'),
-                            ('device', 'cpu'), ('precision', 'f32')]:
+                            ('precision', 'f32')]:
         require(scored[field] == expected, field + ' differs from the pinned scoring contract')
-    require(scored['cpu_backend'] in ('candle-gemm', 'apple-accelerate'), 'unsupported CPU backend')
+    require(valid_device_backend(scored['device'], scored['cpu_backend']), 'unsupported device/backend pair')
     require(scored['calibrated'] is False and scored['prefix_cache_reused'] is True, 'scoring mode differs')
     digest = hashlib.sha256(data).hexdigest()
     require(scored['report']['input_sha256'] == {'data': digest, 'predictions': None}, 'source data digest differs')
@@ -150,7 +155,7 @@ def check(binary, data, scored, manifest, trained_export=None):
         require(same_report(uniform, scored['uniform_report']), 'reported uniform baseline differs from Rust evaluation')
         result = assess(recomputed, uniform)
         result = {'format': 'tack-development-gates-v1', 'model': scored['model'], 'revision': pin['revision'],
-                'cpu_backend': scored['cpu_backend'], 'calibrated': False, 'data_sha256': digest,
+                'device': scored['device'], 'cpu_backend': scored['cpu_backend'], 'calibrated': False, 'data_sha256': digest,
                 'digests': recomputed['digests'], 'development_cases': len(cases),
                 'development_sources': dict(Counter(case['source']['kind'] for case in cases)),
                 'groups': recomputed['groups'], 'diagnostics': recomputed['diagnostics'], **result}
