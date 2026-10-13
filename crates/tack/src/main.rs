@@ -40,6 +40,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         #[cfg(feature = "checkpoint")]
+        [command, root, model, dataset] if command == "fit-calibration" => {
+            let (cases, _): (Vec<Case>, _) = read_jsonl(dataset)?;
+            validate_dataset(&cases)?;
+            let local = tack_runtime::LocalTokenizer::load(std::path::Path::new(root), model)?;
+            println!("{}", serde_json::to_string(&local.fit_calibration(&cases)?)?);
+        }
+        #[cfg(feature = "checkpoint")]
+        [command, export, dataset] if command == "fit-calibration-trained" => {
+            let (cases, _): (Vec<Case>, _) = read_jsonl(dataset)?;
+            validate_dataset(&cases)?;
+            let local = tack_runtime::LocalTokenizer::load_trained(std::path::Path::new(export))?;
+            println!("{}", serde_json::to_string(&local.fit_calibration(&cases)?)?);
+        }
+        #[cfg(feature = "checkpoint")]
         [command, root, model, input, calibration] if command == "decide-calibrated" => {
             let input = read_decision_input(input)?;
             let calibration = read_calibration_artifact(calibration)?;
@@ -162,7 +176,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             report.input_sha256 = Some(InputDigests { data: data_digest, predictions: Some(prediction_digest) });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        _ => return Err("usage: tack verify-trained EXPORT | tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack decide-calibrated MODEL_ROOT MODEL INPUT CALIBRATION | tack decide-calibrated-trained EXPORT INPUT CALIBRATION | tack score-development-trained EXPORT DATASET | tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET".into()),
+        _ => return Err("usage: tack verify-trained EXPORT | tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack fit-calibration MODEL_ROOT MODEL DATASET | tack fit-calibration-trained EXPORT DATASET | tack decide-calibrated MODEL_ROOT MODEL INPUT CALIBRATION | tack decide-calibrated-trained EXPORT INPUT CALIBRATION | tack score-development-trained EXPORT DATASET | tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET".into()),
     }
     Ok(())
 }
