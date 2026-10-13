@@ -412,8 +412,8 @@ model identity and rejects an infeasible fit before loading tensors. The session
 owns a fixed copy of the fit. Each request passes the existing full admission
 checks before scoring and returns the same output as `decide_fitted`. Decisions
 require exclusive access to the session. Cached tensors are cleared after scoring,
-including scoring errors. This is a sequential library interface; a server and
-product latency measurements remain pending.
+including scoring errors. This is a sequential library interface. The local HTTP
+server uses it; product latency measurements remain pending.
 
 The local-weight session check runs only when its asset path is supplied:
 
@@ -528,8 +528,9 @@ its reason and no selected label. Both retain the full distribution, top
 probability, and margin. Score questions also retain the expected value on the
 caller's ordered scale. Choice and yes/no questions have no expected score.
 These controls neither fit calibration nor establish measured accuracy. There
-is no automatic threshold choice or grant of execution authority. This library
-step is connected to offline model inference below. It has no server.
+is no grant of execution authority. A separately fitted confidence bundle can
+supply thresholds. This library step is connected to offline model inference
+and the optional local HTTP interface.
 
 ### Draft offline decisions
 
@@ -563,7 +564,8 @@ controls, and the decisions. It states `calibrated: false`. Selected results
 contain a label; uncertain results contain a reason. Probabilities remain available
 in both cases; score questions also retain their expected score. This is a draft candidate-model interface,
 not a trained Tack model or a measured reliability claim. Calibration fitting on real data,
-threshold selection, server support, and Bowline integration remain to be built.
+threshold fitting on real data, trained-model acceptance, and Bowline integration
+remain pending. The local HTTP server uses a fixed confidence fit.
 
 The separate calibrated commands apply a saved artifact to a base or trained model:
 
@@ -662,7 +664,8 @@ for both files. JSON float parsing also preserves serialized f64 values exactly,
 so reading generated predictions again retains their values and record digest.
 Direct `serde_json` deserialization of draft types does not reject duplicate keys.
 CLI limits remain 1 MiB per line, 128 MiB per file, and 50,000 records.
-There is no public API server in this iteration.
+The optional loopback HTTP server uses the same strict parser. Its request body
+limit is 128 KiB. The contracts remain draft; no public API stability is claimed.
 
 ## Model candidates and pilot acceptance
 
