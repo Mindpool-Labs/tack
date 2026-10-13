@@ -330,3 +330,378 @@ fn application_uses_distinct_mode_fits_and_rechecks_mutated_artifacts() {
         .probabilities(question, &scores.cases[0].questions["choice"], &model)
         .is_err());
 }
+
+fn threshold_fixture() -> (Vec<Case>, CalibrationModel, CalibrationScores) {
+    let (mut cases, model, original) = fixture();
+    let template = cases.remove(2);
+    let mut scores = CalibrationScores {
+        model: model.clone(),
+        cases: vec![],
+    };
+    for source in [
+        tack_core::SourceKind::Public,
+        tack_core::SourceKind::Synthetic,
+    ] {
+        for (index, gap) in [0.2, 0.4, 2.0, 3.0, 4.0].into_iter().enumerate() {
+            let mut case = template.clone();
+            case.id = format!("cal-{source:?}-{index}");
+            case.family = case.id.clone();
+            case.request.state = serde_json::json!(case.id);
+            case.source.kind = source;
+            if source == tack_core::SourceKind::Public {
+                case.source.dataset = "public-fixture".into();
+            }
+            let target = if index < 2 { "no" } else { "yes" };
+            for distribution in case.targets.values_mut() {
+                *distribution = BTreeMap::from([
+                    ("no".into(), f64::from(target == "no")),
+                    ("yes".into(), f64::from(target == "yes")),
+                ]);
+            }
+            let mut record = original.cases[0].clone();
+            record.case_id = case.id.clone();
+            record.request_sha256 = request_digest(&case.request).unwrap();
+            for logs in record.questions.values_mut() {
+                *logs = BTreeMap::from([("no".into(), 0.0), ("yes".into(), gap)]);
+            }
+            cases.push(case);
+            scores.cases.push(record);
+        }
+    }
+    (cases, model, scores)
+}
+
+#[test]
+fn threshold_selection_keeps_sources_separate_and_reports_infeasible_requirements() {
+    let (cases, model, scores) = threshold_fixture();
+    let artifact = fit_calibration(&cases, &scores, &model).unwrap();
+    let requirements = tack_core::ThresholdRequirements {
+        minimum_selective_accuracy: 1.0,
+        minimum_coverage: 0.6,
+    };
+    let report =
+        tack_core::select_confidence_thresholds(&cases, &scores, &artifact, &model, &requirements)
+            .unwrap();
+    assert!(report.feasible);
+    for result in report.modes.values() {
+        assert!(result.controls.is_some());
+        assert_eq!(result.groups.len(), 2);
+        for group in &result.groups {
+            assert_eq!(group.hard_targets, 5);
+            assert_eq!(group.selected, Some(3));
+            assert_eq!(group.correct, Some(3));
+            assert_eq!(group.coverage, Some(0.6));
+            assert_eq!(group.selective_accuracy, Some(1.0));
+        }
+    }
+    let strict = tack_core::ThresholdRequirements {
+        minimum_coverage: 0.8,
+        ..requirements
+    };
+    let report =
+        tack_core::select_confidence_thresholds(&cases, &scores, &artifact, &model, &strict)
+            .unwrap();
+    assert!(!report.feasible);
+    assert!(report.modes.values().all(|mode| mode.controls.is_none()));
+}
+
+#[test]
+fn threshold_selection_rejects_changed_binding_and_excludes_soft_targets() {
+    let (cases, model, scores) = fixture();
+    let mut artifact = fit_calibration(&cases, &scores, &model).unwrap();
+    let requirements = tack_core::ThresholdRequirements::default();
+    let report =
+        tack_core::select_confidence_thresholds(&cases, &scores, &artifact, &model, &requirements)
+            .unwrap();
+    assert!(!report.feasible);
+    assert!(report
+        .modes
+        .values()
+        .all(|mode| mode.groups[0].hard_targets == 0 && mode.groups[0].soft_targets == 1));
+    artifact.temperatures.get_mut("choice").unwrap().temperature = 1.0;
+    assert!(tack_core::select_confidence_thresholds(
+        &cases,
+        &scores,
+        &artifact,
+        &model,
+        &requirements
+    )
+    .is_err());
+}
+
+#[test]
+fn threshold_grid_matches_direct_exhaustive_multiclass_decisions() {
+    let (mut cases, model, mut scores) = threshold_fixture();
+    let selected_indices: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .filter(|(_, case)| case.split == tack_core::Split::Calibration)
+        .map(|(i, _)| i)
+        .collect();
+    for (index, case_index) in selected_indices.iter().enumerate() {
+        let case = &mut cases[*case_index];
+        if let tack_core::Question::Choice { options, .. } =
+            case.request.questions.get_mut("choice").unwrap()
+        {
+            options.push(tack_core::ChoiceOption {
+                id: "other".into(),
+                description: "Other".into(),
+            });
+        }
+        if let tack_core::Question::Score { levels, .. } =
+            case.request.questions.get_mut("score").unwrap()
+        {
+            levels.push(tack_core::ScoreLevel {
+                id: "other".into(),
+                description: "Highest".into(),
+                value: 2.0,
+            });
+        }
+        for mode in ["choice", "score"] {
+            case.targets
+                .get_mut(mode)
+                .unwrap()
+                .insert("other".into(), 0.0);
+            scores.cases[index]
+                .questions
+                .get_mut(mode)
+                .unwrap()
+                .insert("other".into(), [-1.0, 1.0, 1.9, -2.0, 3.9][index % 5]);
+        }
+        scores.cases[index].request_sha256 = request_digest(&case.request).unwrap();
+    }
+    let artifact = fit_calibration(&cases, &scores, &model).unwrap();
+    let requirements = tack_core::ThresholdRequirements {
+        minimum_selective_accuracy: 0.75,
+        minimum_coverage: 0.4,
+    };
+    let report =
+        tack_core::select_confidence_thresholds(&cases, &scores, &artifact, &model, &requirements)
+            .unwrap();
+    for mode in ["choice", "score", "yes_no"] {
+        let mut probabilities = vec![0.0, 1.0];
+        let mut margins = vec![0.0, 1.0];
+        let mut observations = Vec::new();
+        for (case_index, scored) in selected_indices.iter().zip(&scores.cases) {
+            let case = &cases[*case_index];
+            let question = &case.request.questions[mode];
+            let answer = tack_core::Answer {
+                probabilities: artifact
+                    .probabilities(question, &scored.questions[mode], &model)
+                    .unwrap(),
+                abstained: false,
+            };
+            let decision =
+                tack_core::decide(question, &answer, &tack_core::ConfidenceControls::default())
+                    .unwrap();
+            probabilities.push(decision.top_probability);
+            margins.push(decision.margin);
+            observations.push((case, question, answer));
+        }
+        probabilities.sort_by(f64::total_cmp);
+        probabilities.dedup();
+        margins.sort_by(f64::total_cmp);
+        margins.dedup();
+        let mut best = None;
+        for probability in probabilities {
+            for margin in &margins {
+                let controls = tack_core::ConfidenceControls {
+                    minimum_top_probability: probability,
+                    minimum_margin: *margin,
+                };
+                let mut counts: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+                for (case, question, answer) in &observations {
+                    let entry = counts.entry(case.source.dataset.clone()).or_default();
+                    entry.0 += 1;
+                    if let tack_core::DecisionStatus::Selected { label } =
+                        tack_core::decide(question, answer, &controls)
+                            .unwrap()
+                            .status
+                    {
+                        entry.1 += 1;
+                        entry.2 += usize::from(case.targets[mode][&label] == 1.0);
+                    }
+                }
+                let feasible = counts.values().all(|(total, selected, correct)| {
+                    *selected > 0
+                        && *selected as f64 / *total as f64 >= requirements.minimum_coverage
+                        && *correct as f64 / *selected as f64
+                            >= requirements.minimum_selective_accuracy
+                });
+                let selected: usize = counts.values().map(|(_, selected, _)| selected).sum();
+                if feasible
+                    && best
+                        .as_ref()
+                        .is_none_or(|(_, _, previous)| selected > *previous)
+                {
+                    best = Some((probability, *margin, selected));
+                }
+            }
+        }
+        match (best, &report.modes[mode].controls) {
+            (Some((probability, margin, _)), Some(controls)) => {
+                assert_eq!(controls.minimum_top_probability, probability);
+                assert_eq!(controls.minimum_margin, margin);
+            }
+            (None, None) => {}
+            _ => panic!("selector differs from direct oracle in {mode}"),
+        }
+    }
+    let repeated =
+        tack_core::select_confidence_thresholds(&cases, &scores, &artifact, &model, &requirements)
+            .unwrap();
+    assert_eq!(
+        serde_json::to_string(&report).unwrap(),
+        serde_json::to_string(&repeated).unwrap()
+    );
+}
+
+#[test]
+fn threshold_selection_never_accepts_ties_or_invalid_requirements() {
+    let (cases, model, mut scores) = threshold_fixture();
+    for record in &mut scores.cases {
+        for labels in record.questions.values_mut() {
+            for score in labels.values_mut() {
+                *score = 0.0;
+            }
+        }
+    }
+    let artifact = fit_calibration(&cases, &scores, &model).unwrap();
+    let requirements = tack_core::ThresholdRequirements {
+        minimum_selective_accuracy: 0.0,
+        minimum_coverage: 0.0,
+    };
+    let report =
+        tack_core::select_confidence_thresholds(&cases, &scores, &artifact, &model, &requirements)
+            .unwrap();
+    assert!(!report.feasible);
+    assert!(report
+        .modes
+        .values()
+        .all(|mode| mode.controls.is_none() && mode.failure == Some("no_feasible_thresholds")));
+    for value in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+        let invalid = tack_core::ThresholdRequirements {
+            minimum_selective_accuracy: value,
+            ..requirements.clone()
+        };
+        assert!(tack_core::select_confidence_thresholds(
+            &cases, &scores, &artifact, &model, &invalid
+        )
+        .is_err());
+        let invalid = tack_core::ThresholdRequirements {
+            minimum_coverage: value,
+            ..requirements.clone()
+        };
+        assert!(tack_core::select_confidence_thresholds(
+            &cases, &scores, &artifact, &model, &invalid
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn a_large_good_source_cannot_hide_a_failing_source() {
+    let (mut cases, model, mut scores) = threshold_fixture();
+    let selected: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .filter(|(_, case)| case.split == tack_core::Split::Calibration)
+        .map(|(index, _)| index)
+        .collect();
+    for index in &selected {
+        let case = &mut cases[*index];
+        let public = case.source.kind == tack_core::SourceKind::Public;
+        for targets in case.targets.values_mut() {
+            *targets = BTreeMap::from([
+                ("no".into(), f64::from(public)),
+                ("yes".into(), f64::from(!public)),
+            ]);
+        }
+    }
+    let template = cases[*selected.last().unwrap()].clone();
+    let record = scores.cases.last().unwrap().clone();
+    for index in 0..45 {
+        let mut case = template.clone();
+        case.id = format!("extra-{index}");
+        case.family = case.id.clone();
+        case.request.state = serde_json::json!(case.id);
+        let mut scored = record.clone();
+        scored.case_id = case.id.clone();
+        scored.request_sha256 = request_digest(&case.request).unwrap();
+        cases.push(case);
+        scores.cases.push(scored);
+    }
+    let artifact = fit_calibration(&cases, &scores, &model).unwrap();
+    let requirements = tack_core::ThresholdRequirements {
+        minimum_selective_accuracy: 0.9,
+        minimum_coverage: 0.8,
+    };
+    let report =
+        tack_core::select_confidence_thresholds(&cases, &scores, &artifact, &model, &requirements)
+            .unwrap();
+    assert!(!report.feasible); // Pooled accuracy is 50/55; public accuracy is zero.
+    assert!(report.modes.values().all(|mode| mode.controls.is_none()));
+    let (mut cases, model, scores) = threshold_fixture();
+    let artifact = fit_calibration(&cases, &scores, &model).unwrap();
+    let before =
+        tack_core::select_confidence_thresholds(&cases, &scores, &artifact, &model, &requirements)
+            .unwrap();
+    for distribution in cases[0].targets.values_mut() {
+        *distribution = BTreeMap::from([("no".into(), 1.0), ("yes".into(), 0.0)]);
+    }
+    let after =
+        tack_core::select_confidence_thresholds(&cases, &scores, &artifact, &model, &requirements)
+            .unwrap();
+    assert_eq!(
+        serde_json::to_string(&before).unwrap(),
+        serde_json::to_string(&after).unwrap()
+    );
+}
+
+#[test]
+fn mixed_soft_targets_do_not_enter_confidence_accuracy_or_coverage() {
+    let (mut cases, model, scores) = threshold_fixture();
+    let public = cases
+        .iter_mut()
+        .find(|case| {
+            case.split == tack_core::Split::Calibration
+                && case.source.kind == tack_core::SourceKind::Public
+        })
+        .unwrap();
+    for targets in public.targets.values_mut() {
+        *targets = BTreeMap::from([("no".into(), 0.25), ("yes".into(), 0.75)]);
+    }
+    let artifact = fit_calibration(&cases, &scores, &model).unwrap();
+    let requirements = tack_core::ThresholdRequirements {
+        minimum_selective_accuracy: 1.0,
+        minimum_coverage: 0.6,
+    };
+    let report =
+        tack_core::select_confidence_thresholds(&cases, &scores, &artifact, &model, &requirements)
+            .unwrap();
+    assert!(report.feasible);
+    for mode in report.modes.values() {
+        let group = mode
+            .groups
+            .iter()
+            .find(|group| group.source_kind == tack_core::SourceKind::Public)
+            .unwrap();
+        assert_eq!(
+            (
+                group.hard_targets,
+                group.soft_targets,
+                group.hard_target_families
+            ),
+            (4, 1, 4)
+        );
+        assert_eq!(
+            (
+                group.selected,
+                group.correct,
+                group.coverage,
+                group.selective_accuracy
+            ),
+            (Some(3), Some(3), Some(0.75), Some(1.0))
+        );
+    }
+}

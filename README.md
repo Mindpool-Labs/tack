@@ -208,8 +208,9 @@ and applies that mode's temperature. The expected identity must come from the
 runtime loader used for scoring. Saved JSON round trips preserve the f64 values.
 Tests check known fitted probabilities, model mismatches, malformed metadata,
 duplicate keys, and input size. Offline inference can apply a saved artifact as
-described below. Calibration fitting commands are available; confidence threshold
-selection is not implemented yet. No real calibration dataset has been fitted.
+described below. Calibration fitting commands and a library confidence threshold
+selector are available; command and inference integration for selected thresholds
+remain to be built. No real calibration dataset has been fitted.
 The model must be fixed before that step. Fitting loss does not establish held-out
 accuracy or enterprise reliability.
 
@@ -253,6 +254,46 @@ calculation within `1e-12`. Progress identified calibration only. The returned
 artifact was then read by calibrated inference and produced all three decisions.
 The fixture was removed. No real calibration or final test records were used;
 these observations check pipeline operation rather than model quality.
+
+### Select confidence thresholds on calibration records
+
+The draft core library has
+`select_confidence_thresholds(cases, scores, artifact, expected_model, requirements)`.
+It validates the same four-split dataset and fixed model identity, recomputes the
+deterministic fit, and requires the complete saved artifact to match the supplied
+calibration records and scores. Other splits do not enter threshold selection.
+This checks fitting consistency; it does not attest that a caller produced the
+scores with the named model.
+
+The default requirements are 95% selective accuracy and 80% coverage in every
+hard-target source dataset and decision mode. Caller requirements must be finite
+and in `[0, 1]`. Soft targets do not enter accuracy or coverage denominators.
+Exact top ties remain uncertain. An empty selected set cannot pass accuracy,
+even when both requested limits are zero.
+
+The selector searches all observed hard-target calibrated top-probability and margin values,
+plus zero and one, with inclusive threshold comparisons. It uses two-dimensional
+suffix counts; it does not round probabilities or drop observations. One shared
+threshold pair per mode must satisfy every hard-target source group. Among feasible
+pairs, it maximizes the total number of selected hard-target questions. Ties use
+the lower probability threshold, then the lower margin threshold. Public and
+synthetic data remain separate, as do different source datasets.
+
+The search admits at most four million source/grid cells across all modes. Inputs
+that exceed this work limit fail explicitly. A valid search with no feasible pair
+returns no controls for that mode, with a failure reason. No hard targets also
+returns no controls. The result binds the model and complete typed calibration
+artifact digest, reports requirements, hard/soft counts, family counts, selected
+counts, correct counts, coverage, and selective accuracy. Selection metrics are
+null when no controls were found. Family counts are not uncertainty intervals.
+
+Authored tests compare the optimized result with direct exhaustive multiclass
+decisions, verify deterministic ties and exact threshold equality, reject changed
+artifacts and invalid requirements, exclude soft targets, and prevent a large good
+source from hiding a failing source. A bounded-work test rejects excess cells.
+These are library fitting-set results; they do not establish final test quality.
+No real model thresholds have been selected, and selected controls are not yet
+connected to a CLI or applied automatically in inference.
 
 ## Split roles and diagnostic pairs
 
