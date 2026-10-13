@@ -8,7 +8,7 @@ import sys
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import build_dataset
@@ -70,6 +70,122 @@ class TrainingBoundaryTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     train_local.publish_directory(source, Path(temporary) / 'failed')
             self.assertFalse((Path(temporary) / 'failed').exists())
+
+
+class TrainingDeviceCliTests(unittest.TestCase):
+    def run_mps_request(self, available, fallback):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dataset = root / 'unread-dataset.jsonl'
+            output = root / 'output'
+            argv = ['train_local.py', 'unused-binary', str(dataset), str(root / 'models'),
+                    '--model', 'qwen3-0.6b', '--output', str(output), '--steps', '1',
+                    '--max-seconds', '3', '--device', 'mps']
+            is_available = Mock(return_value=available)
+            torch_stub = SimpleNamespace(backends=SimpleNamespace(
+                mps=SimpleNamespace(is_available=is_available)))
+            stderr = io.StringIO()
+            with patch.object(sys, 'argv', argv), patch.dict(sys.modules, {'torch': torch_stub}), \
+                 patch.dict(os.environ, {'PYTORCH_ENABLE_MPS_FALLBACK': fallback}), \
+                 patch.object(train_local.importlib.metadata, 'version',
+                              side_effect=train_local.VERSIONS.__getitem__), \
+                 patch.object(train_local.model_assets, 'load_manifest') as load_manifest, \
+                 patch.object(train_local.model_assets, 'verify_model') as verify_model, \
+                 patch.object(train_local, 'prepare_examples') as prepare_examples, \
+                 patch.object(train_local.subprocess, 'run') as run, \
+                 patch.object(Path, 'open', side_effect=AssertionError('dataset must not be read')), \
+                 contextlib.redirect_stderr(stderr):
+                result = train_local.main()
+
+            self.assertEqual(result, 1)
+            self.assertEqual(load_manifest.call_count, 0)
+            self.assertEqual(verify_model.call_count, 0)
+            self.assertEqual(prepare_examples.call_count, 0)
+            self.assertEqual(run.call_count, 0)
+            return stderr.getvalue(), is_available
+
+    def test_explicit_mps_without_available_backend_fails_before_file_access(self):
+        stderr, is_available = self.run_mps_request(False, '0')
+        self.assertIn('MPS', stderr)
+        self.assertIn('available', stderr.lower())
+        is_available.assert_called()
+
+    def test_explicit_mps_rejects_pytorch_cpu_fallback(self):
+        stderr, _ = self.run_mps_request(True, '1')
+        self.assertIn('fallback', stderr.lower())
+
+    def test_worker_rechecks_mps_fallback_before_model_load(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as temporary:
+            task = Path(temporary) / 'task.json'
+            task.write_text(json.dumps({'device': 'mps'}))
+            model_loader = Mock()
+            torch_stub = SimpleNamespace(backends=SimpleNamespace(
+                mps=SimpleNamespace(is_available=Mock(return_value=True))))
+            transformers_stub = SimpleNamespace(AutoModelForCausalLM=SimpleNamespace(
+                from_pretrained=model_loader))
+            with patch.dict(sys.modules, {
+                    'torch': torch_stub, 'transformers': transformers_stub}), \
+                 patch.dict(os.environ, {'PYTORCH_ENABLE_MPS_FALLBACK': '1'}):
+                with self.assertRaisesRegex(ValueError, 'fallback'):
+                    train_local.worker(task)
+            model_loader.assert_not_called()
+
+    def test_cpu_default_ignores_mps_fallback_setting(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            model_dir = root / 'models' / 'qwen3-0.6b' / ('1' * 40)
+            model_dir.mkdir(parents=True)
+            (model_dir / 'config.json').write_text('{}')
+            dataset = root / 'dataset.jsonl'
+            argv = ['train_local.py', 'unused-binary', str(dataset), str(root / 'models'),
+                    '--model', 'qwen3-0.6b', '--output', str(root / 'output'),
+                    '--steps', '1', '--max-seconds', '3']
+
+            class TokenizerStub:
+                @staticmethod
+                def from_file(path):
+                    return TokenizerStub()
+
+                def no_padding(self):
+                    pass
+
+                def no_truncation(self):
+                    pass
+
+            tokenizers_stub = SimpleNamespace(Tokenizer=TokenizerStub)
+            torch_stub = SimpleNamespace(backends=SimpleNamespace(
+                mps=SimpleNamespace(is_available=Mock(return_value=True))))
+            manifest = {'models': {'qwen3-0.6b': {'revision': '1' * 40}}}
+            stderr = io.StringIO()
+            original_open = Path.open
+
+            def stop_at_dataset(path, *args, **kwargs):
+                if path == dataset:
+                    raise OSError('dataset reached')
+                return original_open(path, *args, **kwargs)
+
+            with patch.object(sys, 'argv', argv), patch.dict(sys.modules, {
+                    'torch': torch_stub, 'tokenizers': tokenizers_stub}), \
+                 patch.dict(os.environ, {'PYTORCH_ENABLE_MPS_FALLBACK': '1'}), \
+                 patch.object(train_local.importlib.metadata, 'version',
+                              side_effect=train_local.VERSIONS.__getitem__), \
+                 patch.object(train_local.model_assets, 'load_manifest', return_value=manifest) as load_manifest, \
+                 patch.object(train_local.model_assets, 'verify_model') as verify_model, \
+                 patch.object(Path, 'open', new=stop_at_dataset), \
+                 contextlib.redirect_stderr(stderr):
+                result = train_local.main()
+
+            self.assertEqual(result, 1)
+            self.assertIn('dataset reached', stderr.getvalue())
+            self.assertNotIn('fallback', stderr.getvalue().lower())
+            load_manifest.assert_called_once()
+            verify_model.assert_called_once()
 
 
 @unittest.skipUnless(os.environ.get('TACK_TRAINING_TESTS'), 'set TACK_TRAINING_TESTS with pinned Python libraries')
@@ -180,6 +296,130 @@ class TrainingGradientTests(unittest.TestCase):
             self.assertEqual(summary['steps'],2)
             self.assertTrue(math.isfinite(summary['last_step_nll']))
             self.assertTrue((export / 'model.safetensors').is_file())
+
+
+@unittest.skipUnless(os.environ.get('TACK_MPS_TRAINING_TESTS'), 'set TACK_MPS_TRAINING_TESTS on Apple Silicon')
+class MpsTrainingTests(unittest.TestCase):
+    def test_worker_trains_on_mps_and_exports_cpu_reloadable_f32_safetensors(self):
+        import torch
+        if not torch.backends.mps.is_available():
+            self.skipTest('PyTorch MPS is not available')
+        from transformers import LlamaConfig, LlamaForCausalLM
+
+        torch.manual_seed(17)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base = root / 'base'
+            initial = LlamaForCausalLM(LlamaConfig(vocab_size=16, hidden_size=16, intermediate_size=32,
+                                   num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2,
+                                   max_position_embeddings=32, eos_token_id=2, bos_token_id=1))
+            initial.save_pretrained(base, push_to_hub=False)
+            original_weights = {name: value.detach().clone()
+                                for name, value in initial.state_dict().items()}
+            export = root / 'export'
+            task = root / 'task.json'
+            report = root / 'worker-report.json'
+            task.write_text(json.dumps({
+                'folder': str(base), 'export': str(export),
+                'examples': [{'prompt_ids': [4, 5],
+                              'answers': [{'ids': [6, 2], 'weight': 1.0}]}],
+                'steps': 2, 'learning_rate': 0.001, 'seed': 17, 'device': 'mps',
+            }))
+            probe = root / 'worker_probe.py'
+            probe.write_text('''
+import json
+from pathlib import Path
+import sys
+tools = Path(sys.argv[3])
+sys.path.insert(0, str(tools))
+import train_local
+task_path, report_path = map(Path, sys.argv[1:3])
+train = train_local.train_loop
+def checked_train_loop(model, *args):
+    import torch
+    params = list(model.parameters())
+    assert params and all(p.device.type == 'mps' for p in params), 'worker model is not on MPS'
+    assert all(p.dtype == torch.float32 for p in params), 'worker model is not f32'
+    before = [p.detach().cpu().clone() for p in params]
+    input_devices = []
+    def check_input(module, args, kwargs):
+        ids = kwargs.get('input_ids', args[0] if args else None)
+        assert ids is not None and ids.device.type == 'mps', 'worker input_ids are not on MPS'
+        input_devices.append(ids.device.type)
+    hook = model.register_forward_pre_hook(check_input, with_kwargs=True)
+    try:
+        result = train(model, *args)
+    finally:
+        hook.remove()
+    report = {
+        'model_device': params[0].device.type,
+        'model_precision': str(params[0].dtype).removeprefix('torch.'),
+        'input_devices': input_devices,
+        'finite_losses': all(torch.isfinite(torch.tensor(result[key])) for key in ('first_step_nll', 'last_step_nll')),
+        'finite_gradients': all(p.grad is None or torch.isfinite(p.grad).all() for p in params),
+        'finite_weights': all(torch.isfinite(p).all() for p in params),
+        'weights_changed': any(not torch.equal(old, p.detach().cpu()) for old, p in zip(before, params)),
+    }
+    Path(report_path).write_text(json.dumps(report, allow_nan=False))
+    return result
+train_local.train_loop = checked_train_loop
+train_local.worker(task_path)
+''')
+            env = os.environ.copy()
+            env['PYTORCH_ENABLE_MPS_FALLBACK'] = '0'
+            result = subprocess.run([sys.executable, str(probe), str(task), str(report),
+                                     str(Path(train_local.__file__).resolve().parent)],
+                                    capture_output=True, text=True, timeout=120, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            losses = json.loads(result.stdout)
+            self.assertTrue(math.isfinite(losses['first_step_nll']))
+            self.assertTrue(math.isfinite(losses['last_step_nll']))
+            details = json.loads(report.read_text())
+            self.assertEqual(details['model_device'], 'mps')
+            self.assertEqual(details['model_precision'], 'float32')
+            self.assertTrue(details['input_devices'])
+            self.assertEqual(set(details['input_devices']), {'mps'})
+            self.assertTrue(details['finite_losses'])
+            self.assertTrue(details['finite_gradients'])
+            self.assertTrue(details['finite_weights'])
+            self.assertTrue(details['weights_changed'])
+            self.assertTrue((export / 'model.safetensors').is_file())
+
+            reloaded = LlamaForCausalLM.from_pretrained(
+                export, local_files_only=True, use_safetensors=True, dtype=torch.float32)
+            self.assertTrue(all(parameter.device.type == 'cpu' for parameter in reloaded.parameters()))
+            self.assertTrue(all(parameter.dtype == torch.float32 for parameter in reloaded.parameters()))
+            self.assertTrue(any(not torch.equal(original_weights[name], value)
+                                for name, value in reloaded.state_dict().items()))
+
+    def test_tiny_model_training_uses_mps_and_updates_finite_weights(self):
+        import torch
+        if not torch.backends.mps.is_available():
+            self.skipTest('PyTorch MPS is not available')
+        from transformers import LlamaConfig, LlamaForCausalLM
+
+        torch.manual_seed(17)
+        model = LlamaForCausalLM(LlamaConfig(vocab_size=16, hidden_size=16, intermediate_size=32,
+                                num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2,
+                                max_position_embeddings=32, eos_token_id=2, bos_token_id=1)).to('mps')
+        before = model.get_input_embeddings().weight.detach().clone()
+
+        def require_mps_inputs(module, args, kwargs):
+            self.assertEqual(kwargs['input_ids'].device.type, 'mps')
+
+        hook = model.register_forward_pre_hook(require_mps_inputs, with_kwargs=True)
+        try:
+            result = train_local.train_loop(
+                model, [{'prompt_ids': [4, 5], 'answers': [{'ids': [6, 2], 'weight': 1.0}]}], 2, 0.001, 17)
+        finally:
+            hook.remove()
+
+        self.assertTrue(math.isfinite(result['first_step_nll']))
+        self.assertTrue(math.isfinite(result['last_step_nll']))
+        self.assertTrue(all(parameter.grad is None or torch.isfinite(parameter.grad).all()
+                            for parameter in model.parameters()))
+        self.assertTrue(all(torch.isfinite(parameter).all() for parameter in model.parameters()))
+        self.assertFalse(torch.equal(before, model.get_input_embeddings().weight))
 
 
 if __name__ == '__main__':

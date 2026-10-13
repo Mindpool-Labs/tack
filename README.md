@@ -8,11 +8,13 @@ and will retain its policy, placement, and execution authority checks.
 **Current status: evaluation and runtime parity foundation. Draft offline model
 decisions and diagnostic scoring are available. A local Qwen pilot checkpoint has
 completed training and Python/Rust parity. Its first full trained-development trial
-failed all four yes/no gates. A second three-epoch trial is running.
+failed all four yes/no gates. A second three-epoch trial completed and passed parity,
+but failed three of four gates on all 48 development yes/no questions.
 Optional Rust Metal inference now passes its authored parity fixtures and a trained
-Qwen parity check. CPU remains the default. A one-step full-model MPS training probe
-passed, but Python's training runner remains CPU-only; no MPS training path is
-implemented. There is no accepted model, fitted calibration, production decision API
+Qwen parity check. CPU remains the default. Python training now supports explicit
+Apple MPS selection. Tiny GPU worker tests and a full-model runner export check pass,
+including CPU reload and Python/Rust/Metal parity. There is no accepted model,
+fitted calibration, production decision API
 or Bowline adapter yet. A draft loopback HTTP server is available.** The request and
 prediction formats are draft internal contracts. Packages are not published.
 
@@ -793,8 +795,8 @@ limit, and stop control before it starts.
 
 ### Local training runner
 
-`tools/train_local.py` supports a bounded CPU f32 full-weight training pilot for
-either pinned candidate. It uses the libraries in `tools/requirements-forward.txt`.
+`tools/train_local.py` supports a bounded CPU or Apple MPS f32 full-weight training
+pilot for either pinned candidate. It uses the libraries in `tools/requirements-forward.txt`.
 Choose a model and step limit explicitly after the development comparison; the
 tool does not select a candidate or start a paid job.
 
@@ -818,8 +820,30 @@ This teacher-forced objective is not a fitted probability calibration or a loss
 normalized over supplied choices. Each optimizer step uses one question; positive
 soft targets contribute their weights. Questions shuffle with a fixed seed each
 epoch. AdamW updates full model weights with gradient clipping. Learning rate,
-step count, and seed are explicit or recorded defaults. No GPU path is implemented
-in this runner.
+step count, and seed are explicit or recorded defaults. CPU is the default.
+Use `--device mps` for Apple GPU training. Explicit MPS requires an available
+PyTorch MPS backend and rejects `PYTORCH_ENABLE_MPS_FALLBACK=1` before model or
+dataset access. The worker checks these conditions again. Weights and input tensors
+use the selected device; weights move to CPU before safetensors export. Metadata
+records the training device. This is separate from the Rust inference device.
+
+The CPU training tests and two tiny MPS tests pass on this Mac. The GPU worker test
+checks actual model and input placement, finite training values, weight changes,
+and CPU reload of the f32 safetensors export. These checks do not prove model quality
+or determinism across full GPU runs.
+
+The full Qwen runner also completed one MPS training step with the existing
+four-split dataset. It prepared all 940 training questions, used no reserved split
+for training, and exported one f32 checkpoint. Rust verified the completed export;
+all 310 stored tensors reloaded on CPU as finite f32 values. The export passed the
+seven-question Python/Rust/Metal parity fixture, including 77 labels and 566 answer
+tokens, and a CPU/Metal comparison using the same Rust binary with explicit device
+selection. Cached and separate Rust scores matched exactly. Maximum probability,
+logit, and token log-probability differences against Python were
+3.5140442300324315e-6, 0.00013366040039386462, and 6.998718926798375e-5.
+Top labels and repeated requests matched. Fixed parity limits were unchanged.
+This verifies one full-model training/export step; it does not establish quality,
+speed, or determinism across complete training runs.
 
 `--max-seconds` is a hard subprocess limit for model loading, training, and saving.
 Dataset validation, token preparation, export checks, and publication occur outside
@@ -1247,8 +1271,12 @@ below the fixed 0.001 gates. Top labels match and repeated requests have equal s
 Neither parity diagnostic selects a model. The complete base comparison above
 selects Qwen only for training trials. Trained export verification and actual
 trained parity passed. The first full trained-development run completed and failed
-quality gates; a second three-epoch trial is running. Final test cases remain
-reserved.
+quality gates. The second three-epoch trial completed 2,820 steps on 940 training
+questions and passed trained Python/Rust/Metal parity. On all 48 development yes/no
+questions, accuracy was 0.9375, Brier score was 0.12911195982781493, log loss was
+1.368811546903876, and changed-criteria pair accuracy was 0.875. Only Brier score
+passed its gate. The model remains unaccepted; the full development evaluation was
+not run for this trial. Final test cases remain reserved.
 The trained Qwen v1 export passed this Metal parity command:
 
 ```sh
@@ -1270,9 +1298,10 @@ A separate one-step probe used the full pinned Qwen model on a MacBook Pro M5 Pr
 with 48 GB memory. It placed all parameters on MPS in f32 and trained on one already
 prepared training question with a 149-token prompt and six answer tokens. With
 deterministic algorithms enabled, loss, gradients, and weights remained finite after
-an AdamW step. It did not export a checkpoint. This does not add MPS support to the
-training runner or prove determinism across full runs. The CPU training trial remains
-in progress. Calibration, confidence controls, product-performance measurements,
+an AdamW step. It did not export a checkpoint or prove determinism across full runs.
+The training runner now has the explicit MPS path described above; its full-model
+export and parity checks pass. Real calibration and confidence fitting,
+product-performance measurements,
 Linux CPU and NVIDIA checks, runtime packaging, and final worktree and local-branch
 cleanup remain.
 
