@@ -334,6 +334,63 @@ limit, and stop control before it starts.
 
 ## Local model metadata checks
 
+### Local training runner
+
+`tools/train_local.py` supports a bounded CPU f32 full-weight training pilot for
+either pinned candidate. It uses the libraries in `tools/requirements-forward.txt`.
+Choose a model and step limit explicitly after the development comparison; the
+tool does not select a candidate or start a paid job.
+
+```sh
+.venv/bin/python tools/train_local.py target/debug/tack data/cases-training-extension.jsonl data/models \
+  --model smollm2-360m-instruct --steps 940 --max-seconds 3600 \
+  --output data/training/smollm2-pilot
+```
+
+This command is an example, not an accepted training schedule. The runner validates
+the complete four-split dataset with Rust, then prepares only training cases.
+Every training prompt must match Rust token IDs and pinned metadata. It checks
+all label encodings and context budgets before the worker loads weights. A pilot
+supports at most 2,000 training questions and 10,000 optimizer steps. Reserved
+development, calibration, and final test questions never reach training preparation
+or the optimizer.
+
+The objective is the target-weighted sum of next-token negative log likelihood for
+the complete JSON label and its end token. Prompt predictions carry no loss.
+This teacher-forced objective is not a fitted probability calibration or a loss
+normalized over supplied choices. Each optimizer step uses one question; positive
+soft targets contribute their weights. Questions shuffle with a fixed seed each
+epoch. AdamW updates full model weights with gradient clipping. Learning rate,
+step count, and seed are explicit or recorded defaults. No GPU path is implemented
+in this runner.
+
+`--max-seconds` is a hard subprocess limit for model loading, training, and saving.
+Dataset validation, token preparation, export checks, and publication occur outside
+that limit. A timeout kills the worker and removes temporary files without a
+published checkpoint. Publication refuses any existing output path. The completion
+marker `training.json` is linked last; readers must require this marker before using
+an export. A failure removes files linked by the publisher. This does not promise
+durability across a machine or filesystem failure.
+
+The export retains pinned configuration, tokenizer, model-card and available licence
+files, and adds one trained safetensors checkpoint. Training metadata binds the base
+weights, raw dataset bytes, selected training records, source attribution, versions,
+settings, loss values, and output file hashes. It states `calibrated: false` and
+`quality_accepted: false`. Loss values describe training steps, not held-out quality.
+Rust loading of these new trained exports and prediction parity still need to be
+implemented before selecting or using a trained checkpoint.
+
+The learning loop has passed a temporary tiny causal-model test: answer tokens and
+the end token receive gradients, prompt-only predictions do not, training loss
+falls, weights change, and safetensors export reloads with identical logits. This
+is a mechanical training check, not evidence about either full candidate. No
+candidate has been trained by this runner and no permanent trained export has been
+created. Run its optional gradient tests with the pinned environment:
+
+```sh
+TACK_TRAINING_TESTS=1 .venv/bin/python -m unittest discover -s tools/tests -p test_train_local.py -v
+```
+
 `tools/models.json` pins full upstream commit hashes, file sizes, and SHA-256
 hashes for both candidates. The model cards record the declared Apache-2.0 licence.
 Qwen also supplies a separate licence file. SmolLM2's pinned repository has no
