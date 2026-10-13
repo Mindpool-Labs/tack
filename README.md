@@ -6,8 +6,10 @@ ordered scores, and yes/no probabilities. Bowline will be an optional integratio
 and will retain its policy, placement, and execution authority checks.
 
 **Current status: evaluation and runtime parity foundation. Draft offline model
-decisions and diagnostic scoring are available. There is no trained Tack checkpoint, fitted calibration,
-production decision API or Bowline adapter yet. A draft loopback HTTP server is available.** The request and
+decisions and diagnostic scoring are available. A local Qwen pilot checkpoint has
+completed training and Python/Rust parity. Trained development quality is pending.
+There is no accepted model, fitted calibration, production decision API or Bowline
+adapter yet. A draft loopback HTTP server is available.** The request and
 prediction formats are draft internal contracts. Packages are not published.
 
 ## Development direction
@@ -713,7 +715,9 @@ for Smol. The scoring binary digest is
 
 The first Qwen trial uses the training extension, 940 steps for its 940 questions,
 seed 17, learning rate 0.00001, CPU f32, and a 21,600-second worker limit.
-The run has started; a completed export and trained parity are still pending.
+The run completed all 940 steps and saved an export. Trained parity passed the
+seven authored fixtures below. Full development scoring is now running; quality
+acceptance remains pending.
 Preparation validates every training question before worker loading. Calibration
 and final test data remain reserved. No paid job is authorized.
 
@@ -859,19 +863,45 @@ fixtures, not calibration or final test data. For an Apple Accelerate binary:
   --model smollm2-360m-instruct --trained --cached --wide-labels --cpu-backend apple-accelerate
 ```
 
-This command needs an actual completed export. The trained-candidate parity path
-has focused routing and identity tests; a full trained-candidate run is still due.
+This command needs an actual completed export. The first local Qwen trial is saved
+at the ignored path `data/training/qwen3-pilot-v1`. The runner exited 0 after all
+940 steps. Its selected training-record digest was recomputed from the input and
+matched the manifest; its tool digest matched the actual runner. Native
+`verify-trained` passed all file checks. The trained weight digest is
+`83c7d786417c1335dd3f6bba27b3a06f36bf2b792fe7162f56397b8bfd718e8a`,
+and the training-manifest digest is
+`0e90091bcc6c5ac489fa058a4452a807474d49ca1edb0c2d3c7113461952ffae`.
+The trained weights differ from the pinned base weights.
+
+```sh
+cargo build -p tack --release --features accelerate --offline
+RAYON_NUM_THREADS=4 .venv/bin/python -O tools/check_forward_parity.py \
+  target/release/tack data/training/qwen3-pilot-v1 --model qwen3-0.6b \
+  --trained --cached --wide-labels --cpu-backend apple-accelerate
+```
+
+This actual trained-export run passed all seven authored questions, including
+the 77-label fixture and all three modes. The cache path matched separate Rust
+prefix scoring exactly. Top labels and repeated requests matched. Against Python,
+maximum probability difference was `0.0000002761`, selected-logit difference was
+`0.00011424`, and token-log-probability difference was `0.00003337`. These remain
+within the unchanged `0.0001` probability and `0.001` logit/log-probability limits.
+The export was verified again before the checker reported success. This verifies
+the tested inference paths; it does not establish development quality, calibrated
+confidence, product performance, or parity for every possible input.
 
 Exports that claim fitted calibration or accepted quality are not supported by
-this pilot format. Actual trained-candidate tensor loading and Python/Rust
-prediction parity remain to be checked before candidate acceptance.
+this pilot format. Full trained development scoring and quality gates remain
+pending before candidate acceptance. Calibration and final test data are reserved.
 
 The learning loop has passed a temporary tiny causal-model test: answer tokens and
 the end token receive gradients, prompt-only predictions do not, training loss
 falls, weights change, and safetensors export reloads with identical logits. This
-is a mechanical training check, not evidence about either full candidate. No
-candidate has been trained by this runner and no permanent trained export has been
-created. A complete token check prepared all 940 training questions in a temporary
+is a mechanical training check, not evidence about either full candidate. The Qwen
+trial above now supplies a real trained export and measured parity. Its first-step
+NLL was `13.74135` and last-step NLL was `0.055466`; these are different training
+questions and are not a before/after evaluation or a quality claim.
+A complete token check prepared all 940 training questions in a temporary
 extended dataset for both candidates. Qwen used at most 1,214 prompt tokens and
 17 answer tokens; Smol used at most 1,476 prompt tokens and 20 answer tokens.
 Both passed the Rust/Python token and context checks. The source dataset remained
@@ -1146,8 +1176,9 @@ Against Python, maximum probability differences are 0.00001062 for Qwen3 and
 0.00000523 for SmolLM2; selected-logit and token-log-probability differences remain
 below the fixed 0.001 gates. Top labels match and repeated requests have equal scores.
 Neither parity diagnostic selects a model. The complete base comparison above
-selects Qwen only for a training trial. Trained export verification, actual trained
-parity, and full development gates come next. Final test cases remain reserved.
+selects Qwen only for a training trial. Trained export verification and actual
+trained parity passed. Full trained development scoring and its gates remain
+pending. Final test cases remain reserved.
 Calibration, confidence controls, runtime packaging, and hardware checks follow later.
 Linux CPU and NVIDIA checks remain pending. Final worktree and local-branch cleanup
 is the last task, after needed local data is preserved.
