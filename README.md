@@ -194,7 +194,22 @@ model/revision, weights, tokenizer, template, system prompt, optional training
 manifest, input and score formats, tokenizer version, runtime, device, precision,
 and CPU backend. This accessor does not run or accept a model. The fitter's expected
 identity must come from a trusted loader, not from the score file itself.
-There is no fitting CLI, saved artifact loader, confidence threshold selection, or
+`load_calibration(json, expected_model)` reads up to 1 MiB of strict JSON and
+rejects duplicate keys, unknown fields, unsupported formats, other splits,
+malformed digests, or a different model identity. It requires exactly the three
+mode fits, finite temperatures in `[0.05, 20]`, positive observation counts with
+at most 50,000 total questions, finite nonnegative fitting losses that do not
+increase, and matching bound markers. Artifact fields are local claims; their
+validation does not prove how the model scores or fits were produced.
+
+`CalibrationArtifact::probabilities(question, log_scores, expected_model)` checks
+the artifact again on each use, validates the question and exact label coverage,
+and applies that mode's temperature. The expected identity must come from the
+runtime loader used for scoring. Saved JSON round trips preserve the f64 values.
+Tests check known fitted probabilities, model mismatches, malformed metadata,
+duplicate keys, and input size. This is library support; the offline inference
+command is not connected to saved calibration yet.
+There is no fitting CLI, confidence threshold selection, or
 calibrated inference integration yet. No real calibration dataset has been fitted.
 The model must be fixed before that step. Fitting loss does not establish held-out
 accuracy or enterprise reliability.
