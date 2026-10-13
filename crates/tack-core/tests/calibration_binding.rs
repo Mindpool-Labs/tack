@@ -406,6 +406,183 @@ fn threshold_selection_keeps_sources_separate_and_reports_infeasible_requirement
 }
 
 #[test]
+fn saved_threshold_selection_checks_binding_counts_and_controls() {
+    let (cases, model, scores) = threshold_fixture();
+    let artifact = fit_calibration(&cases, &scores, &model).unwrap();
+    let requirements = tack_core::ThresholdRequirements {
+        minimum_selective_accuracy: 1.0,
+        minimum_coverage: 0.6,
+    };
+    let selection =
+        tack_core::select_confidence_thresholds(&cases, &scores, &artifact, &model, &requirements)
+            .unwrap();
+    let text = serde_json::to_string(&selection).unwrap();
+    let loaded = tack_core::load_threshold_selection(&text, &artifact, &model).unwrap();
+    assert_eq!(serde_json::to_string(&loaded).unwrap(), text);
+    let caller = tack_core::ConfidenceControls {
+        minimum_top_probability: 0.99,
+        minimum_margin: 0.99,
+    };
+    let controls = loaded
+        .effective_controls("choice", &caller, &artifact, &model)
+        .unwrap();
+    assert_eq!(controls.minimum_top_probability, 0.99);
+    assert_eq!(controls.minimum_margin, 0.99);
+    let controls = loaded
+        .effective_controls("choice", &Default::default(), &artifact, &model)
+        .unwrap();
+    let fitted = loaded.modes["choice"].controls.as_ref().unwrap();
+    assert_eq!(
+        controls.minimum_top_probability,
+        fitted.minimum_top_probability
+    );
+    assert_eq!(controls.minimum_margin, fitted.minimum_margin);
+    for caller in [
+        tack_core::ConfidenceControls {
+            minimum_top_probability: 1.0,
+            minimum_margin: 0.0,
+        },
+        tack_core::ConfidenceControls {
+            minimum_top_probability: 0.0,
+            minimum_margin: 1.0,
+        },
+    ] {
+        let effective = loaded
+            .effective_controls("choice", &caller, &artifact, &model)
+            .unwrap();
+        assert_eq!(
+            effective.minimum_top_probability,
+            fitted
+                .minimum_top_probability
+                .max(caller.minimum_top_probability)
+        );
+        assert_eq!(
+            effective.minimum_margin,
+            fitted.minimum_margin.max(caller.minimum_margin)
+        );
+    }
+    let original: serde_json::Value = serde_json::from_str(&text).unwrap();
+    for (pointer, replacement) in [
+        ("/format", serde_json::json!("unknown")),
+        ("/split", serde_json::json!("test")),
+        ("/model/cpu_backend", serde_json::json!("other")),
+        (
+            "/calibration_artifact_sha256",
+            serde_json::json!("0".repeat(64)),
+        ),
+        ("/search", serde_json::json!("other")),
+        ("/feasible", serde_json::json!(false)),
+        ("/requirements/minimum_coverage", serde_json::json!(0.8)),
+        (
+            "/modes/choice/controls/minimum_margin",
+            serde_json::json!(1.1),
+        ),
+        (
+            "/modes/choice/failure",
+            serde_json::json!("no_hard_targets"),
+        ),
+        ("/modes/choice/groups/0/selected", serde_json::json!(6)),
+        ("/modes/choice/groups/0/correct", serde_json::json!(4)),
+        ("/modes/choice/groups/0/coverage", serde_json::json!(0.7)),
+        ("/modes/choice/groups/0/hard_targets", serde_json::json!(6)),
+        (
+            "/modes/choice/groups/0/hard_target_families",
+            serde_json::json!(6),
+        ),
+        ("/modes/choice/groups/0/dataset", serde_json::json!(" ")),
+        (
+            "/modes/choice/groups/0/dataset",
+            serde_json::json!("not an identifier"),
+        ),
+    ] {
+        let mut changed = original.clone();
+        *changed.pointer_mut(pointer).unwrap() = replacement;
+        assert!(
+            tack_core::load_threshold_selection(&changed.to_string(), &artifact, &model).is_err(),
+            "{pointer}"
+        );
+    }
+    let mut changed = original.clone();
+    let group = changed["modes"]["choice"]["groups"][0].clone();
+    changed["modes"]["choice"]["groups"]
+        .as_array_mut()
+        .unwrap()
+        .push(group);
+    assert!(tack_core::load_threshold_selection(&changed.to_string(), &artifact, &model).is_err());
+    let duplicate = text.replacen("\"format\":", "\"format\":\"duplicate\",\"format\":", 1);
+    assert!(tack_core::load_threshold_selection(&duplicate, &artifact, &model).is_err());
+    assert!(
+        tack_core::load_threshold_selection(&" ".repeat(1024 * 1024 + 1), &artifact, &model)
+            .is_err()
+    );
+    let mut missing = original.clone();
+    missing["modes"].as_object_mut().unwrap().remove("score");
+    assert!(tack_core::load_threshold_selection(&missing.to_string(), &artifact, &model).is_err());
+    let mut nested = original.clone();
+    nested["modes"]["choice"]["groups"][0]["extra"] = serde_json::json!(true);
+    assert!(tack_core::load_threshold_selection(&nested.to_string(), &artifact, &model).is_err());
+    assert!(loaded
+        .effective_controls("unknown", &caller, &artifact, &model)
+        .is_err());
+    let mut mutated = loaded.clone();
+    mutated
+        .modes
+        .get_mut("choice")
+        .unwrap()
+        .controls
+        .as_mut()
+        .unwrap()
+        .minimum_margin = f64::NAN;
+    assert!(mutated
+        .effective_controls("choice", &caller, &artifact, &model)
+        .is_err());
+    assert!(loaded
+        .effective_controls(
+            "choice",
+            &tack_core::ConfidenceControls {
+                minimum_top_probability: f64::INFINITY,
+                minimum_margin: 0.0,
+            },
+            &artifact,
+            &model
+        )
+        .is_err());
+    let mut changed = original;
+    changed["extra"] = serde_json::json!(true);
+    assert!(tack_core::load_threshold_selection(&changed.to_string(), &artifact, &model).is_err());
+}
+
+#[test]
+fn saved_infeasible_selection_loads_but_cannot_supply_controls() {
+    for soft_only in [false, true] {
+        let (cases, model, scores) = if soft_only {
+            fixture()
+        } else {
+            threshold_fixture()
+        };
+        let artifact = fit_calibration(&cases, &scores, &model).unwrap();
+        let selection = tack_core::select_confidence_thresholds(
+            &cases,
+            &scores,
+            &artifact,
+            &model,
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(!selection.feasible);
+        let loaded = tack_core::load_threshold_selection(
+            &serde_json::to_string(&selection).unwrap(),
+            &artifact,
+            &model,
+        )
+        .unwrap();
+        assert!(loaded
+            .effective_controls("choice", &Default::default(), &artifact, &model)
+            .is_err());
+    }
+}
+
+#[test]
 fn threshold_selection_rejects_changed_binding_and_excludes_soft_targets() {
     let (cases, model, scores) = fixture();
     let mut artifact = fit_calibration(&cases, &scores, &model).unwrap();
@@ -578,7 +755,8 @@ fn threshold_selection_never_accepts_ties_or_invalid_requirements() {
     assert!(report
         .modes
         .values()
-        .all(|mode| mode.controls.is_none() && mode.failure == Some("no_feasible_thresholds")));
+        .all(|mode| mode.controls.is_none()
+            && mode.failure.as_deref() == Some("no_feasible_thresholds")));
     for value in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
         let invalid = tack_core::ThresholdRequirements {
             minimum_selective_accuracy: value,
