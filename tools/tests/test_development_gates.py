@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_development_gates as gates
@@ -58,6 +59,38 @@ class GatePolicyTests(unittest.TestCase):
         for text in ['{"x":1,"x":2}', '{"x":NaN}', '{"x":Infinity}']:
             with self.assertRaises(ValueError):
                 gates.parse_json(text)
+
+    def test_trained_identity_requires_verified_export_and_exact_binding(self):
+        manifest = model_assets.load_manifest()
+        model = 'qwen3-0.6b'
+        pin = manifest['models'][model]
+        identity = {'base_model': model, 'base_revision': pin['revision'],
+                    'base_weights_sha256': pin['files']['model.safetensors']['sha256'],
+                    'weights_sha256': '1' * 64, 'training_manifest_sha256': '2' * 64,
+                    'data_sha256': '3' * 64, 'training_records_sha256': '4' * 64,
+                    'training_tool_sha256': '5' * 64, 'quality_accepted': False}
+        scored = {'model': model, 'weights_sha256': identity['weights_sha256'], 'trained': identity}
+        with patch.object(gates, 'rust', return_value=identity) as verify:
+            result = gates.check_identity(Path('binary'), scored, manifest, Path('export'))
+            self.assertEqual(result, identity)
+            verify.assert_called_once_with(Path('binary'), 'verify-trained', Path('export'))
+            for field in identity:
+                changed = copy.deepcopy(scored)
+                changed['trained'][field] = True if field == 'quality_accepted' else 'wrong'
+                with self.assertRaises(ValueError, msg=field):
+                    gates.check_identity(Path('binary'), changed, manifest, Path('export'))
+            changed = copy.deepcopy(scored)
+            changed['weights_sha256'] = '6' * 64
+            with self.assertRaises(ValueError):
+                gates.check_identity(Path('binary'), changed, manifest, Path('export'))
+            with self.assertRaises(ValueError):
+                gates.check_identity(Path('binary'), scored, manifest, None)
+        base = {'model': model, 'weights_sha256': pin['files']['model.safetensors']['sha256']}
+        self.assertIsNone(gates.check_identity(Path('binary'), base, manifest, None))
+        with self.assertRaises(ValueError):
+            gates.check_identity(Path('binary'), base, manifest, Path('export'))
+        with self.assertRaises(ValueError):
+            gates.check_identity(Path('binary'), {**base, 'trained': None}, manifest, None)
 
     def test_report_comparison_preserves_numeric_and_boolean_types(self):
         self.assertTrue(gates.same_report({'count': 1, 'input_sha256': 'old'}, {'count': 1}))
@@ -138,6 +171,32 @@ class RustGateIntegrationTests(unittest.TestCase):
         self.assertEqual(result['development_cases'], 8)
         self.assertEqual(result['development_sources'], {'synthetic': 7, 'public': 1})
         self.assertEqual(result['digests'], self.scored['report']['digests'])
+
+    def test_trained_reports_keep_verified_lineage_and_reject_missing_export(self):
+        pin = self.manifest['models'][self.scored['model']]
+        identity = {'base_model': self.scored['model'], 'base_revision': pin['revision'],
+                    'base_weights_sha256': pin['files']['model.safetensors']['sha256'],
+                    'weights_sha256': '1' * 64, 'training_manifest_sha256': '2' * 64,
+                    'data_sha256': '3' * 64, 'training_records_sha256': '4' * 64,
+                    'training_tool_sha256': '5' * 64, 'quality_accepted': False}
+        scored = copy.deepcopy(self.scored)
+        scored['trained'] = identity
+        scored['weights_sha256'] = identity['weights_sha256']
+        native = gates.rust
+        def with_verified_export(binary, *args):
+            if args[0] == 'verify-trained':
+                return identity
+            return native(binary, *args)
+        with patch.object(gates, 'rust', side_effect=with_verified_export):
+            result = gates.check(self.binary, self.data, scored, self.manifest, Path('export'))
+        self.assertEqual(result['trained'], identity)
+        self.assertEqual(result['digests'], self.scored['report']['digests'])
+        self.assertTrue(result['pilot_gates_pass'])
+        # Use the real native verifier for the failure path. No weights are loaded.
+        with self.assertRaisesRegex(ValueError, 'Rust check failed'):
+            gates.check(self.binary, self.data, scored, self.manifest, Path(self.temporary.name))
+        with self.assertRaises(ValueError):
+            gates.check(self.binary, self.data, scored, self.manifest)
 
     def test_rejects_changed_metrics_digests_model_identity_and_case_selection(self):
         for change in ('metrics', 'digest', 'model', 'missing', 'test', 'abstention'):
