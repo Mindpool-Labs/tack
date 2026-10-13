@@ -3,12 +3,70 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_forward_parity as parity
 
 
 class ForwardParityTests(unittest.TestCase):
+    def test_trained_profile_binds_verified_export_and_requires_explicit_model(self):
+        manifest = {'models': {'candidate': {'revision': 'revision', 'files': {
+            'model.safetensors': {'sha256': 'base'}}}}}
+        identity = {'base_model': 'candidate', 'base_revision': 'revision',
+                    'base_weights_sha256': 'base', 'weights_sha256': 'trained', 'quality_accepted': False}
+        with patch.object(parity, 'verify_export', return_value=identity) as verify:
+            profiles = parity.asset_profiles(Path('binary'), Path('export'), 'candidate', manifest, True)
+            self.assertEqual(profiles, [('candidate', manifest['models']['candidate'], Path('export'), identity)])
+            verify.assert_called_once_with(Path('binary'), Path('export'), 'candidate', manifest['models']['candidate'])
+            with self.assertRaises(ValueError):
+                parity.asset_profiles(Path('binary'), Path('export'), None, manifest, True)
+        expected = [str(Path('binary').resolve()), 'check-forward-cached-trained', str(Path('export').resolve()), str(Path('requests').resolve())]
+        self.assertEqual(parity.forward_command(Path('binary'), Path('export'), 'candidate', Path('requests'), True, True), expected)
+        expected = [str(Path('binary').resolve()), 'check-forward', str(Path('root').resolve()), 'candidate', str(Path('requests').resolve())]
+        self.assertEqual(parity.forward_command(Path('binary'), Path('root'), 'candidate', Path('requests'), False, False), expected)
+
+    def test_verify_export_rejects_wrong_base_and_failed_native_verification(self):
+        pin = {'revision': 'revision', 'files': {'model.safetensors': {'sha256': 'base'}}}
+        identity = {'base_model': 'candidate', 'base_revision': 'revision',
+                    'base_weights_sha256': 'base', 'weights_sha256': 'trained', 'quality_accepted': False}
+        result = type('Result', (), {'returncode': 0, 'stdout': json.dumps(identity), 'stderr': ''})()
+        with patch.object(parity.subprocess, 'run', return_value=result):
+            self.assertEqual(parity.verify_export(Path('binary'), Path('export'), 'candidate', pin), identity)
+            for field in ('base_model', 'base_revision', 'base_weights_sha256', 'quality_accepted'):
+                bad = copy.deepcopy(identity)
+                bad[field] = True if field == 'quality_accepted' else 'wrong'
+                result.stdout = json.dumps(bad)
+                with self.assertRaises(ValueError, msg=field):
+                    parity.verify_export(Path('binary'), Path('export'), 'candidate', pin)
+            result.returncode = 1
+            result.stdout = ''
+            with self.assertRaises(ValueError):
+                parity.verify_export(Path('binary'), Path('export'), 'candidate', pin)
+
+    def test_missing_lineage_and_changed_export_block_a_pass(self):
+        identity = {'weights_sha256': 'weights', 'training_manifest_sha256': 'manifest'}
+        parity.check_prepared_identity({'trained': identity}, identity)
+        parity.check_prepared_identity({}, None)
+        for prepared in ({}, {'trained': None}, {'trained': {**identity, 'weights_sha256': 'other'}}):
+            with self.assertRaises(ValueError):
+                parity.check_prepared_identity(prepared, identity)
+        with self.assertRaises(ValueError):
+            parity.check_prepared_identity({'trained': identity}, None)
+        with patch.object(parity, 'verify_export', return_value=identity) as verify:
+            parity.verify_unchanged_export(Path('binary'), Path('export'), 'candidate', {}, identity)
+            verify.assert_called_once_with(Path('binary'), Path('export'), 'candidate', {})
+        with patch.object(parity, 'verify_export', return_value={**identity, 'training_manifest_sha256': 'other'}):
+            with self.assertRaisesRegex(ValueError, 'changed during parity'):
+                parity.verify_unchanged_export(Path('binary'), Path('export'), 'candidate', {}, identity)
+
+    def test_identity_comparison_preserves_json_types_and_rejects_nonfinite(self):
+        self.assertTrue(parity.same_identity({'quality_accepted': False}, {'quality_accepted': False}))
+        self.assertFalse(parity.same_identity({'quality_accepted': False}, {'quality_accepted': 0}))
+        self.assertFalse(parity.same_identity({'digest': 'a'}, {'digest': 'b'}))
+        with self.assertRaises(ValueError):
+            parity.same_identity({'x': float('nan')}, {'x': float('nan')})
+
     def test_json_answer_encoding_preserves_literal_marker_and_escapes(self):
         label = 'Café "\\<|im_end|>\n'
         encoded = parity.encoded_json(label)

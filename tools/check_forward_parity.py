@@ -83,6 +83,55 @@ def compare_vectors(actual, expected, tolerance, message):
     return delta
 
 
+def same_identity(left, right):
+    return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+
+
+def verify_export(binary, directory, key, pin):
+    result = subprocess.run([str(binary.resolve()), 'verify-trained', str(directory.resolve())],
+                            capture_output=True, text=True, timeout=30)
+    require(result.returncode == 0 and bool(result.stdout), 'trained verification failed: ' + result.stderr)
+    identity = json.loads(result.stdout, object_pairs_hook=model_assets.unique_object)
+    require(identity['base_model'] == key and identity['base_revision'] == pin['revision'] and
+            identity['base_weights_sha256'] == pin['files']['model.safetensors']['sha256'] and
+            identity['quality_accepted'] is False, 'trained base identity differs')
+    return identity
+
+
+def check_prepared_identity(prepared, trained):
+    if trained is not None:
+        require(same_identity(prepared.get('trained'), trained), 'trained preparation identity differs')
+    else:
+        require('trained' not in prepared, 'base preparation claims trained identity')
+
+
+def verify_unchanged_export(binary, folder, key, pin, trained):
+    require(same_identity(verify_export(binary, folder, key, pin), trained), 'trained export changed during parity check')
+
+
+def asset_profiles(binary, directory, model, manifest, trained):
+    require(not trained or model is not None, '--trained requires --model')
+    profiles = []
+    for key, pin in manifest['models'].items():
+        if model and model != key:
+            continue
+        if trained:
+            identity = verify_export(binary, directory, key, pin)
+            profiles.append((key, pin, directory, identity))
+        else:
+            model_assets.verify_model(manifest, key, directory, require_weights=True)
+            profiles.append((key, pin, directory / key / pin['revision'], None))
+    require(bool(profiles), 'unknown model')
+    return profiles
+
+
+def forward_command(binary, directory, key, requests, cached, trained):
+    command = 'check-forward-cached' if cached else 'check-forward'
+    if trained:
+        return [str(binary.resolve()), command + '-trained', str(directory.resolve()), str(requests.resolve())]
+    return [str(binary.resolve()), command, str(directory.resolve()), key, str(requests.resolve())]
+
+
 def main():
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -94,7 +143,8 @@ def main():
     from transformers import AutoModelForCausalLM
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("directory", type=Path)
+    parser.add_argument("directory", type=Path, help="base asset root, or a pilot export with --trained")
+    parser.add_argument("--trained", action="store_true", help="check one verified pilot export; requires --model")
     parser.add_argument("--model", choices=("qwen3-0.6b", "smollm2-360m-instruct"))
     parser.add_argument("--cached", action="store_true", help="check isolated prefix-cache scoring")
     parser.add_argument("--wide-labels", action="store_true", help="add a 77-label fixture; requires --cached")
@@ -109,11 +159,7 @@ def main():
     torch.use_deterministic_algorithms(True)
     manifest = model_assets.load_manifest()
     requests = fixtures(args.wide_labels)
-    for key, pin in manifest["models"].items():
-        if args.model and args.model != key:
-            continue
-        model_assets.verify_model(manifest, key, args.directory, require_weights=True)
-        folder = args.directory / key / pin["revision"]
+    for key, pin, folder, trained in asset_profiles(args.binary, args.directory, args.model, manifest, args.trained):
         tokenizer = Tokenizer.from_file(str(folder / "tokenizer.json"))
         tokenizer.no_padding()
         tokenizer.no_truncation()
@@ -127,27 +173,26 @@ def main():
             path = Path(temporary) / "requests.json"
             path.write_text(json.dumps(requests, ensure_ascii=False), encoding="utf-8")
             print(f"{key}: Rust forward check starting", flush=True)
-            command = "check-forward-cached" if args.cached else "check-forward"
-            result = subprocess.run([str(args.binary.resolve()), command, str(args.directory.resolve()), key, str(path)],
+            result = subprocess.run(forward_command(args.binary, args.directory, key, path, args.cached, args.trained),
                                     capture_output=True, text=True, timeout=900, env={**os.environ, "RAYON_NUM_THREADS": "4"})
             require(result.returncode == 0 and bool(result.stdout), "Rust forward check failed: " + result.stderr)
             report = json.loads(result.stdout)
             if args.cached:
                 path.write_text(json.dumps(fixtures(), ensure_ascii=False), encoding='utf-8')
-                reference = subprocess.run([str(args.binary.resolve()), "check-forward", str(args.directory.resolve()), key, str(path)],
+                reference = subprocess.run(forward_command(args.binary, args.directory, key, path, False, args.trained),
                                           capture_output=True, text=True, timeout=900, env={**os.environ, "RAYON_NUM_THREADS": "4"})
                 require(reference.returncode == 0, 'reference scoring failed: ' + reference.stderr)
                 compare_cached(json.loads(reference.stdout), {**report, 'inputs': report['inputs'][:4]})
             if args.baseline_binary:
                 path.write_text(json.dumps(fixtures(), ensure_ascii=False), encoding='utf-8')
-                baseline = subprocess.run([str(args.baseline_binary.resolve()), 'check-forward', str(args.directory.resolve()), key, str(path)],
+                baseline = subprocess.run(forward_command(args.baseline_binary, args.directory, key, path, False, args.trained),
                                           capture_output=True, text=True, timeout=900, env={**os.environ, 'RAYON_NUM_THREADS': '4'})
                 require(baseline.returncode == 0, 'baseline scoring failed: ' + baseline.stderr)
                 compare_backends(json.loads(baseline.stdout), {**report, 'inputs': report['inputs'][:4]})
         require(report['prefix_cache_reused'] == args.cached, 'cache mode differs')
         require(report['cpu_backend'] == args.cpu_backend, 'CPU backend differs')
         require(report["format"] == "tack-answer-sequence-logsum-v1" and not report["calibrated"], "unexpected score contract")
-        require(report["weights_sha256"] == pin["files"]["model.safetensors"]["sha256"], "weight hash differs")
+        require(report["weights_sha256"] == (trained["weights_sha256"] if trained else pin["files"]["model.safetensors"]["sha256"]), "weight hash differs")
         require(report["runtime"] == "candle-0.11.0" and report["device"] == "cpu" and report["precision"] == "f32", "runtime differs")
         require(len(report["inputs"]) == len(requests), "request count differs")
         print(f"{key}: Rust check finished; Python reference starting", flush=True)
@@ -164,6 +209,7 @@ def main():
                     prepared = output["prepared"]
                     require(prepared["format"] == "tack-single-question-json-label-v1" and prepared["tokenizer_version"] == VERSIONS["tokenizers"], "input format differs")
                     require(prepared["model"] == key and prepared["revision"] == pin["revision"], "model identity differs")
+                    check_prepared_identity(prepared, trained)
                     require(prepared["tokenizer_sha256"] == pin["files"]["tokenizer.json"]["sha256"], "tokenizer differs")
                     require(prepared["template_sha256"] == pin["files"]["tokenizer_config.json"]["sha256"], "template hash differs")
                     for question_id, rust_input, question in zip(sorted(request["questions"]), prepared["questions"], output["questions"]):
@@ -220,7 +266,9 @@ def main():
         require(choice_scores(0) == choice_scores(1), "repeated request changed scores")
         # Reordered options change prompt semantics; only distribution validity/parity is required here.
         # This gate does not claim option-order invariance or decision accuracy.
-        print(json.dumps({"model": key, "questions": checked, "answer_tokens": answer_tokens,
+        if trained:
+            verify_unchanged_export(args.binary, folder, key, pin, trained)
+        print(json.dumps({"model": key, **({'trained': trained} if trained else {}), "questions": checked, "answer_tokens": answer_tokens,
                           "prefix_cache_reused": args.cached, "wide_labels_checked": args.wide_labels,
                           "cpu_backend": args.cpu_backend, "baseline_backend_matches": True if args.baseline_binary else None,
                           "reference_scores_exact_match": True if args.cached else None,
