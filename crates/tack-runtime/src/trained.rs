@@ -409,6 +409,30 @@ mod tests {
             LocalTokenizer::from_folder("fixture", f.pin.clone(), f.folder.clone(), None).unwrap();
         let base_output = serde_json::to_value(base.prepare(&request).unwrap()).unwrap();
         assert!(base_output.get("trained").is_none());
+        #[cfg(feature = "checkpoint")]
+        {
+            let configured = local.calibration_model().unwrap();
+            assert_eq!(configured.weights_sha256, digest(b"trained bytes"));
+            assert_eq!(
+                configured.system_sha256,
+                digest(super::super::SYSTEM.as_bytes())
+            );
+            assert_eq!(
+                configured.training_manifest_sha256,
+                Some(
+                    local
+                        .trained
+                        .as_ref()
+                        .unwrap()
+                        .training_manifest_sha256
+                        .clone()
+                )
+            );
+            assert_eq!(
+                base.calibration_model().unwrap().training_manifest_sha256,
+                None
+            );
+        }
         let identity = local.trained.unwrap();
         assert_eq!(identity.weights_sha256, digest(b"trained bytes"));
         assert_eq!(identity.base_weights_sha256, digest(b"base bytes"));

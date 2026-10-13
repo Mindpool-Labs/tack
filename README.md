@@ -174,11 +174,30 @@ These losses use log scores directly, not rounded output probabilities.
 
 Analytic binary and multiclass tests check known fitted temperatures. Other tests
 check identity, score offsets, bounds, deterministic fitting, and invalid inputs.
-This is math only. It has no model binding, split selection, fitting CLI, confidence
-threshold selection, or inference integration yet. No real calibration dataset has
-been fitted. Callers of the math function must enforce data roles. The later model
-workflow must fix the model first and fit only on calibration data. Fitting loss
-does not establish held-out accuracy or enterprise reliability.
+The low-level math functions do not select data roles. The draft
+`fit_calibration(cases, scores, expected_model)` wrapper validates all four dataset
+splits for isolation, then selects calibration cases only. It requires every
+calibration case in source order, every question and label, a typed request digest,
+and an exact match with the fixed model identity. It checks all scores before
+fitting. Missing modes fail; all three decision modes are required.
+
+The wrapper fits one temperature per mode, with equal weight for each question in
+that mode. It pools calibration sources within the mode. Public and synthetic
+quality measurements must still be reported separately. Its result binds the
+selected calibration records and supplied scores with SHA-256 digests, using
+`tack-serde-json-v1` typed JSON serialization. The record digest includes targets
+and source attribution. It does not include other splits. These digests do not
+attest how supplied scores were produced.
+
+`LocalTokenizer::calibration_model()` provides the configured runtime identity:
+model/revision, weights, tokenizer, template, system prompt, optional training
+manifest, input and score formats, tokenizer version, runtime, device, precision,
+and CPU backend. This accessor does not run or accept a model. The fitter's expected
+identity must come from a trusted loader, not from the score file itself.
+There is no fitting CLI, saved artifact loader, confidence threshold selection, or
+calibrated inference integration yet. No real calibration dataset has been fitted.
+The model must be fixed before that step. Fitting loss does not establish held-out
+accuracy or enterprise reliability.
 
 ## Split roles and diagnostic pairs
 
