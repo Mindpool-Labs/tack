@@ -11,7 +11,9 @@ pub use dataset::{
     validate_dataset, Case, DatasetSummary, DiagnosticKind, DiagnosticPair, Provenance, SourceKind,
     Split,
 };
-pub use decision::{decide, ConfidenceControls, DecisionResult, DecisionStatus, UncertainReason};
+pub use decision::{
+    decide, ConfidenceControls, DecisionInput, DecisionResult, DecisionStatus, UncertainReason,
+};
 pub use evaluation::{
     evaluate, Answer, EvaluationDigests, EvaluationReport, InputDigests, Metrics, PairMetrics,
     Prediction,
