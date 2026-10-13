@@ -1,11 +1,15 @@
 //! Draft decision contracts and evaluation data checks. No inference backend yet.
 
+mod calibration;
 mod contract;
 mod dataset;
 mod decision;
 mod evaluation;
 mod json;
 
+pub use calibration::{
+    fit_temperature, temperature_probabilities, CalibrationExample, TemperatureFit,
+};
 pub use contract::{ChoiceOption, Question, Request, ScoreLevel};
 pub use dataset::{
     validate_dataset, Case, DatasetSummary, DiagnosticKind, DiagnosticPair, Provenance, SourceKind,
