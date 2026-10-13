@@ -271,7 +271,7 @@ pub use checkpoint::CheckpointSummary;
 #[cfg(feature = "checkpoint")]
 pub use checkpoint::ScoredBatch;
 #[cfg(feature = "checkpoint")]
-pub use checkpoint::{AppliedCalibration, OfflineDecision};
+pub use checkpoint::{AppliedCalibration, ConfidenceFit, OfflineDecision};
 
 mod scoring;
 pub use scoring::{

@@ -19,6 +19,18 @@ pub struct ThresholdRequirements {
     pub minimum_coverage: f64,
 }
 
+impl ThresholdRequirements {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        for value in [self.minimum_selective_accuracy, self.minimum_coverage] {
+            require(
+                value.is_finite() && (0.0..=1.0).contains(&value),
+                "threshold requirements must be finite and in [0, 1]",
+            )?;
+        }
+        Ok(())
+    }
+}
+
 impl Default for ThresholdRequirements {
     fn default() -> Self {
         Self {
@@ -224,15 +236,7 @@ pub fn select_confidence_thresholds(
     expected: &CalibrationModel,
     requirements: &ThresholdRequirements,
 ) -> Result<ThresholdSelection, ValidationError> {
-    for value in [
-        requirements.minimum_selective_accuracy,
-        requirements.minimum_coverage,
-    ] {
-        require(
-            value.is_finite() && (0.0..=1.0).contains(&value),
-            "threshold requirements must be finite and in [0, 1]",
-        )?;
-    }
+    requirements.validate()?;
     artifact.validate(expected)?;
     let verified = fit_calibration(cases, scores, expected)?;
     let bytes = serde_json::to_vec(artifact)
