@@ -338,3 +338,51 @@ fn calibration_fitting_validates_dataset_before_loading_model_assets() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("invalid JSON record"));
     }
 }
+
+#[cfg(feature = "checkpoint")]
+#[test]
+fn confidence_fitting_admits_requirements_before_data_and_assets() {
+    let fixture = Fixture::new();
+    let requirements = fixture.0.join("requirements.json");
+    for text in [
+        r#"{"minimum_selective_accuracy":1.1,"minimum_coverage":0.8}"#.to_string(),
+        r#"{"minimum_coverage":0.8,"minimum_coverage":0.8,"minimum_selective_accuracy":0.95}"#
+            .to_string(),
+        " ".repeat(16_385),
+    ] {
+        std::fs::write(&requirements, text).unwrap();
+        for command in ["fit-confidence", "fit-confidence-trained"] {
+            let mut process = Command::new(env!("CARGO_BIN_EXE_tack"));
+            process.args([command, "missing-root"]);
+            if command == "fit-confidence" {
+                process.arg("smollm2-360m-instruct");
+            }
+            let result = process
+                .arg("missing-dataset")
+                .arg(&requirements)
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            assert!(result.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("threshold requirements"));
+        }
+    }
+    std::fs::write(
+        &requirements,
+        r#"{"minimum_selective_accuracy":0.95,"minimum_coverage":0.8}"#,
+    )
+    .unwrap();
+    let data = fixture.0.join("invalid.jsonl");
+    std::fs::write(&data, "{\"id\":1,\"id\":2}\n").unwrap();
+    for command in ["fit-confidence", "fit-confidence-trained"] {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_tack"));
+        process.args([command, "missing-root"]);
+        if command == "fit-confidence" {
+            process.arg("smollm2-360m-instruct");
+        }
+        let result = process.arg(&data).arg(&requirements).output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("invalid JSON record"));
+    }
+}

@@ -209,8 +209,8 @@ runtime loader used for scoring. Saved JSON round trips preserve the f64 values.
 Tests check known fitted probabilities, model mismatches, malformed metadata,
 duplicate keys, and input size. Offline inference can apply a saved artifact as
 described below. Calibration fitting commands and a library confidence threshold
-selector are available; command and inference integration for selected thresholds
-remain to be built. No real calibration dataset has been fitted.
+selector are available. Combined fitting commands return selected thresholds;
+saved threshold loading and inference integration remain to be built. No real calibration dataset has been fitted.
 The model must be fixed before that step. Fitting loss does not establish held-out
 accuracy or enterprise reliability.
 
@@ -292,8 +292,41 @@ decisions, verify deterministic ties and exact threshold equality, reject change
 artifacts and invalid requirements, exclude soft targets, and prevent a large good
 source from hiding a failing source. A bounded-work test rejects excess cells.
 These are library fitting-set results; they do not establish final test quality.
-No real model thresholds have been selected, and selected controls are not yet
-connected to a CLI or applied automatically in inference.
+Combined local fitting commands return both the calibration artifact and selection:
+
+```sh
+target/debug/tack fit-confidence data/models MODEL DATASET REQUIREMENTS
+target/debug/tack fit-confidence-trained EXPORT DATASET REQUIREMENTS
+```
+
+`REQUIREMENTS` is a strict JSON file of at most 16 KiB, with both
+`minimum_selective_accuracy` and `minimum_coverage`. For the fixed pilot goals:
+
+```json
+{"minimum_selective_accuracy":0.95,"minimum_coverage":0.8}
+```
+
+Requirements pass validation before dataset reading and model asset loading.
+The runtime admits all calibration inputs before tensors and uses one calibration-only
+scoring pass for both results. The selector recomputes the scalar fit from those
+same scores to check its exact binding; it does not run inference again.
+
+Output format `tack-confidence-fit-v1` contains `calibration` and `selection` and
+states `quality_accepted: false`. Exit 0 means all modes found feasible controls;
+exit 2 means a complete valid fitting result has an infeasible selection. Exit 1
+means invalid input or a failed run, with no partial stdout. Neither feasibility
+nor exit 0 establishes held-out quality. The commands do not write files. They
+work with base candidates or verified trained exports, but no real trained export
+has passed the combined fitting command yet. No real model thresholds have been
+selected, and saved controls are not yet applied automatically in inference.
+
+An authored local Smol check used one calibration case with all three modes.
+Hard targets with explicit zero accuracy and coverage requirements returned exit 0;
+soft-only targets with the pilot requirements returned exit 2 and no selected
+controls. Both outputs bound the same model and calibration artifact, reported
+`quality_accepted: false`, and used one inference pass. Temporary fixtures were
+removed. These checks used no real calibration or final test records and do not
+show that a candidate meets the pilot requirements.
 
 ## Split roles and diagnostic pairs
 

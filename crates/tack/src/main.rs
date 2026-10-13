@@ -36,9 +36,29 @@ fn read_jsonl<T: serde::de::DeserializeOwned>(
     Ok((records, format!("{:x}", hasher.finalize())))
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn run() -> Result<u8, Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        #[cfg(feature = "checkpoint")]
+        [command, root, model, dataset, requirements] if command == "fit-confidence" => {
+            let requirements = read_threshold_requirements(requirements)?;
+            let (cases, _): (Vec<Case>, _) = read_jsonl(dataset)?;
+            validate_dataset(&cases)?;
+            let local = tack_runtime::LocalTokenizer::load(std::path::Path::new(root), model)?;
+            let result = local.fit_confidence(&cases, &requirements)?;
+            println!("{}", serde_json::to_string(&result)?);
+            return Ok(if result.selection.feasible { 0 } else { 2 });
+        }
+        #[cfg(feature = "checkpoint")]
+        [command, export, dataset, requirements] if command == "fit-confidence-trained" => {
+            let requirements = read_threshold_requirements(requirements)?;
+            let (cases, _): (Vec<Case>, _) = read_jsonl(dataset)?;
+            validate_dataset(&cases)?;
+            let local = tack_runtime::LocalTokenizer::load_trained(std::path::Path::new(export))?;
+            let result = local.fit_confidence(&cases, &requirements)?;
+            println!("{}", serde_json::to_string(&result)?);
+            return Ok(if result.selection.feasible { 0 } else { 2 });
+        }
         #[cfg(feature = "checkpoint")]
         [command, root, model, dataset] if command == "fit-calibration" => {
             let (cases, _): (Vec<Case>, _) = read_jsonl(dataset)?;
@@ -176,9 +196,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             report.input_sha256 = Some(InputDigests { data: data_digest, predictions: Some(prediction_digest) });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        _ => return Err("usage: tack verify-trained EXPORT | tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack fit-calibration MODEL_ROOT MODEL DATASET | tack fit-calibration-trained EXPORT DATASET | tack decide-calibrated MODEL_ROOT MODEL INPUT CALIBRATION | tack decide-calibrated-trained EXPORT INPUT CALIBRATION | tack score-development-trained EXPORT DATASET | tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET".into()),
+        _ => return Err("usage: tack verify-trained EXPORT | tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack fit-confidence MODEL_ROOT MODEL DATASET REQUIREMENTS | tack fit-confidence-trained EXPORT DATASET REQUIREMENTS | tack fit-calibration MODEL_ROOT MODEL DATASET | tack fit-calibration-trained EXPORT DATASET | tack decide-calibrated MODEL_ROOT MODEL INPUT CALIBRATION | tack decide-calibrated-trained EXPORT INPUT CALIBRATION | tack score-development-trained EXPORT DATASET | tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET".into()),
     }
-    Ok(())
+    Ok(0)
+}
+
+#[cfg(feature = "checkpoint")]
+fn read_threshold_requirements(
+    path: &str,
+) -> Result<tack_core::ThresholdRequirements, Box<dyn std::error::Error>> {
+    let mut text = String::new();
+    File::open(path)?.take(16_385).read_to_string(&mut text)?;
+    if text.len() > 16_384 {
+        return Err("threshold requirements exceed 16 KiB".into());
+    }
+    let requirements: tack_core::ThresholdRequirements =
+        parse_json(&text).map_err(|_| "invalid threshold requirements JSON")?;
+    requirements.validate()?;
+    Ok(requirements)
 }
 
 #[cfg(feature = "checkpoint")]
@@ -302,7 +337,7 @@ fn uniform_predictions(cases: &[Case]) -> Vec<Prediction> {
 
 fn main() -> std::process::ExitCode {
     match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(code) => std::process::ExitCode::from(code),
         Err(error) => {
             eprintln!("tack: {error}");
             std::process::ExitCode::FAILURE

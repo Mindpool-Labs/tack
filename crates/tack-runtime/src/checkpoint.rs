@@ -143,6 +143,16 @@ fn decision_answers(
     Ok(answers)
 }
 
+/// A fixed-model calibration fit and its source-separated threshold selection.
+/// Feasibility is a fitting-set result; quality acceptance remains a separate gate.
+#[derive(Debug, Serialize)]
+pub struct ConfidenceFit {
+    pub format: &'static str,
+    pub quality_accepted: bool,
+    pub calibration: CalibrationArtifact,
+    pub selection: tack_core::ThresholdSelection,
+}
+
 // Pinned Qwen ConcatKvCache and Llama Cache append by allocating new tensors.
 // Clones share immutable weights/prefix tensors; each branch replaces its own cache.
 #[derive(Clone)]
@@ -381,6 +391,40 @@ impl LocalTokenizer {
     /// Score and fit calibration records only for this fixed local model.
     /// All dataset splits are validated; no other split reaches tokenization or inference.
     pub fn fit_calibration(&self, cases: &[Case]) -> Result<CalibrationArtifact, ValidationError> {
+        let scores = self.calibration_scores(cases)?;
+        let artifact = tack_core::fit_calibration(cases, &scores, &scores.model)?;
+        artifact.validate(&scores.model)?;
+        Ok(artifact)
+    }
+
+    /// One calibration-only inference pass supplies both the temperature fit and thresholds.
+    pub fn fit_confidence(
+        &self,
+        cases: &[Case],
+        requirements: &tack_core::ThresholdRequirements,
+    ) -> Result<ConfidenceFit, ValidationError> {
+        requirements.validate()?;
+        let scores = self.calibration_scores(cases)?;
+        let calibration = tack_core::fit_calibration(cases, &scores, &scores.model)?;
+        let selection = tack_core::select_confidence_thresholds(
+            cases,
+            &scores,
+            &calibration,
+            &scores.model,
+            requirements,
+        )?;
+        Ok(ConfidenceFit {
+            format: "tack-confidence-fit-v1",
+            quality_accepted: false,
+            calibration,
+            selection,
+        })
+    }
+
+    fn calibration_scores(
+        &self,
+        cases: &[Case],
+    ) -> Result<tack_core::CalibrationScores, ValidationError> {
         let expected = self.calibration_model()?;
         let inputs = self.admit_calibration(cases)?;
         let scored = self.score_inputs(inputs, true, Some(Split::Calibration))?;
@@ -420,13 +464,10 @@ impl LocalTokenizer {
                 })
             })
             .collect::<Result<_, ValidationError>>()?;
-        let scores = tack_core::CalibrationScores {
-            model: expected.clone(),
+        Ok(tack_core::CalibrationScores {
+            model: expected,
             cases: records,
-        };
-        let artifact = tack_core::fit_calibration(cases, &scores, &expected)?;
-        artifact.validate(&expected)?;
-        Ok(artifact)
+        })
     }
 
     fn admit_calibration(&self, cases: &[Case]) -> Result<Vec<ScoredRequest>, ValidationError> {
@@ -951,6 +992,15 @@ mod tests {
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].questions[0].labels.len(), 77);
         assert!(local.admit_development(&cases[1..]).is_err());
+        let invalid_requirements = tack_core::ThresholdRequirements {
+            minimum_selective_accuracy: 1.1,
+            minimum_coverage: 0.8,
+        };
+        assert!(local
+            .fit_confidence(&[], &invalid_requirements)
+            .unwrap_err()
+            .0
+            .contains("threshold requirements"));
         let mut calibration_cases = cases.clone();
         assert!(local
             .fit_calibration(&calibration_cases)
