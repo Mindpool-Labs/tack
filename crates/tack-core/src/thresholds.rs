@@ -40,7 +40,8 @@ impl Default for ThresholdRequirements {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThresholdGroup {
     pub source_kind: SourceKind,
     pub dataset: String,
@@ -53,22 +54,24 @@ pub struct ThresholdGroup {
     pub selective_accuracy: Option<f64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModeThresholds {
     pub controls: Option<ConfidenceControls>,
     /// No hard targets, or no pair satisfying all hard-target source groups.
-    pub failure: Option<&'static str>,
+    pub failure: Option<String>,
     pub groups: Vec<ThresholdGroup>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThresholdSelection {
-    pub format: &'static str,
+    pub format: String,
     pub split: Split,
     pub model: CalibrationModel,
     pub calibration_artifact_sha256: String,
     pub requirements: ThresholdRequirements,
-    pub search: &'static str,
+    pub search: String,
     pub feasible: bool,
     pub modes: BTreeMap<String, ModeThresholds>,
 }
@@ -78,6 +81,186 @@ struct Observation {
     margin: f64,
     selected: bool,
     correct: bool,
+}
+
+/// Read bounded, strict saved selection JSON. The artifact and expected model must
+/// come from the caller's trusted configuration. This validates local claims, not
+/// the execution, optimality, or held-out quality of a fitting run.
+pub fn load_threshold_selection(
+    input: &str,
+    artifact: &CalibrationArtifact,
+    expected: &CalibrationModel,
+) -> Result<ThresholdSelection, ValidationError> {
+    require(
+        input.len() <= 1024 * 1024,
+        "threshold selection exceeds 1 MiB",
+    )?;
+    let selection: ThresholdSelection = crate::parse_json(input)
+        .map_err(|error| ValidationError(format!("invalid threshold selection: {error}")))?;
+    selection.validate(artifact, expected)?;
+    Ok(selection)
+}
+
+impl ThresholdSelection {
+    pub fn validate(
+        &self,
+        artifact: &CalibrationArtifact,
+        expected: &CalibrationModel,
+    ) -> Result<(), ValidationError> {
+        artifact.validate(expected)?;
+        self.requirements.validate()?;
+        require(self.model == *expected, "threshold model identity mismatch")?;
+        require(
+            self.format == "tack-confidence-selection-v1"
+                && self.split == Split::Calibration
+                && self.search == "observed-probability-margin-v1",
+            "unsupported threshold selection format, split, or search",
+        )?;
+        let bytes = serde_json::to_vec(artifact)
+            .map_err(|_| ValidationError("cannot serialize calibration artifact".into()))?;
+        require(
+            self.calibration_artifact_sha256 == format!("{:x}", Sha256::digest(bytes)),
+            "threshold calibration artifact digest mismatch",
+        )?;
+        require(
+            self.modes.keys().eq(artifact.temperatures.keys()),
+            "threshold selection requires exactly three decision modes",
+        )?;
+        require(
+            self.feasible == self.modes.values().all(|mode| mode.controls.is_some()),
+            "threshold feasibility marker mismatch",
+        )?;
+        for (name, mode) in &self.modes {
+            require(
+                !mode.groups.is_empty(),
+                "threshold mode needs source groups",
+            )?;
+            let mut sources = BTreeSet::new();
+            let mut observations = 0usize;
+            let mut hard_total = 0usize;
+            if let Some(controls) = &mode.controls {
+                controls.validate()?;
+                require(
+                    mode.failure.is_none(),
+                    "feasible threshold mode has a failure",
+                )?;
+            }
+            for group in &mode.groups {
+                crate::nonempty(&group.dataset, "threshold source dataset")?;
+                require(
+                    group
+                        .dataset
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)),
+                    "threshold dataset name must be an ASCII identifier",
+                )?;
+                let kind = match group.source_kind {
+                    SourceKind::Public => "public",
+                    SourceKind::Synthetic => "synthetic",
+                };
+                require(
+                    sources.insert((kind, &group.dataset)),
+                    "duplicate threshold source group",
+                )?;
+                // Bound each value before summing, including malicious usize maxima.
+                require(
+                    group.hard_targets <= 50_000 && group.soft_targets <= 50_000,
+                    "invalid threshold observation count",
+                )?;
+                let count = group.hard_targets + group.soft_targets;
+                require(count > 0, "empty threshold source group")?;
+                observations += count;
+                require(observations <= 50_000, "threshold exceeds 50000 questions")?;
+                hard_total += group.hard_targets;
+                require(
+                    group.hard_target_families <= group.hard_targets
+                        && (group.hard_target_families > 0) == (group.hard_targets > 0),
+                    "invalid threshold family count",
+                )?;
+                if mode.controls.is_some() {
+                    let (Some(selected), Some(correct)) = (group.selected, group.correct) else {
+                        return Err(ValidationError(
+                            "feasible threshold group needs counts".into(),
+                        ));
+                    };
+                    require(
+                        correct <= selected && selected <= group.hard_targets,
+                        "invalid threshold selected/correct counts",
+                    )?;
+                    let coverage = (group.hard_targets > 0)
+                        .then(|| selected as f64 / group.hard_targets as f64);
+                    let accuracy = (selected > 0).then(|| correct as f64 / selected as f64);
+                    require(
+                        group.coverage == coverage && group.selective_accuracy == accuracy,
+                        "threshold ratios do not match counts",
+                    )?;
+                    if group.hard_targets > 0 {
+                        require(
+                            selected > 0
+                                && coverage.unwrap() >= self.requirements.minimum_coverage
+                                && accuracy.unwrap()
+                                    >= self.requirements.minimum_selective_accuracy,
+                            "threshold source group fails requirements",
+                        )?;
+                    }
+                } else {
+                    require(
+                        group.selected.is_none()
+                            && group.correct.is_none()
+                            && group.coverage.is_none()
+                            && group.selective_accuracy.is_none(),
+                        "infeasible threshold group has selected metrics",
+                    )?;
+                }
+            }
+            require(
+                observations == artifact.temperatures[name].observations,
+                "threshold/calibration observation counts mismatch",
+            )?;
+            if mode.controls.is_some() {
+                require(
+                    hard_total > 0,
+                    "feasible threshold mode has no hard targets",
+                )?;
+            } else {
+                let failure = if hard_total == 0 {
+                    "no_hard_targets"
+                } else {
+                    "no_feasible_thresholds"
+                };
+                require(
+                    mode.failure.as_deref() == Some(failure),
+                    "threshold failure reason mismatch",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply only feasible saved controls. Caller controls can make the decision
+    /// stricter; neither fitted threshold is reduced. Revalidate mutable metadata.
+    pub fn effective_controls(
+        &self,
+        mode: &str,
+        caller: &ConfidenceControls,
+        artifact: &CalibrationArtifact,
+        expected: &CalibrationModel,
+    ) -> Result<ConfidenceControls, ValidationError> {
+        self.validate(artifact, expected)?;
+        caller.validate()?;
+        require(self.feasible, "confidence selection is infeasible")?;
+        let fitted = self
+            .modes
+            .get(mode)
+            .and_then(|mode| mode.controls.as_ref())
+            .ok_or_else(|| ValidationError("unknown confidence decision mode".into()))?;
+        Ok(ConfidenceControls {
+            minimum_top_probability: fitted
+                .minimum_top_probability
+                .max(caller.minimum_top_probability),
+            minimum_margin: fitted.minimum_margin.max(caller.minimum_margin),
+        })
+    }
 }
 
 struct Group {
@@ -127,7 +310,7 @@ fn select_mode(
     if groups.iter().all(|group| group.result.hard_targets == 0) {
         return Ok(ModeThresholds {
             controls: None,
-            failure: Some("no_hard_targets"),
+            failure: Some("no_hard_targets".into()),
             groups: groups.into_iter().map(|g| g.result).collect(),
         });
     }
@@ -220,7 +403,9 @@ fn select_mode(
         })
         .collect();
     Ok(ModeThresholds {
-        failure: controls.is_none().then_some("no_feasible_thresholds"),
+        failure: controls
+            .is_none()
+            .then_some("no_feasible_thresholds".into()),
         controls,
         groups: results,
     })
@@ -323,12 +508,12 @@ pub fn select_confidence_thresholds(
         })
         .collect::<Result<BTreeMap<_, _>, ValidationError>>()?;
     Ok(ThresholdSelection {
-        format: "tack-confidence-selection-v1",
+        format: "tack-confidence-selection-v1".into(),
         split: Split::Calibration,
         model: expected.clone(),
         calibration_artifact_sha256: format!("{:x}", Sha256::digest(bytes)),
         requirements: requirements.clone(),
-        search: "observed-probability-margin-v1",
+        search: "observed-probability-margin-v1".into(),
         feasible: modes.values().all(|mode| mode.controls.is_some()),
         modes,
     })

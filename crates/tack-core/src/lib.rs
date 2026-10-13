@@ -30,8 +30,8 @@ pub use evaluation::{
 };
 pub use json::parse_json;
 pub use thresholds::{
-    select_confidence_thresholds, ModeThresholds, ThresholdGroup, ThresholdRequirements,
-    ThresholdSelection,
+    load_threshold_selection, select_confidence_thresholds, ModeThresholds, ThresholdGroup,
+    ThresholdRequirements, ThresholdSelection,
 };
 
 #[derive(Debug, thiserror::Error)]
