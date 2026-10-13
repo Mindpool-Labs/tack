@@ -248,6 +248,8 @@ mod checkpoint;
 #[cfg(feature = "checkpoint")]
 pub use checkpoint::CheckpointSummary;
 #[cfg(feature = "checkpoint")]
+pub use checkpoint::OfflineDecision;
+#[cfg(feature = "checkpoint")]
 pub use checkpoint::ScoredBatch;
 
 mod scoring;

@@ -5,8 +5,8 @@ It will accept state, caller-defined questions, and criteria, then return choice
 ordered scores, and yes/no probabilities. Bowline will be an optional integration
 and will retain its policy, placement, and execution authority checks.
 
-**Current status: evaluation and runtime parity foundation. Local diagnostic model
-scoring is available. There is no trained Tack checkpoint, fitted calibration,
+**Current status: evaluation and runtime parity foundation. Draft offline model
+decisions and diagnostic scoring are available. There is no trained Tack checkpoint, fitted calibration,
 production decision API, HTTP server, or Bowline adapter yet.** The request and
 prediction formats are draft internal contracts. Packages are not published.
 
@@ -171,7 +171,52 @@ probability, and margin. Score questions also retain the expected value on the
 caller's ordered scale. Choice and yes/no questions have no expected score.
 These controls neither fit calibration nor establish measured accuracy. There
 is no automatic threshold choice or grant of execution authority. This library
-step is not yet connected to model inference or a server.
+step is connected to offline model inference below. It has no server.
+
+### Draft offline decisions
+
+With the optional checkpoint feature, `decide` runs one caller request against a
+local pinned candidate and returns results for every question:
+
+```sh
+cargo build -p tack --features checkpoint --offline
+target/debug/tack decide data/models smollm2-360m-instruct INPUT
+```
+
+`INPUT` is a JSON object with a draft `request` and a `controls` map. The map must
+contain exactly the request's question IDs; every entry must specify both
+thresholds. For example:
+
+```json
+{"request":{"version":1,"state":{"amount":2},"questions":{"eligible":{"type":"yes_no","instructions":"Is the amount at least two?"}}},"controls":{"eligible":{"minimum_top_probability":0.8,"minimum_margin":0.1}}}
+```
+
+The full input file is limited to 256 KiB, and its request still has the 128 KiB
+contract limit. All questions, controls, prompts, and answer sequences pass
+admission before weight loading. The command supports the contract's 1..32
+questions and 2..256 labels per question, within the existing token and context
+limits. It rejects invalid input without a partial stdout result. Each prompt
+is prepared independently; answer branches use isolated prefix caches. Model
+loading and scoring use only local pinned files.
+
+Output format `tack-offline-decision-v1` includes model and tokenizer revisions,
+weight and prompt hashes, runtime, device, precision, scoring format, the supplied
+controls, and the decisions. It states `calibrated: false`. Selected results
+contain a label; uncertain results contain a reason. Probabilities remain available
+in both cases; score questions also retain their expected score. This is a draft candidate-model interface,
+not a trained Tack model or a measured reliability claim. Calibration fitting,
+threshold selection, server support, and Bowline integration remain to be built.
+
+A temporary local smoke check ran both pinned candidates on one authored request
+with choice, score, and yes/no questions. Both returned all three results with
+valid distributions, checked metadata, supplied controls, and the expected score.
+The choice used zero thresholds; score and yes/no used a top-probability threshold
+of one and returned uncertain results. For the choice asking which description
+matched `amount=2`, SmolLM2 selected `one` incorrectly and Qwen selected `two`.
+This checks interface operation, not decision quality. The debug runs shared the
+machine with the active development comparison; they are not a speed benchmark.
+The authored fixture was temporary and was removed. Reserved dataset splits were
+not used by this check.
 
 Use `train` for fitting weights, `development` for model and prompt selection,
 `calibration` for probability fitting and confidence thresholds, and `test` for
