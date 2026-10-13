@@ -374,6 +374,43 @@ metadata. Both fitted commands rejected a valid infeasible bundle before missing
 assets. Temporary fixtures were removed. No real calibration or final test data
 was used; this check does not establish pilot quality or trained-export acceptance.
 
+### Score a fixed fit on final test data
+
+```sh
+target/debug/tack score-test-fitted data/models MODEL DATASET FIT
+target/debug/tack score-test-fitted-trained EXPORT DATASET FIT
+```
+
+Run these commands only after the model, input format, scoring method, and fit are
+fixed. They do not fit weights, temperatures, or controls. All four dataset splits
+must pass isolation validation. Calibration records must match the fit's record
+digest. Only test requests reach token preparation and inference, with all three
+modes required. The whole batch passes existing case, answer, token, and context
+limits before tensors load. Scores use one weight load and prefix caching.
+
+The complete stdout result binds the model, fit and typed fit digest, test records,
+predictions, and full input file bytes. Evaluation keeps every source and mode
+separate and retains probability metrics and paired diagnostics. Additional groups
+report hard targets, hard-target families, soft targets, selected/correct counts,
+hard-target coverage, and selective accuracy. Soft targets never raise hard-target
+coverage. Point estimates must meet the fixed 95% selective accuracy and 80%
+hard-target coverage goals in every hard-target group, regardless of weaker fitting
+requirements. Groups without hard targets have null pilot status. An all-soft test
+set cannot pass. Exact threshold equality passes.
+
+Exit 0 means the point-estimate pilot gates pass; exit 2 returns complete valid
+results that fail those gates; exit 1 means invalid input or a failed run with no
+partial stdout. `quality_accepted` remains false and `uncertainty_evaluated` is
+false. Family counts are descriptive; statistical uncertainty remains to be
+implemented before final acceptance. No real final test data has been scored.
+
+An authored local Smol check exercised all three modes with a temporary four-split
+dataset. Constructed test targets produced both exit 0 and exit 2. The complete
+outputs matched independent native evaluation digests and exact data and fit
+hashes. Each call used one test-only scoring pass. Changed calibration content
+returned exit 1 before tensors. Fixtures were removed. These constructed targets
+test report and gate behavior; they provide no model-quality evidence.
+
 ## Split roles and diagnostic pairs
 
 The draft Rust library also has `decide(question, answer, controls)` for supplied

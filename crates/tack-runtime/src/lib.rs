@@ -274,6 +274,8 @@ pub use checkpoint::ScoredBatch;
 pub use checkpoint::{
     load_confidence_fit, AppliedCalibration, AppliedConfidence, ConfidenceFit, OfflineDecision,
 };
+#[cfg(feature = "checkpoint")]
+pub use checkpoint::{HeldoutEvaluation, HeldoutGroup};
 
 mod scoring;
 pub use scoring::{
