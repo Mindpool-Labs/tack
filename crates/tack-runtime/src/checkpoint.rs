@@ -333,7 +333,7 @@ impl LocalTokenizer {
     pub fn check_forward(&self, requests: &[Request]) -> Result<ScoredBatch, ValidationError> {
         // Admission of the whole batch precedes weight loading or forward execution.
         let inputs = self.scoring_inputs(requests)?;
-        self.score_inputs(inputs, false, false)
+        self.score_inputs(inputs, false, None)
     }
 
     /// Diagnostic for prefix-cache parity; the reference command remains unchanged.
@@ -342,7 +342,7 @@ impl LocalTokenizer {
         requests: &[Request],
     ) -> Result<ScoredBatch, ValidationError> {
         let inputs = self.admit_scoring_inputs(requests, 16, 128)?;
-        self.score_inputs(inputs, true, false)
+        self.score_inputs(inputs, true, None)
     }
 
     /// Identity of the configured scoring pipeline. Scoring verifies checkpoint bytes
@@ -375,7 +375,86 @@ impl LocalTokenizer {
     /// No training, calibration, or test request reaches token preparation or inference.
     pub fn score_development(&self, cases: &[Case]) -> Result<ScoredBatch, ValidationError> {
         let inputs = self.admit_development(cases)?;
-        self.score_inputs(inputs, true, true)
+        self.score_inputs(inputs, true, Some(Split::Development))
+    }
+
+    /// Score and fit calibration records only for this fixed local model.
+    /// All dataset splits are validated; no other split reaches tokenization or inference.
+    pub fn fit_calibration(&self, cases: &[Case]) -> Result<CalibrationArtifact, ValidationError> {
+        let expected = self.calibration_model()?;
+        let inputs = self.admit_calibration(cases)?;
+        let scored = self.score_inputs(inputs, true, Some(Split::Calibration))?;
+        let selected: Vec<_> = cases
+            .iter()
+            .filter(|case| case.split == Split::Calibration)
+            .collect();
+        if scored.inputs.len() != selected.len() {
+            return Err(error("calibration scored case count mismatch"));
+        }
+        let records = selected
+            .iter()
+            .zip(&scored.inputs)
+            .map(|(case, input)| {
+                let mut questions = BTreeMap::new();
+                for question in &input.questions {
+                    let mut labels = BTreeMap::new();
+                    for label in &question.labels {
+                        if labels
+                            .insert(label.label_id.clone(), label.log_score)
+                            .is_some()
+                        {
+                            return Err(error("duplicate calibration score label"));
+                        }
+                    }
+                    if questions
+                        .insert(question.question_id.clone(), labels)
+                        .is_some()
+                    {
+                        return Err(error("duplicate calibration score question"));
+                    }
+                }
+                Ok(tack_core::CaseLogScores {
+                    case_id: case.id.clone(),
+                    request_sha256: tack_core::request_digest(&case.request)?,
+                    questions,
+                })
+            })
+            .collect::<Result<_, ValidationError>>()?;
+        let scores = tack_core::CalibrationScores {
+            model: expected.clone(),
+            cases: records,
+        };
+        let artifact = tack_core::fit_calibration(cases, &scores, &expected)?;
+        artifact.validate(&expected)?;
+        Ok(artifact)
+    }
+
+    fn admit_calibration(&self, cases: &[Case]) -> Result<Vec<ScoredRequest>, ValidationError> {
+        let summary = validate_dataset(cases)?;
+        if ![
+            Split::Train,
+            Split::Development,
+            Split::Calibration,
+            Split::Test,
+        ]
+        .iter()
+        .all(|split| summary.splits.contains_key(split))
+        {
+            return Err(error("calibration needs all four dataset splits"));
+        }
+        let requests: Vec<_> = cases
+            .iter()
+            .filter(|case| case.split == Split::Calibration)
+            .map(|case| case.request.clone())
+            .collect();
+        let modes: BTreeSet<_> = requests
+            .iter()
+            .flat_map(|request| request.questions.values().map(|q| q.kind()))
+            .collect();
+        if modes != BTreeSet::from(["choice", "score", "yes_no"]) {
+            return Err(error("calibration requires all three decision modes"));
+        }
+        self.admit_scoring_inputs(&requests, 1_000, 50_000)
     }
 
     fn admit_decision(&self, input: &DecisionInput) -> Result<Vec<ScoredRequest>, ValidationError> {
@@ -422,7 +501,7 @@ impl LocalTokenizer {
             None
         };
         let admitted = self.admit_decision(input)?;
-        let mut scores = self.score_inputs(admitted, true, false)?;
+        let mut scores = self.score_inputs(admitted, true, None)?;
         if scores.inputs.len() != 1 {
             return Err(error("decision scoring returned an invalid request count"));
         }
@@ -461,12 +540,16 @@ impl LocalTokenizer {
         &self,
         mut inputs: Vec<ScoredRequest>,
         reuse_prefix: bool,
-        progress: bool,
+        progress: Option<Split>,
     ) -> Result<ScoredBatch, ValidationError> {
         let total = inputs.len();
-        if progress {
+        let role = match progress {
+            Some(Split::Calibration) => "calibration",
+            _ => "development",
+        };
+        if progress.is_some() {
             eprintln!(
-                "tack: loading {} for {total} development cases ({CPU_BACKEND})",
+                "tack: loading {} for {total} {role} cases ({CPU_BACKEND})",
                 self.key
             );
         }
@@ -516,9 +599,9 @@ impl LocalTokenizer {
                 }
                 question.top_label = question.labels[top].label_id.clone();
             }
-            if progress && ((case_index + 1) % 10 == 0 || case_index + 1 == total) {
+            if progress.is_some() && ((case_index + 1) % 10 == 0 || case_index + 1 == total) {
                 eprintln!(
-                    "tack: {} development cases complete: {}/{total}",
+                    "tack: {} {role} cases complete: {}/{total}",
                     self.key,
                     case_index + 1
                 );
@@ -868,6 +951,83 @@ mod tests {
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].questions[0].labels.len(), 77);
         assert!(local.admit_development(&cases[1..]).is_err());
+        let mut calibration_cases = cases.clone();
+        assert!(local
+            .fit_calibration(&calibration_cases)
+            .unwrap_err()
+            .0
+            .contains("three decision modes"));
+        // Other splits deliberately contain unencodable labels. They must never be prepared.
+        calibration_cases[0] = case("dev", Split::Development, cases[1].request.clone());
+        let mut calibration_request = request.clone();
+        calibration_request.questions.insert(
+            "choice".into(),
+            tack_core::Question::Choice {
+                instructions: "Choose".into(),
+                options: vec![
+                    tack_core::ChoiceOption {
+                        id: "label0".into(),
+                        description: "Zero".into(),
+                    },
+                    tack_core::ChoiceOption {
+                        id: "label1".into(),
+                        description: "One".into(),
+                    },
+                ],
+            },
+        );
+        calibration_request.questions.insert(
+            "score".into(),
+            tack_core::Question::Score {
+                instructions: "Rate".into(),
+                levels: vec![
+                    tack_core::ScoreLevel {
+                        id: "label0".into(),
+                        description: "Low".into(),
+                        value: 0.0,
+                    },
+                    tack_core::ScoreLevel {
+                        id: "label1".into(),
+                        description: "High".into(),
+                        value: 1.0,
+                    },
+                ],
+            },
+        );
+        calibration_cases[2] = case("cal", Split::Calibration, calibration_request);
+        calibration_cases.push(case(
+            "cal-two",
+            Split::Calibration,
+            calibration_cases[2].request.clone(),
+        ));
+        let admitted = local.admit_calibration(&calibration_cases).unwrap();
+        assert_eq!(admitted.len(), 2);
+        assert_eq!(admitted[0].questions.len(), 3);
+        assert!(!admitted[0].prepared.questions[0].prompt.contains("cal-two"));
+        assert!(admitted[1].prepared.questions[0].prompt.contains("cal-two"));
+        assert!(local
+            .fit_calibration(&calibration_cases[1..])
+            .unwrap_err()
+            .0
+            .contains("four dataset splits"));
+        // Even an invalid later case fails admission before the missing weight file.
+        let later = calibration_cases.last_mut().unwrap();
+        if let tack_core::Question::Choice { options, .. } =
+            later.request.questions.get_mut("choice").unwrap()
+        {
+            options[0].id = "unencoded-a".into();
+            options[1].id = "unencoded-b".into();
+        }
+        later.targets.insert(
+            "choice".into(),
+            BTreeMap::from([("unencoded-a".into(), 1.0), ("unencoded-b".into(), 0.0)]),
+        );
+        assert!(local
+            .fit_calibration(&calibration_cases)
+            .unwrap_err()
+            .0
+            .contains("identical answer"));
+
         assert!(local
             .admit_scoring_inputs(&vec![request.clone(); 1_001], 1_000, 50_000)
             .is_err());

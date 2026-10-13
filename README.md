@@ -208,10 +208,51 @@ and applies that mode's temperature. The expected identity must come from the
 runtime loader used for scoring. Saved JSON round trips preserve the f64 values.
 Tests check known fitted probabilities, model mismatches, malformed metadata,
 duplicate keys, and input size. Offline inference can apply a saved artifact as
-described below. There is no fitting CLI or confidence threshold selection yet.
-No real calibration dataset has been fitted.
+described below. Calibration fitting commands are available; confidence threshold
+selection is not implemented yet. No real calibration dataset has been fitted.
 The model must be fixed before that step. Fitting loss does not establish held-out
 accuracy or enterprise reliability.
+
+### Fit a fixed local model on calibration records
+
+With the checkpoint feature, the following commands return a saved artifact on stdout:
+
+```sh
+target/debug/tack fit-calibration data/models MODEL DATASET
+target/debug/tack fit-calibration-trained EXPORT DATASET
+```
+
+Fix the model, prompt, scoring method, and development selection before running
+this command on real calibration data. The command does not prove that model
+selection or quality acceptance has occurred. It validates the entire dataset for
+split isolation and requires all four splits. It selects only calibration cases
+in source order and requires all three decision modes. Other splits do not reach
+token preparation or inference.
+
+Every selected input and complete answer passes admission before tensor loading.
+Limits are 1,000 calibration cases, 50,000 answer sequences, and 100 million
+estimated tokens of work, plus existing request, token, and context limits. The
+model loads once. Complete raw log scores enter the bound core fitter, which fits
+one equal-question-weight temperature per mode and checks all case, request,
+question, label, and model identities. Source populations are pooled within each
+mode; later public and synthetic quality results must remain separate.
+
+The artifact includes the exact configured model identity, the selected calibration
+record digest (including targets and attribution), the complete score-record
+digest, and the mode fitting results. Digests use Rust typed JSON serialization.
+The full artifact is validated before output. Failure produces no partial stdout.
+Progress counts go to stderr and identify calibration rather than development.
+The command does not write files, fit confidence thresholds, read final test inputs
+into the model, or establish held-out quality. No real trained export has yet been
+fitted with this command.
+
+A temporary authored four-split smoke check used one calibration record with
+three questions and soft targets. The fitted mode temperatures matched bounded
+analytic binary optima, and before/after fitting losses matched a separate
+calculation within `1e-12`. Progress identified calibration only. The returned
+artifact was then read by calibrated inference and produced all three decisions.
+The fixture was removed. No real calibration or final test records were used;
+these observations check pipeline operation rather than model quality.
 
 ## Split roles and diagnostic pairs
 
