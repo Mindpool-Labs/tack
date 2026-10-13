@@ -417,6 +417,22 @@ It keeps the same pilot quality gates and returns the verified lineage. These ch
 bind the supplied evidence to files; they do not attest how predictions were made.
 No trained candidate has yet passed this complete inference and gate path.
 
+The existing parity checker also accepts `--trained`. Its directory argument then
+names one pilot export and `--model` is required. Rust verifies the files first;
+Python loads those local weights with the pinned base tokenizer and configuration.
+The checker requires trained lineage in every prepared input and verifies the
+export again before it reports a pass. Token, logit, score, probability, repeated
+request, and prefix-cache checks retain their existing tolerances. It uses authored
+fixtures, not calibration or final test data. For an Apple Accelerate binary:
+
+```sh
+.venv/bin/python tools/check_forward_parity.py target/debug/tack data/training/smollm2-pilot \
+  --model smollm2-360m-instruct --trained --cached --wide-labels --cpu-backend apple-accelerate
+```
+
+This command needs an actual completed export. The trained-candidate parity path
+has focused routing and identity tests; a full trained-candidate run is still due.
+
 Exports that claim fitted calibration or accepted quality are not supported by
 this pilot format. Actual trained-candidate tensor loading and Python/Rust
 prediction parity remain to be checked before candidate acceptance.
