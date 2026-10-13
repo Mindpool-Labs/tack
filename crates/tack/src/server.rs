@@ -266,8 +266,19 @@ async fn serve_until<F>(
 where
     F: std::future::Future<Output = std::io::Result<()>>,
 {
+    serve_with_connections(listener, state, signal, Arc::new(Semaphore::new(16))).await
+}
+
+async fn serve_with_connections<F>(
+    listener: std::net::TcpListener,
+    state: Arc<State>,
+    signal: F,
+    connections: Arc<Semaphore>,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
     let listener = tokio::net::TcpListener::from_std(listener)?;
-    let connections = Arc::new(Semaphore::new(16));
     let mut tasks = tokio::task::JoinSet::new();
     tokio::pin!(signal);
     let result = loop {
@@ -465,5 +476,152 @@ mod tests {
         );
         drop(job);
         assert_eq!(state.slots.available_permits(), 1);
+    }
+    fn listener_state() -> (
+        std::net::TcpListener,
+        SocketAddr,
+        Arc<State>,
+        mpsc::Receiver<Work>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (work, jobs) = mpsc::channel(1);
+        let state = Arc::new(State {
+            host: address.to_string(),
+            token_hash: Sha256::digest(TOKEN.as_bytes()).into(),
+            work,
+            slots: Arc::new(Semaphore::new(1)),
+        });
+        (listener, address, state, jobs)
+    }
+
+    #[tokio::test]
+    async fn connection_limit_closes_excess_connections_without_a_response() {
+        let (listener, address, state, _jobs) = listener_state();
+        let connections = Arc::new(Semaphore::new(16));
+        let observed = connections.clone();
+        let (stop, stopped) = oneshot::channel();
+        let control = async move {
+            let sockets = tokio::task::spawn_blocking(move || {
+                (0..16)
+                    .map(|_| std::net::TcpStream::connect(address).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while observed.available_permits() != 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            tokio::task::spawn_blocking(move || {
+                use std::io::{Read, Write};
+                let mut excess = std::net::TcpStream::connect(address).unwrap();
+                excess.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let _ = write!(excess, "GET /health HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n");
+                let mut bytes = [0; 1];
+                match excess.read(&mut bytes) {
+                    Ok(0) => {},
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {},
+                    _ => panic!("excess connection was served or left open"),
+                }
+                drop(sockets);
+            }).await.unwrap();
+            stop.send(()).unwrap();
+        };
+        let server = serve_with_connections(
+            listener,
+            state,
+            async {
+                let _ = stopped.await;
+                Ok(())
+            },
+            connections,
+        );
+        let (result, ()) = tokio::join!(server, control);
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn incomplete_headers_and_bodies_have_read_deadlines() {
+        let (listener, address, state, mut jobs) = listener_state();
+        let (stop, stopped) = oneshot::channel();
+        let control = async move {
+            let mut clients = Vec::new();
+            for body in [false, true] {
+                clients.push(tokio::task::spawn_blocking(move || {
+                    use std::io::{Read, Write};
+                    let mut socket = std::net::TcpStream::connect(address).unwrap();
+                    socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                    if body {
+                        write!(socket, "POST /v1/decide HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{").unwrap();
+                    } else { socket.write_all(b"GET /health HTTP/1.1\r\nHost:").unwrap(); }
+                    let mut reply = String::new();
+                    socket.read_to_string(&mut reply).unwrap();
+                    if body { assert!(reply.starts_with("HTTP/1.1 408")); assert!(reply.contains("body_timeout")); }
+                    else { assert!(reply.is_empty()); }
+                }));
+            }
+            for client in clients {
+                client.await.unwrap();
+            }
+            assert!(jobs.try_recv().is_err());
+            stop.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            serve_until(listener, state, async {
+                let _ = stopped.await;
+                Ok(())
+            }),
+            control
+        );
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_an_active_decision_response() {
+        let (listener, address, state, mut jobs) = listener_state();
+        let (stop, stopped) = oneshot::channel();
+        let (done, mut completed) = oneshot::channel();
+        let client = tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let body = r#"{"request":{"version":1,"state":"authored","questions":{"q":{"type":"yes_no","instructions":"Yes?"}}},"controls":{"q":{"minimum_top_probability":0,"minimum_margin":0}}}"#;
+            let mut socket = std::net::TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            write!(socket, "POST /v1/decide HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut reply = String::new();
+            socket.read_to_string(&mut reply).unwrap();
+            assert!(reply.starts_with("HTTP/1.1 200"));
+            assert!(reply.contains("fixture"));
+        });
+        let server = async {
+            serve_until(listener, state, async {
+                let _ = stopped.await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            done.send(()).unwrap();
+        };
+        let control = async {
+            let job = jobs.recv().await.unwrap();
+            stop.send(()).unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), &mut completed)
+                    .await
+                    .is_err()
+            );
+            job.reply.send(Ok(b"{\"fixture\":true}".to_vec())).unwrap();
+            drop(job._permit);
+            client.await.unwrap();
+            completed.await.unwrap();
+            assert!(jobs.recv().await.is_none());
+        };
+        tokio::join!(server, control);
     }
 }
