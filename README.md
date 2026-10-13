@@ -7,7 +7,8 @@ and will retain its policy, placement, and execution authority checks.
 
 **Current status: evaluation and runtime parity foundation. Draft offline model
 decisions and diagnostic scoring are available. A local Qwen pilot checkpoint has
-completed training and Python/Rust parity. Trained development quality is pending.
+completed training and Python/Rust parity. Its first full trained-development trial
+failed all four yes/no gates. A second three-epoch trial is running.
 There is no accepted model, fitted calibration, production decision API or Bowline
 adapter yet. A draft loopback HTTP server is available.** The request and
 prediction formats are draft internal contracts. Packages are not published.
@@ -681,7 +682,7 @@ model quality remains unaccepted. The shortlist was checked on 2026-10-12:
 
 | Candidate | Licence and size | Rust path | Main check still needed |
 | --- | --- | --- | --- |
-| [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) | [Apache-2.0](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/LICENSE); 0.6B class | Candle has a [Qwen3 implementation](https://github.com/huggingface/candle/blob/main/candle-transformers/src/models/qwen3.rs) | Base development gates fail; check trained export parity and development quality |
+| [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) | [Apache-2.0](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/LICENSE); 0.6B class | Candle has a [Qwen3 implementation](https://github.com/huggingface/candle/blob/main/candle-transformers/src/models/qwen3.rs) | Base development gates fail; first trained trial failed yes/no gates; second trial pending |
 | [SmolLM2-360M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct) | Apache-2.0; 360M class | Its [config uses Llama](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct/blob/main/config.json); Candle has a [Llama implementation](https://github.com/huggingface/candle/blob/main/candle-transformers/src/models/llama.rs) | Base development gates fail; retain as the smaller baseline |
 
 The complete comparison used all 779 development cases: 611 public BANKING77
@@ -713,11 +714,31 @@ for Qwen and `831911c21ab3212a7f91ba60f69e35628384c39d6bff73220c1ab6ef62bc7188`
 for Smol. The scoring binary digest is
 `5a0c6a5710dfb60ab984008a559055a4b653730d0e48f5b44d4a75629b3bbf2b`.
 
-The first Qwen trial uses the training extension, 940 steps for its 940 questions,
+The first Qwen trial used the training extension, 940 steps for its 940 questions,
 seed 17, learning rate 0.00001, CPU f32, and a 21,600-second worker limit.
 The run completed all 940 steps and saved an export. Trained parity passed the
-seven authored fixtures below. Full development scoring is now running; quality
-acceptance remains pending.
+seven authored fixtures below. It then scored all 779 development cases: 611 public
+and 168 synthetic. The evidence checker exited 2 because the result failed quality
+gates. Synthetic choice and score accuracy were both 100%; yes/no accuracy was 50%.
+None of the 24 changed-criteria yes/no pairs had both answers correct. Public
+accuracy was 60.72%; public Brier score was 0.65395 and log loss was 3.00053. The
+yes/no Brier score was 0.77235 and log loss was 1.13048, so all four yes/no gates
+failed. The scoring output digest is
+`2aead069258b8914d2518bf62e25c4341d8ac01f8478131071392ca844d96214`; the prediction
+digest is `6ccb8115c419986a9d61a1d2bc481744049c369fe9a8545054de67cbd1a4a9d9`.
+The dataset digest remains
+`dbac4acb34d4453d49aaef571c272fe07fd1056fb5dc484c57817ba134fb3ed7`. These results
+do not establish broad decision quality. A separate cached-forward diagnostic on
+16 development yes/no questions from the first eight paired states selected “yes”
+for all 16 and got 8 correct. On a balanced 16-question training diagnostic (eight
+refund and eight extension cases), it got 9 correct; seven of eight “no” targets
+were incorrect. These small samples do not give the top-label count across all 48
+development yes/no questions. No model is accepted. Calibration and final test data
+remain reserved.
+
+A second trial is running with the same 940 training questions, three epochs
+(2,820 steps), seed 17, learning rate 0.00001, and a six-hour CPU limit. Its ignored
+export path is `data/training/qwen3-pilot-v2-three-epochs`. Results are pending.
 Preparation validates every training question before worker loading. Calibration
 and final test data remain reserved. No paid job is authorized.
 
@@ -891,8 +912,9 @@ the tested inference paths; it does not establish development quality, calibrate
 confidence, product performance, or parity for every possible input.
 
 Exports that claim fitted calibration or accepted quality are not supported by
-this pilot format. Full trained development scoring and quality gates remain
-pending before candidate acceptance. Calibration and final test data are reserved.
+this pilot format. The first full trained-development run completed and failed
+quality gates. The second trial is running. Calibration and final test data are
+reserved.
 
 The learning loop has passed a temporary tiny causal-model test: answer tokens and
 the end token receive gradients, prompt-only predictions do not, training loss
@@ -1176,9 +1198,10 @@ Against Python, maximum probability differences are 0.00001062 for Qwen3 and
 0.00000523 for SmolLM2; selected-logit and token-log-probability differences remain
 below the fixed 0.001 gates. Top labels match and repeated requests have equal scores.
 Neither parity diagnostic selects a model. The complete base comparison above
-selects Qwen only for a training trial. Trained export verification and actual
-trained parity passed. Full trained development scoring and its gates remain
-pending. Final test cases remain reserved.
+selects Qwen only for training trials. Trained export verification and actual
+trained parity passed. The first full trained-development run completed and failed
+quality gates; a second three-epoch trial is running. Final test cases remain
+reserved.
 Calibration, confidence controls, runtime packaging, and hardware checks follow later.
 Linux CPU and NVIDIA checks remain pending. Final worktree and local-branch cleanup
 is the last task, after needed local data is preserved.
