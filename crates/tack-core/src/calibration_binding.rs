@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     fit_temperature, nonempty, require, temperature_probabilities, validate_dataset,
-    CalibrationExample, Case, Request, Split, TemperatureFit, ValidationError,
+    CalibrationExample, Case, Question, Request, Split, TemperatureFit, ValidationError,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,12 +81,13 @@ pub struct CalibrationScores {
     pub cases: Vec<CaseLogScores>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CalibrationArtifact {
-    pub format: &'static str,
+    pub format: String,
     pub split: Split,
     pub model: CalibrationModel,
-    pub digest_encoding: &'static str,
+    pub digest_encoding: String,
     pub calibration_cases_sha256: String,
     pub scores_sha256: String,
     /// One equal-question-weight fit per decision mode, pooling its calibration sources.
@@ -190,12 +191,107 @@ pub fn fit_calibration(
         .map(|(kind, examples)| Ok((kind, fit_temperature(&examples)?)))
         .collect::<Result<_, ValidationError>>()?;
     Ok(CalibrationArtifact {
-        format: "tack-calibration-v1",
+        format: "tack-calibration-v1".into(),
         split: Split::Calibration,
         model: expected.clone(),
-        digest_encoding: "tack-serde-json-v1",
+        digest_encoding: "tack-serde-json-v1".into(),
         calibration_cases_sha256: hash(&selected)?,
         scores_sha256: hash(scores)?,
         temperatures,
     })
+}
+
+/// Parse a bounded saved artifact with duplicate-key rejection and fixed-model validation.
+/// Validation checks local claims; it does not attest fitting or held-out quality.
+pub fn load_calibration(
+    input: &str,
+    expected: &CalibrationModel,
+) -> Result<CalibrationArtifact, ValidationError> {
+    require(
+        input.len() <= 1024 * 1024,
+        "calibration artifact exceeds 1 MiB",
+    )?;
+    let artifact: CalibrationArtifact = crate::parse_json(input)
+        .map_err(|error| ValidationError(format!("invalid calibration artifact: {error}")))?;
+    artifact.validate(expected)?;
+    Ok(artifact)
+}
+
+impl CalibrationArtifact {
+    /// Revalidate on every use, including artifacts constructed or changed by library callers.
+    pub fn validate(&self, expected: &CalibrationModel) -> Result<(), ValidationError> {
+        expected.validate()?;
+        self.model.validate()?;
+        require(
+            self.model == *expected,
+            "calibration model identity mismatch",
+        )?;
+        require(
+            self.format == "tack-calibration-v1"
+                && self.split == Split::Calibration
+                && self.digest_encoding == "tack-serde-json-v1",
+            "unsupported calibration artifact format, split, or digest encoding",
+        )?;
+        for digest in [&self.calibration_cases_sha256, &self.scores_sha256] {
+            require(
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                "calibration artifact needs lowercase SHA-256 digests",
+            )?;
+        }
+        require(
+            self.temperatures.len() == 3
+                && ["choice", "score", "yes_no"]
+                    .iter()
+                    .all(|mode| self.temperatures.contains_key(*mode)),
+            "calibration artifact requires exactly three decision modes",
+        )?;
+        let mut total = 0usize;
+        for fit in self.temperatures.values() {
+            require(
+                fit.temperature.is_finite() && (0.05..=20.0).contains(&fit.temperature),
+                "calibration temperature must be finite and in [0.05, 20]",
+            )?;
+            require(
+                (1..=50_000).contains(&fit.observations),
+                "invalid calibration observation count",
+            )?;
+            total += fit.observations;
+            require(total <= 50_000, "calibration exceeds 50000 total questions")?;
+            require(
+                fit.before_nll.is_finite()
+                    && fit.after_nll.is_finite()
+                    && fit.before_nll >= 0.0
+                    && fit.after_nll >= 0.0
+                    && fit.after_nll <= fit.before_nll,
+                "invalid calibration fitting losses",
+            )?;
+            require(
+                fit.at_bound == (fit.temperature == 0.05 || fit.temperature == 20.0),
+                "calibration bound marker mismatch",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Apply the mode's saved temperature to complete scores for this caller question.
+    /// The expected identity must come from the loader that will score the request.
+    pub fn probabilities(
+        &self,
+        question: &Question,
+        log_scores: &BTreeMap<String, f64>,
+        expected: &CalibrationModel,
+    ) -> Result<BTreeMap<String, f64>, ValidationError> {
+        self.validate(expected)?;
+        question.validate()?;
+        let labels = question.labels();
+        require(
+            log_scores.len() == labels.len()
+                && labels.iter().all(|label| log_scores.contains_key(*label)),
+            "calibration score labels mismatch",
+        )?;
+        temperature_probabilities(log_scores, self.temperatures[question.kind()].temperature)
+    }
 }

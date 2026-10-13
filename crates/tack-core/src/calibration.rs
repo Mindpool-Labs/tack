@@ -17,7 +17,8 @@ pub struct CalibrationExample {
     pub targets: BTreeMap<String, f64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TemperatureFit {
     pub temperature: f64,
     pub observations: usize,
