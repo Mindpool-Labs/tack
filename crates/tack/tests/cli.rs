@@ -322,6 +322,32 @@ fn calibrated_decisions_reject_bad_artifacts_before_loading_assets() {
 
 #[cfg(feature = "checkpoint")]
 #[test]
+fn fitted_decisions_reject_invalid_bundle_before_assets() {
+    let fixture = Fixture::new();
+    let input = fixture.0.join("input.json");
+    let fit = fixture.0.join("fit.json");
+    std::fs::write(&input, r#"{"request":{"version":1,"state":"ready","questions":{"q":{"type":"yes_no","instructions":"Ready?"}}},"controls":{"q":{"minimum_top_probability":0.8,"minimum_margin":0.0}}}"#).unwrap();
+    for text in [
+        r#"{"format":"one","format":"two"}"#.to_string(),
+        " ".repeat(2_097_153),
+    ] {
+        std::fs::write(&fit, text).unwrap();
+        for command in ["decide-fitted", "decide-fitted-trained"] {
+            let mut process = Command::new(env!("CARGO_BIN_EXE_tack"));
+            process.args([command, "missing-root"]);
+            if command == "decide-fitted" {
+                process.arg("smollm2-360m-instruct");
+            }
+            let result = process.arg(&input).arg(&fit).output().unwrap();
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("confidence fit"));
+        }
+    }
+}
+
+#[cfg(feature = "checkpoint")]
+#[test]
 fn calibration_fitting_validates_dataset_before_loading_model_assets() {
     let fixture = Fixture::new();
     let dataset = fixture.0.join("invalid.jsonl");
