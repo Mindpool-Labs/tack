@@ -1,0 +1,489 @@
+//! Integrity checks for local training exports. These checks do not attest training or quality.
+use super::{
+    checked_file, digest, error, FilePin, LocalTokenizer, Manifest, ModelPin, INPUT_FORMAT,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
+use tack_core::{Provenance, Split, ValidationError};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrainedIdentity {
+    pub base_model: String,
+    pub base_revision: String,
+    pub base_weights_sha256: String,
+    pub weights_sha256: String,
+    pub training_manifest_sha256: String,
+    pub data_sha256: String,
+    pub training_records_sha256: String,
+    pub training_tool_sha256: String,
+    pub quality_accepted: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportFile {
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Optimizer {
+    name: String,
+    betas: [f64; 2],
+    eps: f64,
+    weight_decay: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrainingRecord {
+    format: String,
+    base_model: String,
+    base_revision: String,
+    base_weights_sha256: String,
+    data_sha256: String,
+    split: Split,
+    training_cases: usize,
+    training_questions: usize,
+    training_sources: Vec<Provenance>,
+    training_records_sha256: String,
+    record_digest_encoding: String,
+    objective: String,
+    runtime_versions: BTreeMap<String, String>,
+    device: String,
+    precision: String,
+    input_format: String,
+    optimizer: Optimizer,
+    gradient_norm_limit: f64,
+    torch_threads: usize,
+    torch_interop_threads: usize,
+    deterministic_algorithms: bool,
+    training_tool_sha256: String,
+    learning_rate: f64,
+    seed: u32,
+    max_seconds: u32,
+    calibrated: bool,
+    quality_accepted: bool,
+    steps: usize,
+    first_step_nll: f64,
+    last_step_nll: f64,
+    files: BTreeMap<String, ExportFile>,
+}
+
+fn require(condition: bool, message: &str) -> Result<(), ValidationError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(error(message))
+    }
+}
+
+fn sha(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn read_record(folder: &Path) -> Result<(TrainingRecord, String), ValidationError> {
+    require(
+        !folder.is_symlink() && folder.is_dir(),
+        "training export must be a regular directory",
+    )?;
+    let path = folder.join("training.json");
+    require(
+        !path.is_symlink() && path.is_file(),
+        "missing or symlink training completion marker",
+    )?;
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(|_| error("cannot read training completion marker"))?
+        .take(1_048_577)
+        .read_to_end(&mut bytes)
+        .map_err(|_| error("cannot read training completion marker"))?;
+    require(
+        bytes.len() <= 1_048_576,
+        "training completion marker exceeds 1 MiB",
+    )?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| error("invalid training metadata UTF-8"))?;
+    let record =
+        tack_core::parse_json(text).map_err(|_| error("invalid training metadata JSON"))?;
+    Ok((record, digest(&bytes)))
+}
+
+fn validate_record(record: &TrainingRecord, base: &ModelPin) -> Result<(), ValidationError> {
+    require(
+        record.format == "tack-training-v1"
+            && record.base_revision == base.revision
+            && record.base_weights_sha256 == base.files["model.safetensors"].sha256,
+        "training base identity mismatch",
+    )?;
+    require(
+        record.split == Split::Train && !record.calibrated && !record.quality_accepted,
+        "only uncalibrated, unaccepted train-only pilot exports are supported",
+    )?;
+    require(
+        (1..=2000).contains(&record.training_cases)
+            && (record.training_cases..=2000).contains(&record.training_questions)
+            && record.training_questions <= record.training_cases * 32
+            && (1..=10000).contains(&record.steps)
+            && (1..=86400).contains(&record.max_seconds),
+        "invalid training counts or limits",
+    )?;
+    require(
+        record.input_format == INPUT_FORMAT
+            && record.record_digest_encoding == "python-json-sort-keys-array-v1"
+            && record.objective == "complete-answer-token-nll-sum-v1"
+            && record.device == "cpu"
+            && record.precision == "f32",
+        "unsupported training format or method",
+    )?;
+    require(
+        record.learning_rate.is_finite()
+            && record.learning_rate > 0.0
+            && record.learning_rate <= 0.1
+            && record.first_step_nll.is_finite()
+            && record.first_step_nll >= 0.0
+            && record.last_step_nll.is_finite()
+            && record.last_step_nll >= 0.0,
+        "invalid training rate or losses",
+    )?;
+    require(
+        record.optimizer.name == "adamw"
+            && record.optimizer.betas == [0.9, 0.999]
+            && record.optimizer.eps == 1e-8
+            && record.optimizer.weight_decay == 0.01
+            && record.gradient_norm_limit == 1.0
+            && record.torch_threads == 4
+            && record.torch_interop_threads == 1
+            && record.deterministic_algorithms,
+        "unsupported training settings",
+    )?;
+    let versions: BTreeMap<_, _> = [
+        ("torch", "2.14.1"),
+        ("transformers", "5.19.0"),
+        ("tokenizers", "0.23.2"),
+        ("Jinja2", "3.1.6"),
+        ("safetensors", "0.8.0"),
+        ("numpy", "2.5.4"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .collect();
+    require(
+        record.runtime_versions == versions,
+        "unsupported training library versions",
+    )?;
+    require(
+        [
+            &record.data_sha256,
+            &record.training_records_sha256,
+            &record.training_tool_sha256,
+        ]
+        .into_iter()
+        .all(|value| sha(value)),
+        "invalid training digest",
+    )?;
+    require(
+        !record.training_sources.is_empty()
+            && record.training_sources.len() <= record.training_cases,
+        "invalid training source counts",
+    )?;
+    for source in &record.training_sources {
+        require(
+            [
+                &source.dataset,
+                &source.revision,
+                &source.license,
+                &source.url,
+            ]
+            .into_iter()
+            .all(|value| !value.trim().is_empty())
+                && source
+                    .dataset
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)),
+            "invalid training source attribution",
+        )?;
+    }
+    // The seed is typed as u32 to enforce the runner's range.
+    let _ = record.seed;
+    require(
+        record.files.keys().eq(base.files.keys()),
+        "training export filenames differ from pinned base",
+    )?;
+    for (name, file) in &record.files {
+        require(
+            sha(&file.sha256) && file.size > 0,
+            "invalid export file pin",
+        )?;
+        if name == "model.safetensors" {
+            // Qwen's full f32 export is larger than its original bfloat16 checkpoint.
+            require(
+                file.size <= 4_000_000_000,
+                "trained checkpoint exceeds 4 GB",
+            )?;
+        } else {
+            require(
+                file.size == base.files[name].size && file.sha256 == base.files[name].sha256,
+                "training changed pinned base metadata",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn load_export(
+    folder: &Path,
+    record: TrainingRecord,
+    manifest_hash: String,
+    mut pin: ModelPin,
+) -> Result<LocalTokenizer, ValidationError> {
+    validate_record(&record, &pin)?;
+    let weights = &record.files["model.safetensors"];
+    let identity = TrainedIdentity {
+        base_model: record.base_model.clone(),
+        base_revision: record.base_revision,
+        base_weights_sha256: record.base_weights_sha256,
+        weights_sha256: weights.sha256.clone(),
+        training_manifest_sha256: manifest_hash,
+        data_sha256: record.data_sha256,
+        training_records_sha256: record.training_records_sha256,
+        training_tool_sha256: record.training_tool_sha256,
+        quality_accepted: false,
+    };
+    pin.files.insert(
+        "model.safetensors".into(),
+        FilePin {
+            size: weights.size,
+            sha256: weights.sha256.clone(),
+            role: "weights".into(),
+        },
+    );
+    // Verify the declared weight bytes as well as all pinned metadata. Forward loading
+    // checks them again so mutations after tokenizer construction cannot pass inference.
+    let _ = checked_file(folder, "model.safetensors", &pin.files["model.safetensors"])?;
+    LocalTokenizer::from_folder(&record.base_model, pin, folder.into(), Some(identity))
+}
+
+impl LocalTokenizer {
+    pub fn load_trained(folder: &Path) -> Result<Self, ValidationError> {
+        let (record, manifest_hash) = read_record(folder)?;
+        let manifest: Manifest = tack_core::parse_json(include_str!("../../../tools/models.json"))
+            .map_err(|_| error("invalid built-in model manifest"))?;
+        require(manifest.version == 1, "unsupported model manifest")?;
+        let pin = manifest
+            .models
+            .get(&record.base_model)
+            .ok_or_else(|| error("unknown training base model"))?
+            .clone();
+        load_export(folder, record, manifest_hash, pin)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Fixture {
+        folder: std::path::PathBuf,
+        pin: ModelPin,
+        record: Value,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let folder = std::env::temp_dir().join(format!(
+                "tack-trained-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&folder).unwrap();
+            let tokenizer = tokenizers::Tokenizer::new(
+                tokenizers::models::wordlevel::WordLevel::builder()
+                    .vocab(
+                        std::collections::HashMap::from([("[UNK]".into(), 0)])
+                            .into_iter()
+                            .collect(),
+                    )
+                    .unk_token("[UNK]".into())
+                    .build()
+                    .unwrap(),
+            );
+            let assets = [
+                (
+                    "tokenizer.json",
+                    tokenizer.to_string(false).unwrap().into_bytes(),
+                ),
+                ("tokenizer_config.json", b"{}".to_vec()),
+                ("model.safetensors", b"trained bytes".to_vec()),
+            ];
+            let mut files = BTreeMap::new();
+            let mut pins = BTreeMap::new();
+            for (name, bytes) in assets {
+                std::fs::write(folder.join(name), &bytes).unwrap();
+                files.insert(
+                    name.to_string(),
+                    json!({"size": bytes.len(), "sha256": digest(&bytes)}),
+                );
+                pins.insert(
+                    name.to_string(),
+                    FilePin {
+                        size: bytes.len() as u64,
+                        sha256: digest(&bytes),
+                        role: if name == "model.safetensors" {
+                            "weights"
+                        } else {
+                            "metadata"
+                        }
+                        .into(),
+                    },
+                );
+            }
+            pins.get_mut("model.safetensors").unwrap().sha256 = digest(b"base bytes");
+            let pin = ModelPin {
+                revision: "base-revision".into(),
+                model_type: "llama".into(),
+                files: pins,
+            };
+            let record = json!({
+                "format": "tack-training-v1", "base_model": "fixture", "base_revision": pin.revision,
+                "base_weights_sha256": pin.files["model.safetensors"].sha256,
+                "data_sha256": digest(b"dataset"), "split": "train", "training_cases": 1, "training_questions": 1,
+                "training_sources": [{"kind":"synthetic", "dataset":"synthetic", "revision":"revision", "license":"Apache-2.0", "url":"https://example.com"}],
+                "training_records_sha256": digest(b"train"), "record_digest_encoding":"python-json-sort-keys-array-v1",
+                "objective":"complete-answer-token-nll-sum-v1",
+                "runtime_versions": {"torch":"2.14.1", "transformers":"5.19.0", "tokenizers":"0.23.2", "Jinja2":"3.1.6", "safetensors":"0.8.0", "numpy":"2.5.4"},
+                "device":"cpu", "precision":"f32", "input_format": INPUT_FORMAT,
+                "optimizer":{"name":"adamw", "betas":[0.9,0.999], "eps":1e-8, "weight_decay":0.01},
+                "gradient_norm_limit":1.0, "torch_threads":4, "torch_interop_threads":1, "deterministic_algorithms":true,
+                "training_tool_sha256":digest(b"tool"), "learning_rate":1e-5, "seed":17, "max_seconds":60,
+                "calibrated":false, "quality_accepted":false, "steps":1, "first_step_nll":2.0, "last_step_nll":1.0, "files":files
+            });
+            Self {
+                folder,
+                pin,
+                record,
+            }
+        }
+        fn write(&self) {
+            std::fs::write(
+                self.folder.join("training.json"),
+                serde_json::to_vec(&self.record).unwrap(),
+            )
+            .unwrap();
+        }
+        fn load(&self) -> Result<LocalTokenizer, ValidationError> {
+            let (record, hash) = read_record(&self.folder)?;
+            load_export(&self.folder, record, hash, self.pin.clone())
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.folder).unwrap();
+        }
+    }
+
+    #[test]
+    fn export_requires_completion_and_binds_trained_identity() {
+        let f = Fixture::new();
+        assert!(f.load().err().unwrap().0.contains("completion marker"));
+        f.write();
+        let local = f.load().unwrap();
+        let request = tack_core::parse_json(r#"{"version":1,"state":"ready","questions":{"one":{"type":"yes_no","instructions":"Ready?"}}}"#).unwrap();
+        let output = serde_json::to_value(local.prepare(&request).unwrap()).unwrap();
+        assert_eq!(
+            output["trained"]["weights_sha256"],
+            digest(b"trained bytes")
+        );
+        assert_eq!(
+            output["trained"]["base_weights_sha256"],
+            digest(b"base bytes")
+        );
+        assert_eq!(output["model"], "fixture");
+        assert_eq!(output["revision"], "base-revision");
+        let base =
+            LocalTokenizer::from_folder("fixture", f.pin.clone(), f.folder.clone(), None).unwrap();
+        let base_output = serde_json::to_value(base.prepare(&request).unwrap()).unwrap();
+        assert!(base_output.get("trained").is_none());
+        let identity = local.trained.unwrap();
+        assert_eq!(identity.weights_sha256, digest(b"trained bytes"));
+        assert_eq!(identity.base_weights_sha256, digest(b"base bytes"));
+        assert_eq!(
+            identity.training_manifest_sha256,
+            digest(&std::fs::read(f.folder.join("training.json")).unwrap())
+        );
+        assert!(!identity.quality_accepted);
+        assert!(LocalTokenizer::load_trained(&f.folder)
+            .err()
+            .unwrap()
+            .0
+            .contains("unknown training base"));
+    }
+
+    #[test]
+    fn export_rejects_changed_weights_metadata_and_symlinks() {
+        let f = Fixture::new();
+        f.write();
+        std::fs::write(f.folder.join("model.safetensors"), b"changed bytes").unwrap();
+        assert!(f.load().err().unwrap().0.contains("checksum"));
+        std::fs::write(f.folder.join("model.safetensors"), b"trained bytes").unwrap();
+        std::fs::write(f.folder.join("tokenizer_config.json"), b"[]").unwrap();
+        assert!(f.load().err().unwrap().0.contains("checksum"));
+        std::fs::write(f.folder.join("tokenizer_config.json"), b"{}").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(f.folder.join("model.safetensors")).unwrap();
+            std::os::unix::fs::symlink(
+                f.folder.join("tokenizer.json"),
+                f.folder.join("model.safetensors"),
+            )
+            .unwrap();
+            assert!(f.load().err().unwrap().0.contains("symlink"));
+        }
+    }
+
+    #[test]
+    fn export_rejects_untrusted_metadata_and_invalid_limits() {
+        let mut f = Fixture::new();
+        let original = f.record.clone();
+        for (field, value) in [
+            ("split", json!("test")),
+            ("quality_accepted", json!(true)),
+            ("calibrated", json!(true)),
+            ("base_revision", json!("other")),
+            ("training_questions", json!(0)),
+            ("training_cases", json!(2001)),
+            ("steps", json!(0)),
+            ("max_seconds", json!(86401)),
+            ("learning_rate", json!(0.0)),
+            ("training_tool_sha256", json!("invalid")),
+            ("runtime_versions", json!({})),
+            ("unexpected", json!(true)),
+        ] {
+            f.record = original.clone();
+            f.record[field] = value;
+            f.write();
+            assert!(f.load().is_err(), "accepted invalid field {field}");
+        }
+        f.record = original.clone();
+        f.record["files"]["model.safetensors"]["size"] = json!(4_000_000_001u64);
+        f.write();
+        assert!(f.load().err().unwrap().0.contains("4 GB"));
+        f.record = original;
+        f.record["files"]["../escape"] = json!({"size":1, "sha256":digest(b"x")});
+        f.write();
+        assert!(f.load().err().unwrap().0.contains("filenames"));
+        std::fs::write(
+            f.folder.join("training.json"),
+            "{\"format\":\"x\",\"format\":\"y\"}",
+        )
+        .unwrap();
+        assert!(read_record(&f.folder).unwrap_err().0.contains("JSON"));
+        std::fs::write(f.folder.join("training.json"), vec![b' '; 1_048_577]).unwrap();
+        assert!(read_record(&f.folder).unwrap_err().0.contains("1 MiB"));
+    }
+}

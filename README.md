@@ -377,8 +377,31 @@ files, and adds one trained safetensors checkpoint. Training metadata binds the 
 weights, raw dataset bytes, selected training records, source attribution, versions,
 settings, loss values, and output file hashes. It states `calibrated: false` and
 `quality_accepted: false`. Loss values describe training steps, not held-out quality.
-Rust loading of these new trained exports and prediction parity still need to be
-implemented before selecting or using a trained checkpoint.
+Rust can now load these pilot exports through `LocalTokenizer::load_trained`.
+The loader requires the completion marker, checks its strict JSON schema and pilot
+limits, and verifies the trained weight size and hash. All other files must match
+the embedded base-model pins. Trained weights may contain up to 4 GB, to allow a
+full f32 Qwen export. Inference checks the weight bytes again before loading tensors.
+These are file integrity checks. Metadata is supplied locally; it does not prove
+that training occurred, that source claims are true, or that a model meets quality
+requirements.
+
+```sh
+cargo run -p tack --offline -- prepare-trained data/training/smollm2-pilot request.json
+cargo run -p tack --features checkpoint --offline -- check-checkpoint-trained data/training/smollm2-pilot
+cargo run -p tack --features checkpoint --offline -- decide-trained data/training/smollm2-pilot decision-input.json
+cargo run -p tack --features checkpoint --offline -- check-forward-trained data/training/smollm2-pilot requests.json
+cargo run -p tack --features checkpoint --offline -- check-forward-cached-trained data/training/smollm2-pilot requests.json
+```
+
+Prepared inputs and checkpoint summaries add a `trained` identity with base,
+trained-weight, training-manifest, dataset, training-record, and training-tool
+hashes. The existing `model` and `revision` fields describe the base architecture
+and upstream revision. Base-model outputs omit the `trained` field. Trained
+forward and decision outputs retain this identity in their prepared inputs.
+Exports that claim fitted calibration or accepted quality are not supported by
+this pilot format. Actual trained-candidate tensor loading and Python/Rust
+prediction parity remain to be checked before candidate acceptance.
 
 The learning loop has passed a temporary tiny causal-model test: answer tokens and
 the end token receive gradients, prompt-only predictions do not, training loss

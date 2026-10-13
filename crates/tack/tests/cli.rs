@@ -219,3 +219,37 @@ fn prepare_rejects_duplicate_and_oversized_requests_before_loading_assets() {
         assert!(error.contains("invalid request JSON") || error.contains("128 KiB"));
     }
 }
+
+#[test]
+fn trained_prepare_rejects_invalid_input_and_missing_completion_without_output() {
+    let fixture = Fixture::new();
+    let input = fixture.0.join("request.json");
+    for (content, expected) in [
+        (r#"{"version":1,"state":{"x":1,"x":2},"questions":{}}"#.to_string(), "invalid request JSON"),
+        ("x".repeat(131_073), "128 KiB"),
+        (r#"{"version":1,"state":"ready","questions":{"one":{"type":"yes_no","instructions":"Ready?"}}}"#.to_string(), "completion marker"),
+    ] {
+        std::fs::write(&input, content).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_tack"))
+            .arg("prepare-trained").arg(&fixture.0).arg(&input).output().unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(expected));
+    }
+}
+
+#[cfg(feature = "checkpoint")]
+#[test]
+fn trained_decision_rejects_invalid_controls_before_loading_export() {
+    let fixture = Fixture::new();
+    let input = fixture.0.join("decision.json");
+    std::fs::write(&input, r#"{"request":{"version":1,"state":"ready","questions":{"one":{"type":"yes_no","instructions":"Ready?"}}},"controls":{"one":{"minimum_top_probability":1.1,"minimum_margin":0.0}}}"#).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_tack"))
+        .args(["decide-trained", "missing-export"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("confidence thresholds"));
+}
