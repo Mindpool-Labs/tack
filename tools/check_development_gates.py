@@ -66,7 +66,9 @@ def assess(report, uniform):
 
 
 def rust(binary, *args):
-    result = subprocess.run([str(binary.resolve()), *map(str, args)], capture_output=True, timeout=30)
+    # Weight verification hashes several GiB; keep small data checks on their shorter budget.
+    timeout = 300 if args and args[0] == 'verify-trained' else 30
+    result = subprocess.run([str(binary.resolve()), *map(str, args)], capture_output=True, timeout=timeout)
     require(result.returncode == 0, 'Rust check failed: ' + result.stderr.decode('utf-8', errors='replace'))
     return parse_json(result.stdout)
 

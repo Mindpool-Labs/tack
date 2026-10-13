@@ -97,6 +97,20 @@ class GatePolicyTests(unittest.TestCase):
         self.assertFalse(gates.same_report({'count': 1}, {'count': True}))
         self.assertFalse(gates.same_report({'metric': 1.0}, {'metric': 1}))
 
+    def test_weight_verification_can_exceed_30_seconds_but_remains_bounded(self):
+        def native(command, *, capture_output, timeout):
+            duration = 60 if command[1] == 'verify-trained' else 31
+            if duration > timeout:
+                raise subprocess.TimeoutExpired(command, timeout)
+            self.assertLessEqual(timeout, 300)
+            return subprocess.CompletedProcess(command, 0, b'{"verified":true}', b'')
+
+        with patch.object(gates.subprocess, 'run', side_effect=native):
+            self.assertEqual(gates.rust(Path('binary'), 'verify-trained', Path('export')),
+                             {'verified': True})
+            with self.assertRaises(subprocess.TimeoutExpired):
+                gates.rust(Path('binary'), 'validate', Path('data'))
+
 
 @unittest.skipUnless(os.environ.get('TACK_TEST_BINARY'), 'set TACK_TEST_BINARY for Rust integration checks')
 class RustGateIntegrationTests(unittest.TestCase):
