@@ -101,6 +101,99 @@ pub struct AppliedConfidence {
     pub caller_controls: BTreeMap<String, ConfidenceControls>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct HeldoutGroup {
+    pub hard_targets: usize,
+    pub hard_target_families: usize,
+    pub soft_targets: usize,
+    pub selected: usize,
+    pub correct: usize,
+    pub hard_target_coverage: Option<f64>,
+    pub selective_accuracy: Option<f64>,
+    pub pilot_passed: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HeldoutEvaluation {
+    pub format: &'static str,
+    pub split: Split,
+    pub quality_accepted: bool,
+    pub model: CalibrationModel,
+    pub fit_sha256: String,
+    pub fit: ConfidenceFit,
+    pub minimum_selective_accuracy: f64,
+    pub minimum_hard_target_coverage: f64,
+    pub point_estimate_pilot_passed: bool,
+    pub uncertainty_evaluated: bool,
+    pub groups: BTreeMap<String, HeldoutGroup>,
+    pub report: tack_core::EvaluationReport,
+    pub predictions: Vec<tack_core::Prediction>,
+}
+
+fn heldout_groups(
+    cases: &[Case],
+    predictions: &[tack_core::Prediction],
+) -> BTreeMap<String, HeldoutGroup> {
+    let mut groups = BTreeMap::<String, HeldoutGroup>::new();
+    let mut families = BTreeMap::<String, BTreeSet<&str>>::new();
+    for (case, prediction) in cases.iter().zip(predictions) {
+        for (id, question) in &case.request.questions {
+            let kind = match case.source.kind {
+                tack_core::SourceKind::Public => "public",
+                tack_core::SourceKind::Synthetic => "synthetic",
+            };
+            let key = format!("test/{kind}/{}/{}", case.source.dataset, question.kind());
+            let group = groups.entry(key.clone()).or_insert(HeldoutGroup {
+                hard_targets: 0,
+                hard_target_families: 0,
+                soft_targets: 0,
+                selected: 0,
+                correct: 0,
+                hard_target_coverage: None,
+                selective_accuracy: None,
+                pilot_passed: None,
+            });
+            let target = &case.targets[id];
+            if !target.values().any(|p| *p == 1.0)
+                || !target.values().all(|p| *p == 0.0 || *p == 1.0)
+            {
+                group.soft_targets += 1;
+                continue;
+            }
+            group.hard_targets += 1;
+            families.entry(key).or_default().insert(&case.family);
+            let answer = &prediction.answers[id];
+            if !answer.abstained {
+                group.selected += 1;
+                let labels = question.labels();
+                let mut top = labels[0];
+                for label in labels {
+                    if answer.probabilities[label] > answer.probabilities[top] {
+                        top = label;
+                    }
+                }
+                group.correct += usize::from(target[top] == 1.0);
+            }
+        }
+    }
+    for (key, group) in &mut groups {
+        group.hard_target_families = families.get(key).map_or(0, BTreeSet::len);
+        if group.hard_targets > 0 {
+            let coverage = group.selected as f64 / group.hard_targets as f64;
+            group.hard_target_coverage = Some(coverage);
+            group.selective_accuracy =
+                (group.selected > 0).then(|| group.correct as f64 / group.selected as f64);
+            group.pilot_passed = Some(
+                coverage >= 0.8
+                    && group
+                        .selective_accuracy
+                        .is_some_and(|accuracy| accuracy >= 0.95),
+            );
+        }
+    }
+    groups
+}
+
 fn decision_answers(
     input: &DecisionInput,
     questions: &[ScoredQuestion],
@@ -451,6 +544,102 @@ impl LocalTokenizer {
         self.score_inputs(inputs, true, Some(Split::Development))
     }
 
+    /// Explicit final-test scoring for a fixed fit. No fitting or model selection.
+    /// Validate all split isolation and selected inputs before loading tensors.
+    pub fn score_test_fitted(
+        &self,
+        cases: &[Case],
+        fit: &ConfidenceFit,
+    ) -> Result<HeldoutEvaluation, ValidationError> {
+        let model = self.calibration_model()?;
+        fit.validate(&model)?;
+        if !fit.selection.feasible {
+            return Err(error("confidence fit is infeasible"));
+        }
+        let inputs = self.admit_test(cases)?;
+        let calibration_cases: Vec<_> = cases
+            .iter()
+            .filter(|case| case.split == Split::Calibration)
+            .collect();
+        let calibration_digest = super::digest(
+            &serde_json::to_vec(&calibration_cases)
+                .map_err(|_| error("cannot serialize calibration cases"))?,
+        );
+        if calibration_digest != fit.calibration.calibration_cases_sha256 {
+            return Err(error("held-out dataset/calibration binding mismatch"));
+        }
+        let selected: Vec<_> = cases
+            .iter()
+            .filter(|case| case.split == Split::Test)
+            .cloned()
+            .collect();
+        let scored = self.score_inputs(inputs, true, Some(Split::Test))?;
+        if scored.inputs.len() != selected.len() {
+            return Err(error("test scoring returned an invalid case count"));
+        }
+        let predictions = selected
+            .iter()
+            .zip(&scored.inputs)
+            .map(|(case, scored)| {
+                let input = DecisionInput {
+                    request: case.request.clone(),
+                    controls: case
+                        .request
+                        .questions
+                        .keys()
+                        .map(|id| (id.clone(), ConfidenceControls::default()))
+                        .collect(),
+                };
+                let effective = fit.effective_input(&input, &model)?;
+                let answers =
+                    decision_answers(&input, &scored.questions, Some((&fit.calibration, &model)))?;
+                let decisions = effective.decide(&answers)?;
+                Ok(tack_core::Prediction {
+                    case_id: case.id.clone(),
+                    answers: decisions
+                        .into_iter()
+                        .map(|(id, decision)| {
+                            (
+                                id,
+                                Answer {
+                                    probabilities: decision.probabilities,
+                                    abstained: matches!(
+                                        decision.status,
+                                        tack_core::DecisionStatus::Uncertain { .. }
+                                    ),
+                                },
+                            )
+                        })
+                        .collect(),
+                })
+            })
+            .collect::<Result<Vec<_>, ValidationError>>()?;
+        let report = tack_core::evaluate(&selected, &predictions)?;
+        let groups = heldout_groups(&selected, &predictions);
+        let point_estimate_pilot_passed = groups.values().any(|group| group.hard_targets > 0)
+            && groups
+                .values()
+                .filter_map(|group| group.pilot_passed)
+                .all(|passed| passed);
+        Ok(HeldoutEvaluation {
+            format: "tack-heldout-scoring-v1",
+            split: Split::Test,
+            quality_accepted: false,
+            model,
+            fit_sha256: super::digest(
+                &serde_json::to_vec(fit).map_err(|_| error("cannot serialize confidence fit"))?,
+            ),
+            fit: fit.clone(),
+            minimum_selective_accuracy: 0.95,
+            minimum_hard_target_coverage: 0.8,
+            point_estimate_pilot_passed,
+            uncertainty_evaluated: false,
+            groups,
+            report,
+            predictions,
+        })
+    }
+
     /// Score and fit calibration records only for this fixed local model.
     /// All dataset splits are validated; no other split reaches tokenization or inference.
     pub fn fit_calibration(&self, cases: &[Case]) -> Result<CalibrationArtifact, ValidationError> {
@@ -661,6 +850,37 @@ impl LocalTokenizer {
         self.admit_scoring_inputs(&requests, 1_000, 50_000)
     }
 
+    fn admit_test(&self, cases: &[Case]) -> Result<Vec<ScoredRequest>, ValidationError> {
+        validate_dataset(cases)?;
+        if [
+            Split::Train,
+            Split::Development,
+            Split::Calibration,
+            Split::Test,
+        ]
+        .iter()
+        .any(|split| !cases.iter().any(|case| case.split == *split))
+        {
+            return Err(error("held-out scoring requires all four dataset splits"));
+        }
+        let requests: Vec<_> = cases
+            .iter()
+            .filter(|case| case.split == Split::Test)
+            .map(|case| case.request.clone())
+            .collect();
+        let modes: BTreeSet<_> = requests
+            .iter()
+            .flat_map(|request| request.questions.values().map(|q| q.kind()))
+            .collect();
+        if !["choice", "score", "yes_no"]
+            .iter()
+            .all(|mode| modes.contains(mode))
+        {
+            return Err(error("held-out scoring requires three decision modes"));
+        }
+        self.admit_scoring_inputs(&requests, 1000, 50_000)
+    }
+
     fn score_inputs(
         &self,
         mut inputs: Vec<ScoredRequest>,
@@ -670,6 +890,7 @@ impl LocalTokenizer {
         let total = inputs.len();
         let role = match progress {
             Some(Split::Calibration) => "calibration",
+            Some(Split::Test) => "test",
             _ => "development",
         };
         if progress.is_some() {
@@ -752,6 +973,127 @@ mod tests {
     use crate::{digest, FilePin, ModelPin};
     use std::collections::BTreeMap;
     use tokenizers::{models::wordlevel::WordLevel, AddedToken, Tokenizer};
+
+    #[test]
+    fn heldout_counts_keep_sources_hard_targets_and_families_separate() {
+        let mut cases = Vec::new();
+        let mut predictions = Vec::new();
+        for index in 0..9 {
+            let synthetic = index >= 4;
+            let soft = index == 3;
+            let case: Case = serde_json::from_value(serde_json::json!({
+                "id":format!("case{index}"), "family":if index < 2 { "paired".into() } else { format!("family{index}") },
+                "split":"test", "source":{"kind":if synthetic { "synthetic" } else { "public" },
+                    "dataset":if synthetic { "synthetic_fixture" } else { "public_fixture" },
+                    "revision":"v1", "license":"Apache-2.0","url":"local:authored"},
+                "request":{"version":1,"state":format!("case{index}"),"questions":{"q":{"type":"yes_no","instructions":"Yes?"}}},
+                "targets":{"q": if soft { serde_json::json!({"no":0.25,"yes":0.75}) } else { serde_json::json!({"no":0.0,"yes":1.0}) }}
+            })).unwrap();
+            predictions.push(tack_core::Prediction {
+                case_id: case.id.clone(),
+                answers: BTreeMap::from([(
+                    "q".into(),
+                    Answer {
+                        probabilities: if index == 1 {
+                            BTreeMap::from([("no".into(), 0.9), ("yes".into(), 0.1)])
+                        } else {
+                            BTreeMap::from([("no".into(), 0.1), ("yes".into(), 0.9)])
+                        },
+                        abstained: index == 2,
+                    },
+                )]),
+            });
+            cases.push(case);
+        }
+        let report = tack_core::evaluate(&cases, &predictions).unwrap();
+        let groups = heldout_groups(&cases, &predictions);
+        let public = &groups["test/public/public_fixture/yes_no"];
+        assert_eq!(
+            (
+                public.hard_targets,
+                public.hard_target_families,
+                public.soft_targets,
+                public.selected,
+                public.correct
+            ),
+            (3, 2, 1, 2, 1)
+        );
+        assert_eq!(public.hard_target_coverage, Some(2.0 / 3.0));
+        assert_eq!(public.selective_accuracy, Some(0.5));
+        assert_eq!(public.pilot_passed, Some(false));
+        assert_eq!(
+            report.groups["test/public/public_fixture/yes_no"].coverage,
+            0.75
+        );
+        let synthetic = &groups["test/synthetic/synthetic_fixture/yes_no"];
+        assert_eq!(
+            (
+                synthetic.hard_targets,
+                synthetic.selected,
+                synthetic.correct
+            ),
+            (5, 5, 5)
+        );
+        assert_eq!(synthetic.pilot_passed, Some(true));
+        let mut boundary_cases = Vec::new();
+        let mut boundary_predictions = Vec::new();
+        for index in 0..20 {
+            let mut case = cases[4].clone();
+            case.id = format!("boundary{index}");
+            case.request.state = serde_json::json!(case.id);
+            let mut prediction = predictions[4].clone();
+            prediction.case_id = case.id.clone();
+            if index == 0 {
+                prediction.answers.get_mut("q").unwrap().probabilities =
+                    predictions[1].answers["q"].probabilities.clone();
+            }
+            boundary_cases.push(case);
+            boundary_predictions.push(prediction);
+        }
+        let key = "test/synthetic/synthetic_fixture/yes_no";
+        assert_eq!(
+            heldout_groups(&boundary_cases, &boundary_predictions)[key].selective_accuracy,
+            Some(0.95)
+        );
+        assert_eq!(
+            heldout_groups(&boundary_cases, &boundary_predictions)[key].pilot_passed,
+            Some(true)
+        );
+        boundary_predictions[0]
+            .answers
+            .get_mut("q")
+            .unwrap()
+            .probabilities = predictions[4].answers["q"].probabilities.clone();
+        for prediction in &mut boundary_predictions[16..] {
+            prediction.answers.get_mut("q").unwrap().abstained = true;
+        }
+        assert_eq!(
+            heldout_groups(&boundary_cases, &boundary_predictions)[key].hard_target_coverage,
+            Some(0.8)
+        );
+        assert_eq!(
+            heldout_groups(&boundary_cases, &boundary_predictions)[key].pilot_passed,
+            Some(true)
+        );
+        boundary_predictions[15]
+            .answers
+            .get_mut("q")
+            .unwrap()
+            .abstained = true;
+        assert_eq!(
+            heldout_groups(&boundary_cases, &boundary_predictions)[key].pilot_passed,
+            Some(false)
+        );
+        for case in &mut boundary_cases {
+            case.targets.insert(
+                "q".into(),
+                BTreeMap::from([("no".into(), 0.5), ("yes".into(), 0.5)]),
+            );
+        }
+        let soft = heldout_groups(&boundary_cases, &boundary_predictions);
+        assert_eq!(soft[key].pilot_passed, None);
+        assert_eq!(soft[key].hard_target_coverage, None);
+    }
 
     fn authored_fit(artifact: &CalibrationArtifact) -> ConfidenceFit {
         let selection = tack_core::parse_json(&serde_json::json!({
@@ -1222,6 +1564,48 @@ mod tests {
         assert_eq!(admitted[0].questions.len(), 3);
         assert!(!admitted[0].prepared.questions[0].prompt.contains("cal-two"));
         assert!(admitted[1].prepared.questions[0].prompt.contains("cal-two"));
+        let mut test_cases = calibration_cases.clone();
+        test_cases[1] = case("test", Split::Test, calibration_cases[2].request.clone());
+        test_cases[2] = case("cal", Split::Calibration, cases[1].request.clone());
+        test_cases[4] = case("cal-two", Split::Calibration, cases[1].request.clone());
+        let admitted = local.admit_test(&test_cases).unwrap();
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].questions.len(), 3);
+        assert!(admitted[0].prepared.questions[0].prompt.contains("test"));
+        assert!(local
+            .admit_test(&test_cases[1..])
+            .unwrap_err()
+            .0
+            .contains("four dataset splits"));
+        let mut heldout_artifact = artifact.clone();
+        heldout_artifact
+            .temperatures
+            .get_mut("choice")
+            .unwrap()
+            .temperature = 1.0;
+        let heldout_fit = authored_fit(&heldout_artifact);
+        assert!(local
+            .score_test_fitted(&test_cases, &heldout_fit)
+            .unwrap_err()
+            .0
+            .contains("calibration binding mismatch"));
+        let mut later_test = case("test-two", Split::Test, test_cases[1].request.clone());
+        if let tack_core::Question::Choice { options, .. } =
+            later_test.request.questions.get_mut("choice").unwrap()
+        {
+            options[0].id = "unencoded-a".into();
+            options[1].id = "unencoded-b".into();
+        }
+        later_test.targets.insert(
+            "choice".into(),
+            BTreeMap::from([("unencoded-a".into(), 1.0), ("unencoded-b".into(), 0.0)]),
+        );
+        test_cases.push(later_test);
+        assert!(local
+            .score_test_fitted(&test_cases, &heldout_fit)
+            .unwrap_err()
+            .0
+            .contains("identical answer token sequences"));
         assert!(local
             .fit_calibration(&calibration_cases[1..])
             .unwrap_err()

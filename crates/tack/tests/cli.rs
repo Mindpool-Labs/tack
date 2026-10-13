@@ -348,6 +348,25 @@ fn fitted_decisions_reject_invalid_bundle_before_assets() {
 
 #[cfg(feature = "checkpoint")]
 #[test]
+fn heldout_scoring_rejects_bad_fit_before_dataset_and_assets() {
+    let fixture = Fixture::new();
+    let fit = fixture.0.join("fit.json");
+    std::fs::write(&fit, r#"{"format":"x","format":"y"}"#).unwrap();
+    for command in ["score-test-fitted", "score-test-fitted-trained"] {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_tack"));
+        process.args([command, "missing-root"]);
+        if command == "score-test-fitted" {
+            process.arg("smollm2-360m-instruct");
+        }
+        let output = process.arg("missing-dataset").arg(&fit).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("confidence fit"));
+    }
+}
+
+#[cfg(feature = "checkpoint")]
+#[test]
 fn calibration_fitting_validates_dataset_before_loading_model_assets() {
     let fixture = Fixture::new();
     let dataset = fixture.0.join("invalid.jsonl");
