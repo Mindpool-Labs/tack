@@ -8,6 +8,7 @@ mod decision;
 mod evaluation;
 mod json;
 mod thresholds;
+mod uncertainty;
 
 pub use calibration::{
     fit_temperature, temperature_probabilities, CalibrationExample, TemperatureFit,
@@ -33,6 +34,7 @@ pub use thresholds::{
     load_threshold_selection, select_confidence_thresholds, ModeThresholds, ThresholdGroup,
     ThresholdRequirements, ThresholdSelection,
 };
+pub use uncertainty::{family_uncertainty, FamilyCounts, FamilyUncertainty, ProbabilityInterval};
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]

@@ -400,9 +400,39 @@ set cannot pass. Exact threshold equality passes.
 
 Exit 0 means the point-estimate pilot gates pass; exit 2 returns complete valid
 results that fail those gates; exit 1 means invalid input or a failed run with no
-partial stdout. `quality_accepted` remains false and `uncertainty_evaluated` is
-false. Family counts are descriptive; statistical uncertainty remains to be
-implemented before final acceptance. No real final test data has been scored.
+partial stdout. `quality_accepted` remains false. No real final test data has been scored.
+
+Each group's `uncertainty` uses method `family-hoeffding-two-totals-v1`.
+It permits dependence within a family and assumes independent families, fixed
+family sizes and group membership, and a model and fit fixed independently of
+test outcomes. Grouping alone does not establish independence. The intervals
+describe expected hard-target coverage `E[S]/N` and the ratio of expected totals
+`E[C]/E[S]` when the expected selected count is positive. The accuracy interval
+does not describe `E[C/S]`. Here `N` counts hard targets, `S` counts selected hard
+targets, and `C` counts correctly selected hard targets. Soft targets are excluded.
+
+For hard-target family sizes `n_f`, the count radius is
+`sqrt(0.5 * sum(n_f^2) * ln(4/0.05))`. Hoeffding bounds and a union bound cover both
+expected totals with at least 95% probability under those assumptions, within one
+group. This is not a simultaneous guarantee across all source/mode groups. See
+[Hoeffding (1963), Theorem 2](https://doi.org/10.1080/01621459.1963.10500830).
+Clipped selected-count bounds give coverage bounds; correct-count and selected-count
+bounds give conservative ratio bounds. If the selected lower bound is zero,
+the ratio interval is `[0, 1]`. If no hard targets were selected, the ratio is
+unavailable, not zero accuracy. With no hard targets both intervals are null.
+Method and assumptions remain present in either case. A single family can give
+the full `[0, 1]` range even with perfect observed results.
+
+`effective_families = N^2 / sum(n_f^2)` describes the effect of unequal family
+sizes; it does not test independence. `uncertainty_evaluated: true` means the
+calculations ran, not that the assumptions or model quality were verified. The
+intervals do not change the point-estimate gates. Authored and public data cannot
+establish enterprise reliability. Tests cover unequal sizes, empty and unselected
+groups, count limits, ratio bounds, and an exact finite independent-family experiment.
+An authored native Smol check verified method and assumptions in all three output
+groups, full-width single-family bounds, the exact fit digest, unchanged pilot exit
+behavior, and false quality acceptance. Temporary fixtures were removed; real
+final test records were not used.
 
 An authored local Smol check exercised all three modes with a temporary four-split
 dataset. Constructed test targets produced both exit 0 and exit 2. The complete
