@@ -111,6 +111,7 @@ pub struct HeldoutGroup {
     pub hard_target_coverage: Option<f64>,
     pub selective_accuracy: Option<f64>,
     pub pilot_passed: Option<bool>,
+    pub uncertainty: tack_core::FamilyUncertainty,
 }
 
 #[derive(Debug, Serialize)]
@@ -133,9 +134,9 @@ pub struct HeldoutEvaluation {
 fn heldout_groups(
     cases: &[Case],
     predictions: &[tack_core::Prediction],
-) -> BTreeMap<String, HeldoutGroup> {
+) -> Result<BTreeMap<String, HeldoutGroup>, ValidationError> {
     let mut groups = BTreeMap::<String, HeldoutGroup>::new();
-    let mut families = BTreeMap::<String, BTreeSet<&str>>::new();
+    let mut families = BTreeMap::<String, BTreeMap<&str, tack_core::FamilyCounts>>::new();
     for (case, prediction) in cases.iter().zip(predictions) {
         for (id, question) in &case.request.questions {
             let kind = match case.source.kind {
@@ -152,6 +153,7 @@ fn heldout_groups(
                 hard_target_coverage: None,
                 selective_accuracy: None,
                 pilot_passed: None,
+                uncertainty: tack_core::family_uncertainty(&[])?,
             });
             let target = &case.targets[id];
             if !target.values().any(|p| *p == 1.0)
@@ -161,10 +163,20 @@ fn heldout_groups(
                 continue;
             }
             group.hard_targets += 1;
-            families.entry(key).or_default().insert(&case.family);
+            let family = families
+                .entry(key)
+                .or_default()
+                .entry(&case.family)
+                .or_insert(tack_core::FamilyCounts {
+                    hard_targets: 0,
+                    selected: 0,
+                    correct: 0,
+                });
+            family.hard_targets += 1;
             let answer = &prediction.answers[id];
             if !answer.abstained {
                 group.selected += 1;
+                family.selected += 1;
                 let labels = question.labels();
                 let mut top = labels[0];
                 for label in labels {
@@ -172,12 +184,19 @@ fn heldout_groups(
                         top = label;
                     }
                 }
-                group.correct += usize::from(target[top] == 1.0);
+                let correct = usize::from(target[top] == 1.0);
+                group.correct += correct;
+                family.correct += correct;
             }
         }
     }
     for (key, group) in &mut groups {
-        group.hard_target_families = families.get(key).map_or(0, BTreeSet::len);
+        let counts: Vec<_> = families
+            .get(key)
+            .map(|families| families.values().copied().collect())
+            .unwrap_or_default();
+        group.hard_target_families = counts.len();
+        group.uncertainty = tack_core::family_uncertainty(&counts)?;
         if group.hard_targets > 0 {
             let coverage = group.selected as f64 / group.hard_targets as f64;
             group.hard_target_coverage = Some(coverage);
@@ -191,7 +210,7 @@ fn heldout_groups(
             );
         }
     }
-    groups
+    Ok(groups)
 }
 
 fn decision_answers(
@@ -615,7 +634,7 @@ impl LocalTokenizer {
             })
             .collect::<Result<Vec<_>, ValidationError>>()?;
         let report = tack_core::evaluate(&selected, &predictions)?;
-        let groups = heldout_groups(&selected, &predictions);
+        let groups = heldout_groups(&selected, &predictions)?;
         let point_estimate_pilot_passed = groups.values().any(|group| group.hard_targets > 0)
             && groups
                 .values()
@@ -633,7 +652,7 @@ impl LocalTokenizer {
             minimum_selective_accuracy: 0.95,
             minimum_hard_target_coverage: 0.8,
             point_estimate_pilot_passed,
-            uncertainty_evaluated: false,
+            uncertainty_evaluated: true,
             groups,
             report,
             predictions,
@@ -1006,7 +1025,7 @@ mod tests {
             cases.push(case);
         }
         let report = tack_core::evaluate(&cases, &predictions).unwrap();
-        let groups = heldout_groups(&cases, &predictions);
+        let groups = heldout_groups(&cases, &predictions).unwrap();
         let public = &groups["test/public/public_fixture/yes_no"];
         assert_eq!(
             (
@@ -1021,6 +1040,7 @@ mod tests {
         assert_eq!(public.hard_target_coverage, Some(2.0 / 3.0));
         assert_eq!(public.selective_accuracy, Some(0.5));
         assert_eq!(public.pilot_passed, Some(false));
+        assert_eq!(public.uncertainty.effective_families, Some(1.8));
         assert_eq!(
             report.groups["test/public/public_fixture/yes_no"].coverage,
             0.75
@@ -1035,6 +1055,12 @@ mod tests {
             (5, 5, 5)
         );
         assert_eq!(synthetic.pilot_passed, Some(true));
+        assert_eq!(synthetic.uncertainty.effective_families, Some(5.0));
+        let serialized = serde_json::to_value(&groups).unwrap();
+        assert_eq!(
+            serialized["test/public/public_fixture/yes_no"]["uncertainty"]["method"],
+            "family-hoeffding-two-totals-v1"
+        );
         let mut boundary_cases = Vec::new();
         let mut boundary_predictions = Vec::new();
         for index in 0..20 {
@@ -1052,11 +1078,11 @@ mod tests {
         }
         let key = "test/synthetic/synthetic_fixture/yes_no";
         assert_eq!(
-            heldout_groups(&boundary_cases, &boundary_predictions)[key].selective_accuracy,
+            heldout_groups(&boundary_cases, &boundary_predictions).unwrap()[key].selective_accuracy,
             Some(0.95)
         );
         assert_eq!(
-            heldout_groups(&boundary_cases, &boundary_predictions)[key].pilot_passed,
+            heldout_groups(&boundary_cases, &boundary_predictions).unwrap()[key].pilot_passed,
             Some(true)
         );
         boundary_predictions[0]
@@ -1068,11 +1094,12 @@ mod tests {
             prediction.answers.get_mut("q").unwrap().abstained = true;
         }
         assert_eq!(
-            heldout_groups(&boundary_cases, &boundary_predictions)[key].hard_target_coverage,
+            heldout_groups(&boundary_cases, &boundary_predictions).unwrap()[key]
+                .hard_target_coverage,
             Some(0.8)
         );
         assert_eq!(
-            heldout_groups(&boundary_cases, &boundary_predictions)[key].pilot_passed,
+            heldout_groups(&boundary_cases, &boundary_predictions).unwrap()[key].pilot_passed,
             Some(true)
         );
         boundary_predictions[15]
@@ -1081,7 +1108,7 @@ mod tests {
             .unwrap()
             .abstained = true;
         assert_eq!(
-            heldout_groups(&boundary_cases, &boundary_predictions)[key].pilot_passed,
+            heldout_groups(&boundary_cases, &boundary_predictions).unwrap()[key].pilot_passed,
             Some(false)
         );
         for case in &mut boundary_cases {
@@ -1090,9 +1117,14 @@ mod tests {
                 BTreeMap::from([("no".into(), 0.5), ("yes".into(), 0.5)]),
             );
         }
-        let soft = heldout_groups(&boundary_cases, &boundary_predictions);
+        let soft = heldout_groups(&boundary_cases, &boundary_predictions).unwrap();
         assert_eq!(soft[key].pilot_passed, None);
         assert_eq!(soft[key].hard_target_coverage, None);
+        assert_eq!(
+            soft[key].uncertainty.unavailable_reason,
+            Some("no_hard_targets")
+        );
+        assert!(soft[key].uncertainty.ratio_of_expected_totals.is_none());
     }
 
     fn authored_fit(artifact: &CalibrationArtifact) -> ConfidenceFit {
