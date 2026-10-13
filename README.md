@@ -118,10 +118,14 @@ the new file. It preserves the original byte prefix, including record order and
 line endings, and adds a delimiter if the input lacks its final newline. Publishing
 refuses to replace an existing path. Temporary files are removed. Its stdout
 summary contains source and output digests, source attribution, added counts, and
-split counts. A temporary trial on the current dataset preserved all 3,130 records
-and produced byte-identical repeated outputs with 940 training, 779 development,
-783 calibration, and 784 test records. No permanent extended dataset has been
-created in this iteration. The active comparison uses the original dataset.
+split counts. The local extension is now available at the ignored path
+`data/cases-training-extension.jsonl`, with 940 training, 779 development,
+783 calibration, and 784 test records. Rust validation passed. All original
+3,130 records and their byte prefix are unchanged; only training records were
+added. Its SHA-256 is
+`443f16b200d080478cd210bc8303751eaa18baf128a2d6d5106ad407d7c7520d`,
+matching the prior byte-identical repeated trial. The active comparison uses the
+original dataset. No model was selected or trained by creating this extension.
 An independent content check read 30 examples and checked all 156 labels from
 their request content. No label defects were found for these rules. The 72 choice
 records still contain only 12 distinct requests, and numeric wording remains
