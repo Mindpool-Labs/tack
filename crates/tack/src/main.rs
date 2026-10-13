@@ -39,6 +39,17 @@ fn read_jsonl<T: serde::de::DeserializeOwned>(
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [command, export] if command == "verify-trained" => {
+            let local = tack_runtime::LocalTokenizer::load_trained(std::path::Path::new(export))?;
+            println!("{}", serde_json::to_string(local.trained_identity().ok_or("missing trained identity")?)?);
+        }
+        #[cfg(feature = "checkpoint")]
+        [command, export, dataset] if command == "score-development-trained" => {
+            let (cases, data_digest): (Vec<Case>, _) = read_jsonl(dataset)?;
+            validate_dataset(&cases)?;
+            let local = tack_runtime::LocalTokenizer::load_trained(std::path::Path::new(export))?;
+            print_development(&local, cases, data_digest)?;
+        }
         [command, export, request] if command == "prepare-trained" => {
             let mut text = String::new();
             File::open(request)?.take(131_073).read_to_string(&mut text)?;
@@ -100,31 +111,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (cases, data_digest): (Vec<Case>, _) = read_jsonl(dataset)?;
             validate_dataset(&cases)?;
             let local = tack_runtime::LocalTokenizer::load(std::path::Path::new(root), model)?;
-            let scores = local.score_development(&cases)?;
-            let selected: Vec<_> = cases.into_iter().filter(|case| case.split == tack_core::Split::Development).collect();
-            if scores.inputs.len() != selected.len() { return Err("scored case count differs from development selection".into()); }
-            let predictions: Vec<_> = selected.iter().zip(&scores.inputs).map(|(case, input)| Prediction {
-                case_id: case.id.clone(),
-                answers: input.questions.iter().map(|q| (q.question_id.clone(), Answer {
-                    probabilities: q.labels.iter().map(|label| (label.label_id.clone(), label.probability)).collect(),
-                    abstained: false,
-                })).collect(),
-            }).collect();
-            let mut report = evaluate(&selected, &predictions)?;
-            report.input_sha256 = Some(InputDigests { data: data_digest, predictions: None });
-            let first = &scores.inputs[0].prepared;
-            println!("{}", serde_json::to_string(&serde_json::json!({
-                "format": "tack-development-scoring-v1", "split": "development",
-                "model": first.model, "revision": first.revision,
-                "tokenizer_sha256": first.tokenizer_sha256, "template_sha256": first.template_sha256,
-                "input_format": first.format, "tokenizer_version": first.tokenizer_version,
-                "score_format": scores.format, "runtime": scores.runtime, "device": scores.device,
-                "precision": scores.precision, "weights_sha256": scores.weights_sha256,
-                "cpu_backend": scores.cpu_backend,
-                "calibrated": scores.calibrated, "prefix_cache_reused": scores.prefix_cache_reused,
-                "report": report, "predictions": predictions,
-                "uniform_report": evaluate(&selected, &uniform_predictions(&selected))?,
-            }))?);
+            print_development(&local, cases, data_digest)?;
         }
         #[cfg(feature = "checkpoint")]
         [command, root, model] if command == "check-checkpoint" => {
@@ -161,8 +148,71 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             report.input_sha256 = Some(InputDigests { data: data_digest, predictions: Some(prediction_digest) });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        _ => return Err("usage: tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET\nNo calibrated decision backend is installed.".into()),
+        _ => return Err("usage: tack verify-trained EXPORT | tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack score-development-trained EXPORT DATASET | tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET\nNo calibrated decision backend is installed.".into()),
     }
+    Ok(())
+}
+
+#[cfg(feature = "checkpoint")]
+fn print_development(
+    local: &tack_runtime::LocalTokenizer,
+    cases: Vec<Case>,
+    data_digest: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let scores = local.score_development(&cases)?;
+    let selected: Vec<_> = cases
+        .into_iter()
+        .filter(|case| case.split == tack_core::Split::Development)
+        .collect();
+    if scores.inputs.len() != selected.len() {
+        return Err("scored case count differs from development selection".into());
+    }
+    let predictions: Vec<_> = selected
+        .iter()
+        .zip(&scores.inputs)
+        .map(|(case, input)| Prediction {
+            case_id: case.id.clone(),
+            answers: input
+                .questions
+                .iter()
+                .map(|q| {
+                    (
+                        q.question_id.clone(),
+                        Answer {
+                            probabilities: q
+                                .labels
+                                .iter()
+                                .map(|label| (label.label_id.clone(), label.probability))
+                                .collect(),
+                            abstained: false,
+                        },
+                    )
+                })
+                .collect(),
+        })
+        .collect();
+    let mut report = evaluate(&selected, &predictions)?;
+    report.input_sha256 = Some(InputDigests {
+        data: data_digest,
+        predictions: None,
+    });
+    let first = &scores.inputs[0].prepared;
+    let mut output = serde_json::json!({
+        "format": "tack-development-scoring-v1", "split": "development",
+        "model": first.model, "revision": first.revision,
+        "tokenizer_sha256": first.tokenizer_sha256, "template_sha256": first.template_sha256,
+        "input_format": first.format, "tokenizer_version": first.tokenizer_version,
+        "score_format": scores.format, "runtime": scores.runtime, "device": scores.device,
+        "precision": scores.precision, "weights_sha256": scores.weights_sha256,
+        "cpu_backend": scores.cpu_backend,
+        "calibrated": scores.calibrated, "prefix_cache_reused": scores.prefix_cache_reused,
+        "report": report, "predictions": predictions,
+        "uniform_report": evaluate(&selected, &uniform_predictions(&selected))?,
+    });
+    if let Some(trained) = &first.trained {
+        output["trained"] = serde_json::to_value(trained)?;
+    }
+    println!("{}", serde_json::to_string(&output)?);
     Ok(())
 }
 

@@ -156,6 +156,10 @@ fn checked_file(folder: &Path, name: &str, pin: &FilePin) -> Result<Vec<u8>, Val
 }
 
 impl LocalTokenizer {
+    pub fn trained_identity(&self) -> Option<&TrainedIdentity> {
+        self.trained.as_ref()
+    }
+
     pub fn directory(&self) -> &Path {
         &self.folder
     }

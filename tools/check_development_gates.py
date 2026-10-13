@@ -86,14 +86,35 @@ def write_jsonl(path, records):
                             for record in records), encoding='utf-8')
 
 
-def check(binary, data, scored, manifest):
+def check_identity(binary, scored, manifest, trained_export):
+    require(scored['model'] in manifest['models'], 'unreviewed model')
+    pin = manifest['models'][scored['model']]
+    if 'trained' not in scored:
+        require(trained_export is None, 'base scoring cannot be bound to a trained export')
+        require(scored['weights_sha256'] == pin['files']['model.safetensors']['sha256'],
+                'weights_sha256 differs from the pinned scoring contract')
+        return None
+    require(trained_export is not None and isinstance(scored['trained'], dict),
+            'trained scoring requires an explicit verified export')
+    verified = rust(binary, 'verify-trained', trained_export)
+    require(json.dumps(scored['trained'], sort_keys=True, allow_nan=False) ==
+            json.dumps(verified, sort_keys=True, allow_nan=False), 'trained identity differs from verified export')
+    require(verified['base_model'] == scored['model'] and verified['base_revision'] == pin['revision'] and
+            verified['base_weights_sha256'] == pin['files']['model.safetensors']['sha256'],
+            'trained base identity differs from pinned candidate')
+    require(verified['quality_accepted'] is False, 'trained pilot cannot claim accepted quality')
+    require(scored['weights_sha256'] == verified['weights_sha256'], 'trained scoring weights differ from export')
+    return verified
+
+
+def check(binary, data, scored, manifest, trained_export=None):
     require(isinstance(scored, dict), 'scoring output must be an object')
     require(isinstance(scored['report'], dict) and isinstance(scored['uniform_report'], dict), 'reports must be objects')
     require(isinstance(scored['predictions'], list), 'predictions must be an array')
     require(scored['format'] == 'tack-development-scoring-v1' and scored['split'] == 'development', 'scoring format differs')
-    require(scored['model'] in manifest['models'], 'unreviewed model')
+    trained = check_identity(binary, scored, manifest, trained_export)
     pin = manifest['models'][scored['model']]
-    for field, expected in [('revision', pin['revision']), ('weights_sha256', pin['files']['model.safetensors']['sha256']),
+    for field, expected in [('revision', pin['revision']),
                             ('tokenizer_sha256', pin['files']['tokenizer.json']['sha256']),
                             ('template_sha256', pin['files']['tokenizer_config.json']['sha256']),
                             ('input_format', 'tack-single-question-json-label-v1'), ('tokenizer_version', '0.23.2'),
@@ -126,24 +147,28 @@ def check(binary, data, scored, manifest):
         require(same_report(recomputed, scored['report']), 'reported metrics or record digests differ from Rust evaluation')
         require(same_report(uniform, scored['uniform_report']), 'reported uniform baseline differs from Rust evaluation')
         result = assess(recomputed, uniform)
-        return {'format': 'tack-development-gates-v1', 'model': scored['model'], 'revision': pin['revision'],
+        result = {'format': 'tack-development-gates-v1', 'model': scored['model'], 'revision': pin['revision'],
                 'cpu_backend': scored['cpu_backend'], 'calibrated': False, 'data_sha256': digest,
                 'digests': recomputed['digests'], 'development_cases': len(cases),
                 'development_sources': dict(Counter(case['source']['kind'] for case in cases)),
                 'groups': recomputed['groups'], 'diagnostics': recomputed['diagnostics'], **result}
+        if trained is not None:
+            result['trained'] = trained
+        return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path, help='current Rust evaluator with exact JSON float round trips')
     parser.add_argument('dataset', type=Path)
+    parser.add_argument('--trained-export', type=Path, help='verify and bind a local pilot export; required for trained scoring')
     args = parser.parse_args()
     try:
         with args.dataset.open('rb') as source:
             data = source.read(MAX_BYTES + 1)
         scored_bytes = sys.stdin.buffer.read(MAX_BYTES + 1)
         require(len(data) <= MAX_BYTES and len(scored_bytes) <= MAX_BYTES, 'input exceeds 128 MiB')
-        result = check(args.binary, data, parse_json(scored_bytes), model_assets.load_manifest())
+        result = check(args.binary, data, parse_json(scored_bytes), model_assets.load_manifest(), args.trained_export)
         print(json.dumps(result, sort_keys=True, allow_nan=False))
         return 0 if result['pilot_gates_pass'] else 2
     except (ValueError, KeyError, TypeError, OSError, RecursionError, subprocess.SubprocessError) as error:

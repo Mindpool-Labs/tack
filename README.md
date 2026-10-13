@@ -399,6 +399,24 @@ trained-weight, training-manifest, dataset, training-record, and training-tool
 hashes. The existing `model` and `revision` fields describe the base architecture
 and upstream revision. Base-model outputs omit the `trained` field. Trained
 forward and decision outputs retain this identity in their prepared inputs.
+`verify-trained EXPORT` checks the pilot files and returns their trained identity
+without loading model tensors. With the checkpoint feature,
+`score-development-trained EXPORT DATASET` uses the same development-only admission
+and scoring path as the base candidates. It returns trained lineage alongside the
+raw data and prediction digests. The gate checker requires the export explicitly:
+
+```sh
+target/debug/tack score-development-trained data/training/smollm2-pilot data/cases-development.jsonl | \
+  .venv/bin/python tools/check_development_gates.py target/debug/tack data/cases-development.jsonl \
+    --trained-export data/training/smollm2-pilot
+```
+
+The checker uses Rust to verify the export bytes, requires an exact match with the
+reported trained identity and weight hash, and recomputes all development metrics.
+It keeps the same pilot quality gates and returns the verified lineage. These checks
+bind the supplied evidence to files; they do not attest how predictions were made.
+No trained candidate has yet passed this complete inference and gate path.
+
 Exports that claim fitted calibration or accepted quality are not supported by
 this pilot format. Actual trained-candidate tensor loading and Python/Rust
 prediction parity remain to be checked before candidate acceptance.
@@ -408,7 +426,12 @@ the end token receive gradients, prompt-only predictions do not, training loss
 falls, weights change, and safetensors export reloads with identical logits. This
 is a mechanical training check, not evidence about either full candidate. No
 candidate has been trained by this runner and no permanent trained export has been
-created. Run its optional gradient tests with the pinned environment:
+created. A complete token check prepared all 940 training questions in a temporary
+extended dataset for both candidates. Qwen used at most 1,214 prompt tokens and
+17 answer tokens; Smol used at most 1,476 prompt tokens and 20 answer tokens.
+Both passed the Rust/Python token and context checks. The source dataset remained
+unchanged. This job used no reserved-split preparation or model fitting.
+Run the optional gradient tests with the pinned environment:
 
 ```sh
 TACK_TRAINING_TESTS=1 .venv/bin/python -m unittest discover -s tools/tests -p test_train_local.py -v

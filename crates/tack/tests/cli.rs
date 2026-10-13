@@ -253,3 +253,38 @@ fn trained_decision_rejects_invalid_controls_before_loading_export() {
     assert!(result.stdout.is_empty());
     assert!(String::from_utf8_lossy(&result.stderr).contains("confidence thresholds"));
 }
+
+#[test]
+fn verify_trained_rejects_incomplete_and_duplicate_metadata_without_output() {
+    let fixture = Fixture::new();
+    for marker in [None, Some(r#"{"format":"x","format":"y"}"#)] {
+        if let Some(text) = marker {
+            std::fs::write(fixture.0.join("training.json"), text).unwrap();
+        }
+        let result = Command::new(env!("CARGO_BIN_EXE_tack"))
+            .arg("verify-trained")
+            .arg(&fixture.0)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("completion marker") || error.contains("metadata JSON"));
+    }
+}
+
+#[cfg(feature = "checkpoint")]
+#[test]
+fn trained_development_rejects_invalid_dataset_before_loading_export() {
+    let fixture = Fixture::new();
+    let dataset = fixture.0.join("invalid.jsonl");
+    std::fs::write(&dataset, "{\"id\":\"x\",\"id\":\"y\"}\n").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_tack"))
+        .args(["score-development-trained", "missing-export"])
+        .arg(&dataset)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("invalid JSON record"));
+}
