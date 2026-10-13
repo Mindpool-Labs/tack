@@ -328,6 +328,20 @@ controls. Both outputs bound the same model and calibration artifact, reported
 removed. These checks used no real calibration or final test records and do not
 show that a candidate meets the pilot requirements.
 
+`load_threshold_selection(json, calibration, expected_model)` reads a saved
+selection of at most 1 MiB. It rejects duplicate keys and unknown fields, checks
+the model and typed calibration digest, and requires all three modes. Source
+groups must be unique and nonempty. Counts must match calibration observations;
+family counts, selected/correct counts, ratios, requirements, failure reasons,
+and feasibility markers must agree. These checks validate saved claims. They
+do not prove inference execution, the best possible thresholds, or held-out quality.
+
+`ThresholdSelection::effective_controls(mode, caller, calibration, expected_model)`
+checks the selection again and rejects an infeasible result. It uses the greater
+of each fitted and caller threshold, so a caller cannot weaken fitted controls.
+Round-trip and changed-metadata tests cover this library path. Loading the
+combined fit bundle and applying it in offline inference remain to be connected.
+
 ## Split roles and diagnostic pairs
 
 The draft Rust library also has `decide(question, answer, controls)` for supplied
