@@ -79,7 +79,7 @@ def validate(binary, path):
     return json.loads(result.stdout)
 
 
-def extend(binary, data):
+def append_training_cases(binary, data, make_added, format_name, *, max_training_questions=None):
     if len(data) > admission.MAX_DATA_BYTES:
         raise ValueError('input exceeds 128 MiB')
     with tempfile.TemporaryDirectory(prefix='tack-training-extension-check-') as temporary:
@@ -89,7 +89,14 @@ def extend(binary, data):
         if set(original['splits']) != {'train', 'development', 'calibration', 'test'}:
             raise ValueError('input must contain all four splits')
         existing = admission.parse_records(data)
-        added = training_cases()
+        added = make_added(existing)
+        if not added:
+            raise ValueError('no new training cases')
+        training_question_count = sum(
+            len(case['request']['questions']) for case in existing if case['split'] == 'train') + sum(
+            len(case['request']['questions']) for case in added)
+        if max_training_questions is not None and training_question_count > max_training_questions:
+            raise ValueError('training question count exceeds 2000')
         tail = ''.join(json.dumps(case, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n'
                        for case in added).encode()
         combined = data + (b'' if data.endswith(b'\n') else b'\n') + tail
@@ -103,10 +110,15 @@ def extend(binary, data):
             raise ValueError('extension changed existing records or added a non-training record')
         if any(summary['splits'][split] != original['splits'][split] for split in ('development', 'calibration', 'test')):
             raise ValueError('reserved split counts changed')
-        return combined, {'format': 'tack-training-extension-v1', 'input_sha256': hashlib.sha256(data).hexdigest(),
+        return combined, {'format': format_name, 'input_sha256': hashlib.sha256(data).hexdigest(),
                           'sha256': hashlib.sha256(combined).hexdigest(), 'added_training_cases': len(added),
                           'added_modes': dict(Counter(case['request']['questions']['decision']['type'] for case in added)),
                           'splits': summary['splits'], 'source': added[0]['source']}
+
+
+def extend(binary, data):
+    return append_training_cases(binary, data, lambda _existing: training_cases(),
+                                 'tack-training-extension-v1')
 
 
 def publish(path, data):
