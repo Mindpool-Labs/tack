@@ -69,8 +69,9 @@ def train_loop(model, examples, steps, learning_rate, seed):
         for answer in example['answers']:
             ids = example['prompt_ids'] + answer['ids']
             tokens = torch.tensor([ids], dtype=torch.long, device=device)
-            logits = model(input_ids=tokens, use_cache=False).logits
-            loss = sequence_nll(logits, len(example['prompt_ids']), answer['ids']) * answer['weight']
+            logits = model(input_ids=tokens, use_cache=False,
+                           logits_to_keep=len(answer['ids']) + 1).logits
+            loss = sequence_nll(logits, 1, answer['ids']) * answer['weight']
             require(bool(torch.isfinite(loss)), 'nonfinite training loss')
             loss.backward()
             question_loss += float(loss.detach())
