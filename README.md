@@ -5,18 +5,18 @@ It will accept state, caller-defined questions, and criteria, then return choice
 ordered scores, and yes/no probabilities. Bowline will be an optional integration
 and will retain its policy, placement, and execution authority checks.
 
-**Current status: evaluation and runtime parity foundation. Draft offline model
-decisions and diagnostic scoring are available. A local Qwen pilot checkpoint has
-completed training and Python/Rust parity. Its first full trained-development trial
-failed all four yes/no gates. A second three-epoch trial completed and passed parity,
-but failed three of four gates on all 48 development yes/no questions.
-Optional Rust Metal inference now passes its authored parity fixtures and a trained
-Qwen parity check. CPU remains the default. Python training now supports explicit
-Apple MPS selection. Tiny GPU worker tests and a full-model runner export check pass,
-including CPU reload and Python/Rust/Metal parity. There is no accepted model,
-fitted calibration, production decision API
-or Bowline adapter yet. A draft loopback HTTP server is available.** The request and
-prediction formats are draft internal contracts. Packages are not published.
+**Current status: offline runtime and local model trials.** Rust decisions, diagnostic
+scoring, calibration tools, confidence controls, and a draft loopback server are
+available. CPU is the default; Apple Metal inference and Python MPS training are
+explicit options. A four-epoch Qwen GPU trial passed Python/Rust/Metal parity and
+all existing development gates. It answered 451 of 611 public cases correctly
+(73.8%) and all 168 synthetic cases correctly. The public result cannot support the
+95% selective-accuracy and 80% coverage goals on development data, even with ideal
+error rejection. The model is not selected for calibration or final-test scoring.
+A new public training extension is available for the next trial. There is no
+accepted model, real calibration fit, production decision API, or Bowline adapter.
+The request and prediction formats remain draft internal contracts. Packages are
+not published.
 
 ## Development direction
 
@@ -140,6 +140,30 @@ records still contain only 12 distinct requests, and numeric wording remains
 regular. Content correctness supports limited training use; it does not establish
 training benefit or enterprise quality. Input limits, timeouts, missing splits,
 duplicate extension, and overwrite refusal have focused tests.
+
+### Additional public training records
+
+The public extension adds at most eight more BANKING77 training cases per category,
+with a maximum of 616 additions and 2,000 total training questions. It verifies all
+pinned source hashes, including the licence. It reads training labels only from
+`train.csv`. Official test text is normalized and hashed solely to exclude duplicate
+identities; test labels do not affect selection. Existing case IDs and families
+are also excluded. The original hash-based training assignment remains in use.
+Conflicting training labels fail instead of being guessed.
+
+```sh
+.venv/bin/python tools/build_public_training_extension.py target/debug/tack \
+  data/cases-training-extension.jsonl --banking77-dir data/sources/banking77 \
+  --output data/cases-training-public-extension.jsonl
+```
+
+The tool preserves the existing byte prefix, record order, and held-out records.
+It validates the complete result with Rust and refuses repeat extension or output
+overwrite. The local output contains 616 added choice cases, eight per category:
+1,556 training, 779 development, 783 calibration, and 784 test records. Its SHA-256
+is `ff86ddc87c6c41a0b6740531b48b9732eb322abe7d506139afbecec8466701cf`.
+Rust validation and a byte-identical repeated build passed. This is licensed public
+training data, not new held-out evidence. It has not yet been used for training.
 
 ## Evaluate supplied predictions
 
@@ -741,11 +765,11 @@ were incorrect. These small samples do not give the top-label count across all 4
 development yes/no questions. No model is accepted. Calibration and final test data
 remain reserved.
 
-A second trial is running with the same 940 training questions, three epochs
-(2,820 steps), seed 17, learning rate 0.00001, and a six-hour CPU limit. Its ignored
-export path is `data/training/qwen3-pilot-v2-three-epochs`. Results are pending.
-Preparation validates every training question before worker loading. Calibration
-and final test data remain reserved. No paid job is authorized.
+The second trial completed with the same 940 training questions, three epochs
+(2,820 steps), seed 17, and learning rate 0.00001. Its ignored export path is
+`data/training/qwen3-pilot-v2-three-epochs`. It passed parity but failed three of four
+checks on all 48 development yes/no questions, as detailed below. Calibration and
+final test data remain reserved. No paid job is authorized.
 
 SmolLM2 is the smaller memory candidate; Qwen3 is the larger comparison candidate.
 Parameter count alone does not show speed or decision quality.
@@ -1304,6 +1328,30 @@ export and parity checks pass. Real calibration and confidence fitting,
 product-performance measurements,
 Linux CPU and NVIDIA checks, runtime packaging, and final worktree and local-branch
 cleanup remain.
+
+### Four-epoch GPU development result
+
+The third trial completed 3,760 steps on the same 940 training questions with MPS
+in f32, seed 17, and learning rate 0.00001. Its ignored export path is
+`data/training/qwen3-pilot-v3-mps-four-epochs`. The export passed native verification,
+CPU tensor reload, and Python/Rust CPU/Metal parity. The trained weight SHA-256 is
+`f4da1419fe1b6e49c71c138a8efb096cb88359eb8ad432810bff79fd6518cb00`.
+
+The full 779-case development run on Metal passed the existing gates. All synthetic
+choices, scores, and yes/no answers were correct. All changed-criteria pairs were
+correct, and option-order top labels agreed in every pair. Public accuracy was
+451/611 (73.8%), Brier score was 0.47435241404289213, and log loss was
+2.9636782610656063. Public Brier score and log loss beat uniform probabilities.
+The result binds the unchanged development dataset and verified export. The raw
+scoring-output SHA-256 is
+`c4953247c3e2d6200480f9161ea344daef784bc1aa48d8be93b56800e85d0ab4`.
+
+Passing these gates does not establish confidence quality. On 611 hard targets,
+80% coverage requires at least 489 selected cases. At 95% selective accuracy, at
+least 465 of those must be correct. Only 451 development answers were correct, so
+even ideal error rejection cannot meet both goals. This candidate remains
+unselected. The next trial will use the bounded public training extension before
+calibration or final-test scoring. No model-quality or product-speed claim is made.
 
 ## Release boundary
 
