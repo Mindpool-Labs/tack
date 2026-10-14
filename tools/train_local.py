@@ -17,6 +17,7 @@ from check_forward_parity import VERSIONS
 import model_assets
 
 require = model_assets.require
+MAX_TRAINING_QUESTIONS = 2500
 
 
 def select_device(name):
@@ -118,7 +119,8 @@ def prepare_examples(binary, directory, key, pin, cases, tokenizer, config, temp
                     answers.append({'ids': tokenizer.encode(text, add_special_tokens=False).ids + [end], 'weight': weight})
             require(bool(answers), 'question has no positive target')
             examples.append({'case_id': case['id'], 'question_id': question_id, 'prompt_ids': prompt_ids, 'answers': answers})
-            require(len(examples) <= 2_000, 'pilot training supports at most 2000 questions')
+            require(len(examples) <= MAX_TRAINING_QUESTIONS,
+                    f'pilot training supports at most {MAX_TRAINING_QUESTIONS} questions')
     return examples
 
 

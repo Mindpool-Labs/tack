@@ -1,4 +1,4 @@
-//! Calibration-only, source-separated confidence threshold selection.
+//! Source-separated calibration threshold selection and development diagnostics.
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -74,6 +74,129 @@ pub struct ThresholdSelection {
     pub search: String,
     pub feasible: bool,
     pub modes: BTreeMap<String, ModeThresholds>,
+}
+
+/// Development-only support diagnostic. Controls are search results, not a fitted
+/// calibration artifact or evidence of accepted quality.
+#[derive(Debug, Serialize)]
+pub struct DevelopmentConfidenceSupport {
+    pub format: &'static str,
+    pub split: Split,
+    pub calibrated: bool,
+    pub quality_accepted: bool,
+    pub requirements: ThresholdRequirements,
+    pub search: &'static str,
+    pub feasible: bool,
+    pub modes: BTreeMap<String, ModeThresholds>,
+    pub digests: crate::EvaluationDigests,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_sha256: Option<crate::InputDigests>,
+}
+
+/// Check whether supplied development probabilities can support the requested
+/// accuracy and coverage for every hard-target source group within each mode.
+/// No temperature is fitted. Calibration and final-test records are rejected.
+pub fn development_confidence_support(
+    cases: &[Case],
+    predictions: &[crate::Prediction],
+    requirements: &ThresholdRequirements,
+) -> Result<DevelopmentConfidenceSupport, ValidationError> {
+    requirements.validate()?;
+    require(!cases.is_empty(), "development confidence needs cases")?;
+    require(
+        cases.iter().all(|case| case.split == Split::Development),
+        "confidence support accepts development cases only",
+    )?;
+    // Native evaluation checks every case, target, answer, label and probability,
+    // and provides the exact typed record/prediction digests.
+    let evaluation = crate::evaluate(cases, predictions)?;
+    let by_id: BTreeMap<_, _> = predictions
+        .iter()
+        .map(|p| (p.case_id.as_str(), p))
+        .collect();
+    let mut modes: BTreeMap<String, BTreeMap<(String, String), Group>> = BTreeMap::new();
+    for case in cases {
+        let prediction = by_id[case.id.as_str()];
+        for (id, question) in &case.request.questions {
+            let source = match case.source.kind {
+                SourceKind::Public => "public",
+                SourceKind::Synthetic => "synthetic",
+            };
+            let group = modes
+                .entry(question.kind().into())
+                .or_default()
+                .entry((source.into(), case.source.dataset.clone()))
+                .or_insert_with(|| Group {
+                    result: ThresholdGroup {
+                        source_kind: case.source.kind,
+                        dataset: case.source.dataset.clone(),
+                        hard_targets: 0,
+                        soft_targets: 0,
+                        hard_target_families: 0,
+                        selected: None,
+                        correct: None,
+                        coverage: None,
+                        selective_accuracy: None,
+                    },
+                    families: BTreeSet::new(),
+                    observations: Vec::new(),
+                });
+            let target = &case.targets[id];
+            let gold = target
+                .iter()
+                .find(|(_, p)| **p == 1.0)
+                .map(|(label, _)| label);
+            let Some(gold) =
+                gold.filter(|gold| target.iter().all(|(label, p)| label == *gold || *p == 0.0))
+            else {
+                group.result.soft_targets += 1;
+                continue;
+            };
+            group.result.hard_targets += 1;
+            group.families.insert(case.family.clone());
+            let decision = decide(
+                question,
+                &prediction.answers[id],
+                &ConfidenceControls::default(),
+            )?;
+            let (selected, correct) = match decision.status {
+                DecisionStatus::Selected { label } => (true, label == *gold),
+                DecisionStatus::Uncertain { .. } => (false, false),
+            };
+            group.observations.push(Observation {
+                probability: decision.top_probability,
+                margin: decision.margin,
+                selected,
+                correct,
+            });
+        }
+    }
+    let mut remaining_cells = MAX_CELLS;
+    let modes = modes
+        .into_iter()
+        .map(|(mode, groups)| {
+            Ok((
+                mode,
+                select_mode(
+                    groups.into_values().collect(),
+                    requirements,
+                    &mut remaining_cells,
+                )?,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>, ValidationError>>()?;
+    Ok(DevelopmentConfidenceSupport {
+        format: "tack-development-confidence-support-v1",
+        split: Split::Development,
+        calibrated: false,
+        quality_accepted: false,
+        requirements: requirements.clone(),
+        search: "observed-probability-margin-v1",
+        feasible: modes.values().all(|mode| mode.controls.is_some()),
+        modes,
+        digests: evaluation.digests,
+        input_sha256: None,
+    })
 }
 
 struct Observation {
