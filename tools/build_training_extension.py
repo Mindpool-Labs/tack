@@ -96,7 +96,7 @@ def append_training_cases(binary, data, make_added, format_name, *, max_training
             len(case['request']['questions']) for case in existing if case['split'] == 'train') + sum(
             len(case['request']['questions']) for case in added)
         if max_training_questions is not None and training_question_count > max_training_questions:
-            raise ValueError('training question count exceeds 2000')
+            raise ValueError(f'training question count exceeds {max_training_questions}')
         tail = ''.join(json.dumps(case, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n'
                        for case in added).encode()
         combined = data + (b'' if data.endswith(b'\n') else b'\n') + tail

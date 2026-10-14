@@ -194,6 +194,55 @@ class RustGateIntegrationTests(unittest.TestCase):
         self.assertEqual(result['development_sources'], {'synthetic': 7, 'public': 1})
         self.assertEqual(result['digests'], self.scored['report']['digests'])
 
+    def test_optional_confidence_support_binds_development_and_all_modes(self):
+        result = gates.check(self.binary, self.data, self.scored, self.manifest,
+                             require_confidence_support=True)
+        support = result['confidence_support']
+        self.assertTrue(result['pilot_gates_pass'])
+        self.assertTrue(support['feasible'])
+        self.assertEqual(support['split'], 'development')
+        self.assertFalse(support['calibrated'])
+        self.assertFalse(support['quality_accepted'])
+        self.assertEqual(set(support['modes']), {'choice', 'score', 'yes_no'})
+        self.assertEqual(support['digests'], result['digests'])
+        self.assertEqual(support['requirements'], {'minimum_selective_accuracy': 0.95, 'minimum_coverage': 0.8})
+        command = [sys.executable, str(Path(gates.__file__)), str(self.binary.resolve()),
+                   str(self.source), '--require-confidence-support']
+        checked = subprocess.run(command, input=json.dumps(self.scored), capture_output=True, text=True, timeout=30)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_confidence_gate_rejects_high_confidence_errors_that_pass_old_gates(self):
+        cases = gates.admission.parse_records(self.data)
+        public = next(case for case in cases if case['id'] == 'public')
+        predictions = copy.deepcopy(self.scored['predictions'])
+        predictions[-1]['answers']['q']['probabilities'] = {'a': 0.99, 'b': 0.01}
+        for index in range(1, 10):
+            case = copy.deepcopy(public)
+            case['id'] = case['family'] = case['request']['state'] = f'public-{index}'
+            cases.append(case)
+            predictions.append({'case_id': case['id'], 'answers': {'q': {
+                'probabilities': {'a': 0.01 if index == 9 else 0.99, 'b': 0.99 if index == 9 else 0.01},
+                'abstained': False}}})
+        directory = Path(self.temporary.name)
+        source, selected, predicted = [directory / name for name in ('expanded.jsonl', 'expanded-dev.jsonl', 'expanded-pred.jsonl')]
+        gates.write_jsonl(source, cases)
+        gates.write_jsonl(selected, [case for case in cases if case['split'] == 'development'])
+        gates.write_jsonl(predicted, predictions)
+        data = source.read_bytes()
+        scored = copy.deepcopy(self.scored)
+        scored['predictions'] = predictions
+        scored['report'] = gates.rust(self.binary, 'evaluate', selected, predicted)
+        scored['report']['input_sha256'] = {'data': hashlib.sha256(data).hexdigest(), 'predictions': None}
+        scored['uniform_report'] = gates.rust(self.binary, 'uniform', selected)['report']
+        self.assertTrue(gates.check(self.binary, data, scored, self.manifest)['pilot_gates_pass'])
+        result = gates.check(self.binary, data, scored, self.manifest, require_confidence_support=True)
+        self.assertFalse(result['pilot_gates_pass'])
+        self.assertFalse(result['confidence_support']['feasible'])
+        command = [sys.executable, str(Path(gates.__file__)), str(self.binary.resolve()),
+                   str(source), '--require-confidence-support']
+        checked = subprocess.run(command, input=json.dumps(scored), capture_output=True, text=True, timeout=30)
+        self.assertEqual(checked.returncode, 2, checked.stderr)
+
     def test_metal_metadata_is_schema_admitted_without_claiming_gpu_execution(self):
         scored = copy.deepcopy(self.scored)
         scored['device'] = 'metal'

@@ -431,3 +431,44 @@ fn confidence_fitting_admits_requirements_before_data_and_assets() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("invalid JSON record"));
     }
 }
+
+#[test]
+fn development_confidence_cli_distinguishes_support_failure_and_invalid_input() {
+    let fixture = Fixture::new();
+    let dataset = fixture.dataset();
+    let mut case: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&dataset).unwrap()).unwrap();
+    case["split"] = serde_json::json!("development");
+    std::fs::write(&dataset, format!("{case}\n")).unwrap();
+    let predictions = fixture.0.join("predictions.jsonl");
+    let mut prediction = serde_json::json!({"case_id":"one", "answers":{"decision": {
+        "probabilities":{"no":0.1,"yes":0.9},"abstained":false}}});
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_tack"))
+            .arg("confidence-support-development")
+            .arg(&dataset)
+            .arg(&predictions)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&predictions, format!("{prediction}\n")).unwrap();
+    let output = run();
+    assert_eq!(output.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["feasible"], true);
+    assert_eq!(report["quality_accepted"], false);
+    assert!(report["input_sha256"]["predictions"].is_string());
+    prediction["answers"]["decision"]["probabilities"] = serde_json::json!({"no":0.5,"yes":0.5});
+    std::fs::write(&predictions, format!("{prediction}\n")).unwrap();
+    let output = run();
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["feasible"], false);
+    for split in ["train", "calibration", "test"] {
+        case["split"] = serde_json::json!(split);
+        std::fs::write(&dataset, format!("{case}\n")).unwrap();
+        let output = run();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+    }
+}

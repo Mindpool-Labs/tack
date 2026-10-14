@@ -25,7 +25,7 @@ class PublicTrainingFixture:
         self.categories = ['alpha_intent', 'beta_intent']
         self.train_rows = [
             {'text': f'Banking training example {category} number {index}', 'category': category}
-            for category in self.categories for index in range(80)
+            for category in self.categories for index in range(160)
         ]
         eligible = next(row for row in self.train_rows
                         if build_dataset.training_split(build_dataset.digest(build_dataset.normalize(row['text']))) == 'train')
@@ -58,7 +58,7 @@ class PublicTrainingContentTests(PublicTrainingFixture, unittest.TestCase):
     def test_train_only_selection_is_deterministic_capped_and_provenanced(self):
         cases = self._cases()
         self.assertEqual(cases, self._cases())
-        self.assertLessEqual(len(cases), 16)
+        self.assertLessEqual(len(cases), 40)
         self.assertEqual({case['split'] for case in cases}, {'train'})
         self.assertEqual({case['source']['dataset'] for case in cases}, {'banking77'})
         self.assertEqual({case['source']['revision'] for case in cases}, {'pinned-test-revision'})
@@ -72,8 +72,13 @@ class PublicTrainingContentTests(PublicTrainingFixture, unittest.TestCase):
             self.assertEqual(question['type'], 'choice')
             self.assertEqual([item['id'] for item in question['options']], self.categories)
             counts[max(case['targets']['decision'], key=case['targets']['decision'].get)] += 1
-        self.assertTrue(all(count <= 8 for count in counts.values()))
-        self.assertTrue(all(count == 8 for count in counts.values()))
+        self.assertTrue(all(count <= 20 for count in counts.values()))
+        self.assertTrue(all(count == 20 for count in counts.values()))
+
+    def test_builder_declares_2500_question_capacity_and_1540_addition_cap(self):
+        self.assertEqual(public_extension.PER_CATEGORY_LIMIT, 20)
+        self.assertEqual(public_extension.MAX_ADDITIONS, 1540)
+        self.assertEqual(public_extension.MAX_ADDITIONS, 77 * public_extension.PER_CATEGORY_LIMIT)
 
     def test_existing_id_alone_excludes_selected_candidate(self):
         candidate = self._cases()[0]
@@ -145,7 +150,7 @@ class PublicTrainingContentTests(PublicTrainingFixture, unittest.TestCase):
 
     def test_total_training_question_limit_is_enforced(self):
         questions = {f'q-{index}': {'type': 'yes_no', 'instructions': 'question'}
-                     for index in range(2000)}
+                     for index in range(2500)}
         case = {
             'id': 'existing', 'family': 'existing', 'split': 'train',
             'request': {'questions': questions},
@@ -154,7 +159,7 @@ class PublicTrainingContentTests(PublicTrainingFixture, unittest.TestCase):
         with patch.object(extension, 'validate', return_value={
             'splits': {'train': 1, 'development': 1, 'calibration': 1, 'test': 1},
         }):
-            with self.assertRaisesRegex(ValueError, 'training question count exceeds 2000'):
+            with self.assertRaisesRegex(ValueError, 'training question count exceeds 2500'):
                 with patch.object(public_extension, 'SOURCE', self.source):
                     public_extension.extend(Path('unused'), data, self.root)
 
@@ -220,7 +225,7 @@ class PublicTrainingExtensionIntegrationTests(PublicTrainingFixture, unittest.Te
             self.assertTrue(all(case['split'] == 'train' for case in added))
             self.assertLessEqual(len(added), public_extension.MAX_ADDITIONS)
             self.assertLessEqual(sum(len(case['request']['questions']) for case in records
-                                     if case['split'] == 'train'), 2000)
+                                     if case['split'] == 'train'), 2500)
             before = extension.validate(self.binary, self._write_input(data))
             after = extension.validate(self.binary, self._write_input(combined))
             self.assertEqual(before['splits']['development'], after['splits']['development'])

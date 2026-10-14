@@ -124,8 +124,8 @@ fn validate_record(record: &TrainingRecord, base: &ModelPin) -> Result<(), Valid
         "only uncalibrated, unaccepted train-only pilot exports are supported",
     )?;
     require(
-        (1..=2000).contains(&record.training_cases)
-            && (record.training_cases..=2000).contains(&record.training_questions)
+        (1..=2500).contains(&record.training_cases)
+            && (record.training_cases..=2500).contains(&record.training_questions)
             && record.training_questions <= record.training_cases * 32
             && (1..=10000).contains(&record.steps)
             && (1..=86400).contains(&record.max_seconds),
@@ -533,5 +533,19 @@ mod tests {
         assert!(read_record(&f.folder).unwrap_err().0.contains("JSON"));
         std::fs::write(f.folder.join("training.json"), vec![b' '; 1_048_577]).unwrap();
         assert!(read_record(&f.folder).unwrap_err().0.contains("1 MiB"));
+    }
+
+    #[test]
+    fn export_accepts_2500_training_questions_and_rejects_2501() {
+        let mut f = Fixture::new();
+        f.record["training_cases"] = json!(2500);
+        f.record["training_questions"] = json!(2500);
+        f.write();
+        assert!(f.load().is_ok(), "rejected 2500 training questions");
+
+        f.record["training_cases"] = json!(2501);
+        f.record["training_questions"] = json!(2501);
+        f.write();
+        assert!(f.load().is_err(), "accepted 2501 training questions");
     }
 }
