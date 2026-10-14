@@ -15,8 +15,8 @@ import check_development_admission as admission
 
 
 SOURCE = build_dataset.SOURCE
-PER_CATEGORY_LIMIT = 8
-MAX_ADDITIONS = 616
+PER_CATEGORY_LIMIT = 20
+MAX_ADDITIONS = 1540
 CASE_ID_PREFIX = 'banking77-training-extension:'
 
 
@@ -48,7 +48,7 @@ def csv_reader(path):
 
 
 def public_training_cases(directory, existing_cases):
-    """Select up to eight new eligible train rows per label, without test labels."""
+    """Select up to twenty new eligible train rows per label, without test labels."""
     pinned_source(directory)
     categories = read_categories(directory)
     existing_ids = {case['id'] for case in existing_cases}
@@ -116,7 +116,7 @@ def public_training_cases(directory, existing_cases):
                 text, question, category,
             ))
     if len(cases) > MAX_ADDITIONS:
-        raise ValueError('training additions exceed 616 cases')
+        raise ValueError('training additions exceed 1540 cases')
     return cases
 
 
@@ -124,12 +124,12 @@ def extend(binary, data, directory):
     def make_added(existing):
         cases = public_training_cases(directory, existing)
         if len(cases) > MAX_ADDITIONS:
-            raise ValueError('training additions exceed 616 cases')
+            raise ValueError('training additions exceed 1540 cases')
         return cases
 
     return extension.append_training_cases(
         binary, data, make_added, 'tack-public-training-extension-v1',
-        max_training_questions=2000)
+        max_training_questions=2500)
 
 
 def main():

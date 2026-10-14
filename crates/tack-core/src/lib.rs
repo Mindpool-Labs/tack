@@ -31,8 +31,9 @@ pub use evaluation::{
 };
 pub use json::parse_json;
 pub use thresholds::{
-    load_threshold_selection, select_confidence_thresholds, ModeThresholds, ThresholdGroup,
-    ThresholdRequirements, ThresholdSelection,
+    development_confidence_support, load_threshold_selection, select_confidence_thresholds,
+    DevelopmentConfidenceSupport, ModeThresholds, ThresholdGroup, ThresholdRequirements,
+    ThresholdSelection,
 };
 pub use uncertainty::{family_uncertainty, FamilyCounts, FamilyUncertainty, ProbabilityInterval};
 

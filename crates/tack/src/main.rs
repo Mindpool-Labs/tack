@@ -236,6 +236,16 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
                 "baseline": "uniform", "model": null, "report": report
             }))?);
         }
+        [command, dataset, predictions] if command == "confidence-support-development" => {
+            let (cases, data_digest): (Vec<Case>, _) = read_jsonl(dataset)?;
+            let (predictions, prediction_digest): (Vec<Prediction>, _) = read_jsonl(predictions)?;
+            let mut report = tack_core::development_confidence_support(
+                &cases, &predictions, &tack_core::ThresholdRequirements::default(),
+            )?;
+            report.input_sha256 = Some(InputDigests { data: data_digest, predictions: Some(prediction_digest) });
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(if report.feasible { 0 } else { 2 });
+        }
         [command, dataset, predictions] if command == "evaluate" => {
             let (cases, data_digest): (Vec<Case>, _) = read_jsonl(dataset)?;
             let (predictions, prediction_digest): (Vec<Prediction>, _) = read_jsonl(predictions)?;
@@ -243,7 +253,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             report.input_sha256 = Some(InputDigests { data: data_digest, predictions: Some(prediction_digest) });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        _ => return Err("usage: tack verify-trained EXPORT | tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS\nWith --features checkpoint: tack score-test-fitted MODEL_ROOT MODEL DATASET FIT | tack score-test-fitted-trained EXPORT DATASET FIT | tack decide-fitted MODEL_ROOT MODEL INPUT FIT | tack decide-fitted-trained EXPORT INPUT FIT | tack fit-confidence MODEL_ROOT MODEL DATASET REQUIREMENTS | tack fit-confidence-trained EXPORT DATASET REQUIREMENTS | tack fit-calibration MODEL_ROOT MODEL DATASET | tack fit-calibration-trained EXPORT DATASET | tack decide-calibrated MODEL_ROOT MODEL INPUT CALIBRATION | tack decide-calibrated-trained EXPORT INPUT CALIBRATION | tack score-development-trained EXPORT DATASET | tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET\nWith --features server: tack serve MODEL_ROOT MODEL FIT ADDRESS | tack serve-trained EXPORT FIT ADDRESS".into()),
+        _ => return Err("usage: tack verify-trained EXPORT | tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS | tack confidence-support-development DATASET PREDICTIONS\nWith --features checkpoint: tack score-test-fitted MODEL_ROOT MODEL DATASET FIT | tack score-test-fitted-trained EXPORT DATASET FIT | tack decide-fitted MODEL_ROOT MODEL INPUT FIT | tack decide-fitted-trained EXPORT INPUT FIT | tack fit-confidence MODEL_ROOT MODEL DATASET REQUIREMENTS | tack fit-confidence-trained EXPORT DATASET REQUIREMENTS | tack fit-calibration MODEL_ROOT MODEL DATASET | tack fit-calibration-trained EXPORT DATASET | tack decide-calibrated MODEL_ROOT MODEL INPUT CALIBRATION | tack decide-calibrated-trained EXPORT INPUT CALIBRATION | tack score-development-trained EXPORT DATASET | tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET\nWith --features server: tack serve MODEL_ROOT MODEL FIT ADDRESS | tack serve-trained EXPORT FIT ADDRESS".into()),
     }
     Ok(0)
 }

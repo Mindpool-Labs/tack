@@ -8,13 +8,12 @@ and will retain its policy, placement, and execution authority checks.
 **Current status: offline runtime and local model trials.** Rust decisions, diagnostic
 scoring, calibration tools, confidence controls, and a draft loopback server are
 available. CPU is the default; Apple Metal inference and Python MPS training are
-explicit options. A four-epoch Qwen GPU trial passed Python/Rust/Metal parity and
-all existing development gates. It answered 451 of 611 public cases correctly
-(73.8%) and all 168 synthetic cases correctly. The public result cannot support the
-95% selective-accuracy and 80% coverage goals on development data, even with ideal
-error rejection. The model is not selected for calibration or final-test scoring.
-A new public training extension is available for the next trial. There is no
-accepted model, real calibration fit, production decision API, or Bowline adapter.
+explicit options. The latest four-epoch Qwen GPU trial passed Python/Rust/Metal
+parity and all previous development gates. It answered 494 of 611 public cases
+correctly (80.9%) and all 168 synthetic cases correctly. Its subsequent calibration
+run could not meet both 95% selective accuracy and 80% coverage for choices.
+There is no accepted model, feasible fit for all modes, production decision API,
+or Bowline adapter. Final test data remains reserved.
 The request and prediction formats remain draft internal contracts. Packages are
 not published.
 
@@ -143,8 +142,8 @@ duplicate extension, and overwrite refusal have focused tests.
 
 ### Additional public training records
 
-The public extension adds at most eight more BANKING77 training cases per category,
-with a maximum of 616 additions and 2,000 total training questions. It verifies all
+The public extension now adds at most twenty more BANKING77 training cases per
+category, with a maximum of 1,540 additions and 2,500 total training questions. It verifies all
 pinned source hashes, including the licence. It reads training labels only from
 `train.csv`. Official test text is normalized and hashed solely to exclude duplicate
 identities; test labels do not affect selection. Existing case IDs and families
@@ -159,11 +158,14 @@ Conflicting training labels fail instead of being guessed.
 
 The tool preserves the existing byte prefix, record order, and held-out records.
 It validates the complete result with Rust and refuses repeat extension or output
-overwrite. The local output contains 616 added choice cases, eight per category:
+overwrite. The previous local output used the earlier eight-per-category bound
+and contains 616 added choice cases:
 1,556 training, 779 development, 783 calibration, and 784 test records. Its SHA-256
 is `ff86ddc87c6c41a0b6740531b48b9732eb322abe7d506139afbecec8466701cf`.
 Rust validation and a byte-identical repeated build passed. This is licensed public
-training data, not new held-out evidence. It has not yet been used for training.
+training data, not new held-out evidence. The fourth GPU trial used this file.
+The next trial will rebuild from the original training extension, add up to twenty
+public cases per category, and use development confidence support for selection.
 
 ## Evaluate supplied predictions
 
@@ -246,8 +248,9 @@ Tests check known fitted probabilities, model mismatches, malformed metadata,
 duplicate keys, and input size. Offline inference can apply a saved artifact as
 described below. Calibration fitting commands and a library confidence threshold
 selector are available. Combined fitting commands return selected thresholds;
-saved fit loading and offline inference application are available. No real calibration dataset has been fitted.
-The model must be fixed before that step. Fitting loss does not establish held-out
+saved fit loading and offline inference application are available. A real fit for the fourth GPU trial completed, but choice confidence
+selection was infeasible. No model is accepted. The model must be fixed before
+each calibration run. Fitting loss does not establish held-out
 accuracy or enterprise reliability.
 
 ### Fit a fixed local model on calibration records
@@ -280,8 +283,7 @@ digest, and the mode fitting results. Digests use Rust typed JSON serialization.
 The full artifact is validated before output. Failure produces no partial stdout.
 Progress counts go to stderr and identify calibration rather than development.
 The command does not write files, fit confidence thresholds, read final test inputs
-into the model, or establish held-out quality. No real trained export has yet been
-fitted with this command.
+into the model, or establish held-out quality. The fourth GPU trial used the combined fitting command below.
 
 A temporary authored four-split smoke check used one calibration record with
 three questions and soft targets. The fitted mode temperatures matched bounded
@@ -353,8 +355,9 @@ exit 2 means a complete valid fitting result has an infeasible selection. Exit 1
 means invalid input or a failed run, with no partial stdout. Neither feasibility
 nor exit 0 establishes held-out quality. The commands do not write files. They
 work with base candidates or verified trained exports, but no real trained export
-has passed the combined fitting command yet. No real model thresholds have been
-selected. Saved fitted controls can be applied explicitly in offline inference.
+has passed all modes in the combined fitting command yet. The fourth trial
+returned valid but infeasible choice selection; score and yes/no controls were
+feasible. Saved fitted controls can be applied explicitly in offline inference.
 
 An authored local Smol check used one calibration case with all three modes.
 Hard targets with explicit zero accuracy and coverage requirements returned exit 0;
@@ -834,7 +837,7 @@ This command is an example, not an accepted training schedule. The runner valida
 the complete four-split dataset with Rust, then prepares only training cases.
 Every training prompt must match Rust token IDs and pinned metadata. It checks
 all label encodings and context budgets before the worker loads weights. A pilot
-supports at most 2,000 training questions and 10,000 optimizer steps. Reserved
+supports at most 2,500 training questions and 10,000 optimizer steps. Reserved
 development, calibration, and final test questions never reach training preparation
 or the optimizer.
 
@@ -1362,6 +1365,65 @@ least 465 of those must be correct. Only 451 development answers were correct, s
 even ideal error rejection cannot meet both goals. This candidate remains
 unselected. The next trial will use the bounded public training extension before
 calibration or final-test scoring. No model-quality or product-speed claim is made.
+
+### Development confidence support
+
+New candidate selection must also pass the development confidence-support check:
+
+```sh
+python3 tools/check_development_gates.py target/debug/tack DATASET \
+  --trained-export EXPORT --require-confidence-support < SCORING_JSON
+```
+
+The checker recomputes supplied development predictions with Rust. The additional
+check searches observed probability and margin thresholds at fixed requirements:
+95% selective accuracy and 80% coverage. One threshold pair per mode must satisfy
+each public or synthetic source dataset separately. Hard-target ties and caller
+abstentions stay uncertain; soft targets do not count toward these goals. The
+existing four-million source/grid-cell work limit applies. Source counts and
+exact data and prediction digests are included. The old gates remain available
+without the flag for historical comparisons.
+
+The core diagnostic and `tack confidence-support-development DATASET PREDICTIONS`
+accept development records only. Valid feasible evidence returns exit 0; valid
+infeasible evidence returns exit 2; invalid input returns exit 1 with no result.
+The diagnostic fits no temperature and saves no calibration artifact. A pass
+supports candidate selection only. It cannot establish calibration or final-test
+quality, and raw-probability feasibility does not guarantee a feasible later fit.
+
+### Fourth GPU trial and remaining gates
+
+The fourth trial completed 6,224 MPS steps on 1,556 training questions, with the
+same four-epoch schedule, seed 17, and learning rate 0.00001. Its export is
+`data/training/qwen3-pilot-v4-public-mps-four-epochs`; trained weight SHA-256 is
+`9281d76b6952891a59d8f8fa2902792bd42305c08f3335bab019bb1b96733619`.
+Native verification and Python/Rust CPU/Metal parity passed. The 779-case
+development run passed the previous gates: 494/611 public answers and all 168
+synthetic answers were correct. All changed-criteria pairs were correct, and
+option-order top labels agreed in every pair. Public Brier score was
+0.33979328619114446 and log loss was 1.7585525995149311.
+
+The fixed calibration run used 783 cases. Choice threshold selection was
+infeasible at the unchanged 95% accuracy and 80% coverage requirements. Score
+and yes/no selections each covered and correctly answered all 48 calibration
+questions. The failed fit is retained at
+`data/fits/qwen3-pilot-v4-public-metal-confidence.json`, with SHA-256
+`7a727bf610ff221912e9aa3172caea747bcf0dc92915cb11c18697401d20e6e1`.
+No final test cases were scored. Individual calibration errors are not used to
+choose new training examples or settings.
+
+The rebuilt dataset at `data/cases-training-public-extension-v5.jsonl` contains
+1,531 added public records and 2,471 training questions. Two categories have fewer
+than twenty eligible new records. The rebuild is byte-identical and all held-out
+records are unchanged. Its SHA-256 is
+`94b46bf85d143da62e10a085894d689432823fd4672cbcf3d7238118743755ff`.
+
+The next bounded trial uses 2,471 training questions and 9,884 MPS steps, with a
+six-hour local limit and no paid jobs. Selection uses development data and the
+stronger support check before another fixed calibration fit. A usable fit,
+reserved final-test acceptance, actual offline CLI/server packaging, Apple Silicon
+latency and memory measurements, and asset-preserving Git cleanup remain.
+Linux CPU and NVIDIA verification follow later. No quality or speed claim is made.
 
 ## Release boundary
 

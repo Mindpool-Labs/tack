@@ -70,11 +70,11 @@ def assess(report, uniform):
     return {'gates': gates, 'pilot_gates_pass': all(passed for checks in gates.values() for passed in checks.values())}
 
 
-def rust(binary, *args):
+def rust(binary, *args, allowed_statuses=(0,)):
     # Weight verification hashes several GiB; keep small data checks on their shorter budget.
     timeout = 300 if args and args[0] == 'verify-trained' else 30
     result = subprocess.run([str(binary.resolve()), *map(str, args)], capture_output=True, timeout=timeout)
-    require(result.returncode == 0, 'Rust check failed: ' + result.stderr.decode('utf-8', errors='replace'))
+    require(result.returncode in allowed_statuses, 'Rust check failed: ' + result.stderr.decode('utf-8', errors='replace'))
     return parse_json(result.stdout)
 
 
@@ -114,7 +114,7 @@ def check_identity(binary, scored, manifest, trained_export):
     return verified
 
 
-def check(binary, data, scored, manifest, trained_export=None):
+def check(binary, data, scored, manifest, trained_export=None, *, require_confidence_support=False):
     require(isinstance(scored, dict), 'scoring output must be an object')
     require(isinstance(scored['report'], dict) and isinstance(scored['uniform_report'], dict), 'reports must be objects')
     require(isinstance(scored['predictions'], list), 'predictions must be an array')
@@ -159,6 +159,23 @@ def check(binary, data, scored, manifest, trained_export=None):
                 'digests': recomputed['digests'], 'development_cases': len(cases),
                 'development_sources': dict(Counter(case['source']['kind'] for case in cases)),
                 'groups': recomputed['groups'], 'diagnostics': recomputed['diagnostics'], **result}
+        if require_confidence_support:
+            support = rust(binary, 'confidence-support-development', selected_path, prediction_path,
+                           allowed_statuses=(0, 2))
+            require(support['format'] == 'tack-development-confidence-support-v1' and
+                    support['split'] == 'development' and support['calibrated'] is False and
+                    support['quality_accepted'] is False and type(support['feasible']) is bool,
+                    'confidence support contract differs')
+            require(same_report({'digests': support['digests']}, {'digests': recomputed['digests']}) and
+                    support['input_sha256'] == recomputed['input_sha256'],
+                    'confidence support input digests differ')
+            require(same_report({'requirements': support['requirements']}, {'requirements': {
+                'minimum_selective_accuracy': 0.95, 'minimum_coverage': 0.8}}),
+                'confidence support requirements differ')
+            require(set(support['modes']) == {'choice', 'score', 'yes_no'}, 'confidence support modes differ')
+            result['confidence_support'] = support
+            result['gates']['development_confidence_support'] = {'feasible': support['feasible']}
+            result['pilot_gates_pass'] = result['pilot_gates_pass'] and support['feasible']
         if trained is not None:
             result['trained'] = trained
         return result
@@ -169,13 +186,16 @@ def main():
     parser.add_argument('binary', type=Path, help='current Rust evaluator with exact JSON float round trips')
     parser.add_argument('dataset', type=Path)
     parser.add_argument('--trained-export', type=Path, help='verify and bind a local pilot export; required for trained scoring')
+    parser.add_argument('--require-confidence-support', action='store_true',
+                        help='also require source-separated development support for 95 percent accuracy and 80 percent coverage')
     args = parser.parse_args()
     try:
         with args.dataset.open('rb') as source:
             data = source.read(MAX_BYTES + 1)
         scored_bytes = sys.stdin.buffer.read(MAX_BYTES + 1)
         require(len(data) <= MAX_BYTES and len(scored_bytes) <= MAX_BYTES, 'input exceeds 128 MiB')
-        result = check(args.binary, data, parse_json(scored_bytes), model_assets.load_manifest(), args.trained_export)
+        result = check(args.binary, data, parse_json(scored_bytes), model_assets.load_manifest(), args.trained_export,
+                       require_confidence_support=args.require_confidence_support)
         print(json.dumps(result, sort_keys=True, allow_nan=False))
         return 0 if result['pilot_gates_pass'] else 2
     except (ValueError, KeyError, TypeError, OSError, RecursionError, subprocess.SubprocessError) as error:
