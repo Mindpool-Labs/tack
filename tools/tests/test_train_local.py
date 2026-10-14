@@ -1,5 +1,6 @@
 import json
 import contextlib
+import copy
 import io
 import math
 import os
@@ -190,6 +191,85 @@ class TrainingDeviceCliTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('TACK_TRAINING_TESTS'), 'set TACK_TRAINING_TESTS with pinned Python libraries')
 class TrainingGradientTests(unittest.TestCase):
+    def assert_full_and_projected_gradients_match(self, device):
+        import torch
+        from transformers import (LlamaConfig, LlamaForCausalLM, Qwen3Config,
+                                  Qwen3ForCausalLM)
+
+        configs = (
+            (LlamaForCausalLM, LlamaConfig(vocab_size=16, hidden_size=16, intermediate_size=32,
+                                           num_hidden_layers=1, num_attention_heads=2,
+                                           num_key_value_heads=2, max_position_embeddings=32,
+                                           eos_token_id=2, bos_token_id=1, dropout=0.0)),
+            (Qwen3ForCausalLM, Qwen3Config(vocab_size=16, hidden_size=16, intermediate_size=32,
+                                           num_hidden_layers=1, num_attention_heads=2,
+                                           num_key_value_heads=1, max_position_embeddings=32,
+                                           eos_token_id=2, bos_token_id=1, attention_dropout=0.0)),
+        )
+        scenarios = (
+            ([3], [([2], 1.0)]),
+            ([3, 5, 6], [([7, 8, 2], 1.0)]),
+            ([4, 5, 6], [([8, 2], 0.25), ([9, 10, 2], 0.75)]),
+        )
+        for model_class, config in configs:
+            with self.subTest(model=model_class.__name__, device=device):
+                config._attn_implementation = 'eager'
+                torch.manual_seed(193)
+                reference = model_class(config).to(device)
+                projected = copy.deepcopy(reference)
+                reference.train()
+                projected.train()
+                reference.zero_grad(set_to_none=True)
+                projected.zero_grad(set_to_none=True)
+                projected_input_lengths = []
+                projected_head_lengths = []
+
+                def record_head_input(_module, args):
+                    projected_head_lengths.append(args[0].shape[1])
+
+                hook = projected.lm_head.register_forward_pre_hook(record_head_input)
+                try:
+                    for prompt_ids, answers in scenarios:
+                        for answer_ids, weight in answers:
+                            tokens = torch.tensor([prompt_ids + answer_ids], dtype=torch.long,
+                                                  device=device)
+                            full_logits = reference(input_ids=tokens, use_cache=False).logits
+                            full_loss = train_local.sequence_nll(
+                                full_logits, len(prompt_ids), answer_ids) * weight
+                            projected_input_lengths.append(tokens.shape[1])
+                            projected_logits = projected(
+                                input_ids=tokens, use_cache=False,
+                                logits_to_keep=len(answer_ids) + 1).logits
+                            self.assertEqual(projected_logits.shape[1], len(answer_ids) + 1)
+                            projected_loss = train_local.sequence_nll(
+                                projected_logits, 1, answer_ids) * weight
+                            torch.testing.assert_close(projected_loss, full_loss,
+                                                       rtol=1e-4, atol=1e-5)
+                            full_loss.backward()
+                            projected_loss.backward()
+                finally:
+                    hook.remove()
+
+                self.assertEqual(projected_input_lengths,
+                                 [len(prompt) + len(answer) for prompt, answers in scenarios
+                                  for answer, _weight in answers])
+                self.assertEqual(projected_head_lengths,
+                                 [len(answer) + 1 for _prompt, answers in scenarios
+                                  for answer, _weight in answers])
+                reference_params = dict(reference.named_parameters())
+                projected_params = dict(projected.named_parameters())
+                self.assertEqual(reference_params.keys(), projected_params.keys())
+                for name in reference_params:
+                    with self.subTest(model=model_class.__name__, parameter=name, device=device):
+                        self.assertIsNotNone(reference_params[name].grad, name)
+                        self.assertIsNotNone(projected_params[name].grad, name)
+                        torch.testing.assert_close(projected_params[name].grad,
+                                                   reference_params[name].grad,
+                                                   rtol=1e-4, atol=1e-5)
+
+    def test_suffix_projection_matches_full_logits_loss_and_all_gradients(self):
+        self.assert_full_and_projected_gradients_match('cpu')
+
     def test_soft_targets_have_target_weighted_gradients(self):
         import torch
         from types import SimpleNamespace
@@ -197,13 +277,17 @@ class TrainingGradientTests(unittest.TestCase):
             def __init__(self):
                 super().__init__()
                 self.rows = torch.nn.Parameter(torch.zeros((1,4,3)))
-            def forward(self, input_ids, use_cache):
-                return SimpleNamespace(logits=self.rows)
+                self.calls = []
+            def forward(self, input_ids, use_cache, logits_to_keep=0):
+                self.calls.append((input_ids.shape[1], logits_to_keep))
+                rows = self.rows if not logits_to_keep else self.rows[:, -logits_to_keep:]
+                return SimpleNamespace(logits=rows)
         model = FixedLogits()
         examples = [{'prompt_ids':[2,2], 'answers':[
             {'ids':[0,2], 'weight':0.25}, {'ids':[1,2], 'weight':0.75}
         ]}]
         train_local.train_loop(model,examples,1,0.001,17)
+        self.assertEqual(model.calls, [(4, 3), (4, 3)])
         expected = torch.tensor([[[0,0,0], [1/3-0.25,1/3-0.75,1/3], [1/3,1/3,1/3-1], [0,0,0]]])
         torch.testing.assert_close(model.rows.grad,expected,rtol=0,atol=1e-6)
 
@@ -300,6 +384,12 @@ class TrainingGradientTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('TACK_MPS_TRAINING_TESTS'), 'set TACK_MPS_TRAINING_TESTS on Apple Silicon')
 class MpsTrainingTests(unittest.TestCase):
+    def test_suffix_projection_matches_full_logits_loss_and_all_gradients_on_mps(self):
+        import torch
+        if not torch.backends.mps.is_available():
+            self.skipTest('PyTorch MPS is not available')
+        TrainingGradientTests().assert_full_and_projected_gradients_match('mps')
+
     def test_worker_trains_on_mps_and_exports_cpu_reloadable_f32_safetensors(self):
         import torch
         if not torch.backends.mps.is_available():
