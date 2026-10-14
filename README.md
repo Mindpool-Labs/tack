@@ -845,13 +845,23 @@ normalized over supplied choices. Each optimizer step uses one question; positiv
 soft targets contribute their weights. Questions shuffle with a fixed seed each
 epoch. AdamW updates full model weights with gradient clipping. Learning rate,
 step count, and seed are explicit or recorded defaults. CPU is the default.
+
+The decoder processes the full prompt and complete answer. For an answer of A
+tokens, including the end token, the trainer asks Qwen3 or Llama to project only
+the last A+1 hidden rows into vocabulary logits. The first A rows score the same
+answer positions as the full output path. Tiny CPU and MPS tests compare weighted
+losses and every parameter gradient with the full path, at absolute tolerance
+0.00001 and relative tolerance 0.0001. They cover single-token edges, longer answers,
+and soft targets. This reduces unused output rows; full-model speed and peak-memory
+effects have not been measured.
+
 Use `--device mps` for Apple GPU training. Explicit MPS requires an available
 PyTorch MPS backend and rejects `PYTORCH_ENABLE_MPS_FALLBACK=1` before model or
 dataset access. The worker checks these conditions again. Weights and input tensors
 use the selected device; weights move to CPU before safetensors export. Metadata
 records the training device. This is separate from the Rust inference device.
 
-The CPU training tests and two tiny MPS tests pass on this Mac. The GPU worker test
+The CPU training tests and tiny MPS tests pass on this Mac. The GPU worker test
 checks actual model and input placement, finite training values, weight changes,
 and CPU reload of the f32 safetensors export. These checks do not prove model quality
 or determinism across full GPU runs.
