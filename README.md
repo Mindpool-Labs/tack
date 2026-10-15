@@ -8,10 +8,10 @@ and will retain its policy, placement, and execution authority checks.
 **Current status: offline runtime and local model trials.** Rust decisions, diagnostic
 scoring, calibration tools, confidence controls, and a draft loopback server are
 available. CPU is the default; Apple Metal inference and Python MPS training are
-explicit options. The latest four-epoch Qwen GPU trial passed Python/Rust/Metal
-parity and all previous development gates. It answered 494 of 611 public cases
-correctly (80.9%) and all 168 synthetic cases correctly. Its subsequent calibration
-run could not meet both 95% selective accuracy and 80% coverage for choices.
+explicit options. The latest caller-only Qwen GPU pilot passed Python/Rust/Metal
+parity, but failed its fixed question-following gates. On a small development
+sample, it answered all 32 choice questions correctly, 12 of 32 score questions,
+and 16 of 32 yes/no questions. Numeric answers did not follow changed criteria.
 There is no accepted model, feasible fit for all modes, production decision API,
 or Bowline adapter. Final test data remains reserved.
 The request and prediction formats remain draft internal contracts. Packages are
@@ -1491,8 +1491,48 @@ Wording templates remain shared. Related cases are correlated, and these simple
 rules do not establish general question understanding or enterprise quality.
 The challenge does not replace the existing 779-case development benchmark.
 
-No model has been trained on this extension yet. A bounded pilot and caller-state
-checks come before another full training schedule. Candidate selection must still
+The first caller-only pilot reached its 1,200-second limit without saving a model.
+The runner now reports completed steps and elapsed time on stderr. A fresh run
+used the same 804 caller training questions, two epochs (1,608 steps), MPS f32,
+learning rate `0.00001`, seed 17, and a 7,200-second worker limit. It completed
+in 1,606 training-loop seconds. This timing excludes model loading and export.
+Its input is `data/cases-caller-pilot-v6.jsonl`, with SHA-256
+`8007959523f10e02f02c097eea4bc45fb5b1be0198ff7ef221e3c871fce7c7f5`.
+It retains all original non-training records but trains only on the new caller
+cases. The full 2,360-question training dataset remains unchanged.
+
+The export is `data/training/qwen3-caller-pilot-v6-two-epochs-mps-progress`.
+Its weights have SHA-256
+`9bb2cd7d3d0b3e385467694efb6929425fcc8c2f8b9de9cb44924750736fb556`;
+its training manifest has SHA-256
+`14ce735cefccdb03bb705c1da2ea27514d554284bc852b78d002b7adefaf6abb`.
+All 310 tensors were finite f32 values with the pinned base shapes. Native CPU
+loading and Python/Rust CPU/Metal parity passed. All eight export files are
+preserved in the primary checkout.
+
+The unchanged four authored caller probes required all twelve expected answers.
+Only seven were correct. The separately frozen 96-case development sample,
+`data/caller-development-pilot-v2.jsonl`, has SHA-256
+`3e4b4255e0c94d75b7a935029bda63c4b8110ad4c42621fa01a357bcc46171dd`.
+It required at least 30 correct unique top answers per mode. The pinned base
+answered 17/32 choice, 13/32 score, and 16/32 yes/no questions correctly; the
+trained pilot answered 32/32, 12/32, and 16/32. Choice answered both members of
+all sixteen changed-criteria pairs correctly. Score and yes/no each kept the
+same top label across all sixteen pairs and answered no pair fully correctly.
+Native re-evaluation reproduced the metrics and bound data/prediction digests.
+This is a small, correlated diagnostic sample, not a broad quality estimate.
+The pilot is rejected. No full training schedule, calibration fit, or final-test
+inference follows from this result.
+
+Isolating nine authored questions and renaming their IDs to the training key
+`decision` did not change any selected label. A separate check froze six training
+examples before scoring: two yes, two no, and two different score-level targets.
+Only three were correct; both no cases were answered yes. This checks selected
+seen examples, not held-out quality, and does not establish the cause of the
+numeric failure. Review training preparation, loss, and runtime scoring before
+choosing another training schedule.
+
+Candidate selection must still
 pass the original development gates and the stronger confidence support check.
 A usable fit, reserved final-test acceptance, actual offline CLI/server packaging,
 Apple Silicon latency and memory measurements, and asset-preserving Git cleanup
