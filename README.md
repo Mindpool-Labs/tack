@@ -1391,7 +1391,7 @@ The diagnostic fits no temperature and saves no calibration artifact. A pass
 supports candidate selection only. It cannot establish calibration or final-test
 quality, and raw-probability feasibility does not guarantee a feasible later fit.
 
-### Fourth GPU trial and remaining gates
+### Fourth and fifth GPU trials
 
 The fourth trial completed 6,224 MPS steps on 1,556 training questions, with the
 same four-epoch schedule, seed 17, and learning rate 0.00001. Its export is
@@ -1418,12 +1418,80 @@ than twenty eligible new records. The rebuild is byte-identical and all held-out
 records are unchanged. Its SHA-256 is
 `94b46bf85d143da62e10a085894d689432823fd4672cbcf3d7238118743755ff`.
 
-The next bounded trial uses 2,471 training questions and 9,884 MPS steps, with a
-six-hour local limit and no paid jobs. Selection uses development data and the
-stronger support check before another fixed calibration fit. A usable fit,
-reserved final-test acceptance, actual offline CLI/server packaging, Apple Silicon
-latency and memory measurements, and asset-preserving Git cleanup remain.
-Linux CPU and NVIDIA verification follow later. No quality or speed claim is made.
+The fifth trial completed all 9,884 MPS steps on those 2,471 training questions.
+Its export is `data/training/qwen3-pilot-v5-public-expanded-mps-four-epochs`;
+trained weight SHA-256 is
+`8a4fc6ea132846eddf9fc4a59ff6df264853bd02bc8fcbcfe98e8b2d0925d29b`
+and training-manifest SHA-256 is
+`751f070feddc13f49d247f858766a3a7df7afcc030075bc085c1cee95b3aa949`.
+All 310 exported tensors were finite f32 values. Their shapes matched the pinned
+base; the only omitted tensor was its verified duplicate tied output embedding.
+Native CPU loading, the three MPS training tests, and Python/Rust CPU/Metal parity
+passed. All eight export files are also preserved in the primary checkout's data
+directory.
+
+Four caller requests were fixed before inspecting this model's answers. They
+checked structured state, changed state, changed criteria, and option order across
+all three question modes. Acceptance required all twelve expected labels and
+choice order total variation at most 0.02. Only seven labels were correct. Choice
+order total variation was `1.497314171901488e-7`, but the stable choice was wrong
+in three requests. Score answers did not follow changed state or criteria. This
+candidate is rejected before full development scoring, calibration, or final-test
+inference. Runtime parity and a completed training run do not establish question
+following.
+
+### Caller-state training coverage
+
+The fifth trial's training data contained 204 object-state cases. Numeric object
+fields used only three fixed names. This is a coverage limitation; it does not
+establish the cause of the observed model errors.
+
+`tools/build_caller_training_extension.py` adds 804 training-only cases: 260
+choice, 320 yes/no, and 224 score. Choice cases use two, three, or four options,
+literal or unrelated label IDs, two state fields with different values, and
+rotations and reversals of the option order. Numeric cases cover four comparison
+relations, negative values, equality, distracting fields, and two- or three-level
+scales with negative and uneven values. Targets are checked from request content.
+Order diagnostics keep the criterion fixed; changed-criteria diagnostics keep the
+state fixed and change the correct answer. Diagnostic bases have no diagnostic
+of their own, as required by native validation.
+
+This recipe uses the retained 1,556-question fourth-trial input, whose SHA-256 is
+`ff86ddc87c6c41a0b6740531b48b9732eb322abe7d506139afbecec8466701cf`.
+The resulting training split has 2,360 questions, within the existing 2,500 limit.
+The builder validates the input and combined data with Rust, preserves the exact
+input byte prefix and existing records, and refuses an existing output path.
+Existing development, calibration, and final-test records remain unchanged.
+
+```sh
+python3 tools/build_caller_training_extension.py extend target/debug/tack \
+  data/cases-training-public-extension.jsonl --output data/cases-caller-training-v6.jsonl
+python3 tools/build_caller_training_extension.py development target/debug/tack \
+  --output data/caller-development-v1.jsonl
+```
+
+Both files were rebuilt byte-identically. The 4,706-case combined dataset has
+SHA-256 `e337b57876ac1e1d4810f1ba2618a7e7c336cc4a1cb940fa49cf7f5e05d7ca41`;
+the caller development file has SHA-256
+`ba7b165b096f8126b1375807fc8637e5338c5339d491e835542750066e31b680`.
+All original held-out records and the exact input byte prefix are unchanged.
+Joint native validation also passed with the new development cases included,
+checking family and normalized-state separation across splits. Both files are
+preserved in the primary checkout's ignored data directory.
+
+The second command writes a separate 804-case development challenge with fields,
+category values, and numeric thresholds that differ from the new training cases.
+Wording templates remain shared. Related cases are correlated, and these simple
+rules do not establish general question understanding or enterprise quality.
+The challenge does not replace the existing 779-case development benchmark.
+
+No model has been trained on this extension yet. A bounded pilot and caller-state
+checks come before another full training schedule. Candidate selection must still
+pass the original development gates and the stronger confidence support check.
+A usable fit, reserved final-test acceptance, actual offline CLI/server packaging,
+Apple Silicon latency and memory measurements, and asset-preserving Git cleanup
+remain. Linux CPU and NVIDIA verification follow later. The cloud spending cap
+remains USD 0. No quality or speed claim is made.
 
 ## Release boundary
 
