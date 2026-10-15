@@ -1133,6 +1133,16 @@ for 4B. The scoring binary SHA-256 is
 Both probe and sample runs used OS-level network denial and denied reads from the
 linked worktree. Assets and binaries are preserved in the primary checkout.
 
+The first adapter building block is available in `tools/lora.py`. It adds f32
+low-rank matrices only to every Qwen3 causal LM query and value projection, with
+rank 1..32 and a bounded scale. The base model, including tied embeddings, stays
+frozen. Zero-initialized output factors preserve the base output; local seeds do
+not change the global random generator. All targets are checked before replacing
+modules. CPU and MPS tests compare outputs and input/factor gradients against a
+dense matrix oracle and exercise a tiny real Qwen3 causal LM. The complete Python
+suite now has 138 passing tests with no skips. Adapter training, export, Rust
+loading, and actual 4B training memory checks remain to be implemented.
+
 ## Local Rust compatibility checks
 
 The runtime pins tokenizers 0.23.2 and optional Candle 0.11.0. `prepare` validates
