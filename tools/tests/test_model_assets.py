@@ -271,6 +271,39 @@ class ModelAssetTests(unittest.TestCase):
         self.assertEqual(assets.weights_sha256(pin),
                          "895d5d0666b2d16a71f925a96547436fb342daa49849d45937ae8939f2b699be")
 
+    def test_explicit_shard_payload_pin_binds_both_upstream_and_actual_sizes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest, folder, _ = self.sharded_fixture(root)
+            model = manifest['models']['fixture']
+            index_path = folder / 'model.safetensors.index.json'
+            index = json.loads(index_path.read_bytes())
+            index['metadata']['total_size'] = 9
+            raw = json.dumps(index, separators=(',', ':')).encode()
+            index_path.write_bytes(raw)
+            model['files'][index_path.name].update(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+            with self.assertRaisesRegex(ValueError, 'total_size'):
+                assets.verify_model(manifest, 'fixture', root, require_weights=True)
+            model['shard_payload'] = {'index_total_size': 9, 'tensor_payload_size': 8}
+            assets.validate_manifest(manifest)
+            self.assertTrue(assets.verify_model(manifest, 'fixture', root, require_weights=True)['weights_present'])
+            for field in ('index_total_size', 'tensor_payload_size'):
+                model['shard_payload'][field] += 1
+                with self.assertRaisesRegex(ValueError, 'size'):
+                    assets.verify_model(manifest, 'fixture', root, require_weights=True)
+                model['shard_payload'][field] -= 1
+            for bad in ({'index_total_size': True, 'tensor_payload_size': 8},
+                        {'index_total_size': 9, 'tensor_payload_size': 0},
+                        {'index_total_size': 9, 'tensor_payload_size': assets.WEIGHTS_TOTAL_LIMIT + 1},
+                        {'index_total_size': 9, 'tensor_payload_size': 8, 'extra': 1}):
+                model['shard_payload'] = bad
+                with self.assertRaises(ValueError):
+                    assets.validate_manifest(manifest)
+            single, _, _ = self.fixture(root / 'single')
+            single['models']['fixture']['shard_payload'] = {'index_total_size': 9, 'tensor_payload_size': 8}
+            with self.assertRaises(ValueError):
+                assets.validate_manifest(single)
+
     def test_sharded_index_inspection_uses_the_verified_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -99,6 +99,7 @@ fn sharded_builder(
     folder: &std::path::Path,
     device: &Device,
 ) -> Result<VarBuilder<'static>, ValidationError> {
+    pin.validate_weight_layout()?;
     let mut names: Vec<_> = pin
         .files
         .iter()
@@ -134,6 +135,11 @@ fn sharded_builder(
         .map_err(|_| error("invalid safetensors index encoding"))?;
     let index: ShardIndex =
         tack_core::parse_json(index_text).map_err(|_| error("invalid safetensors index"))?;
+    if let Some(payload) = &pin.shard_payload {
+        if index.metadata.total_size != payload.index_total_size {
+            return Err(error("pinned index total_size mismatch"));
+        }
+    }
     if index.metadata.total_size == 0
         || index.weight_map.is_empty()
         || index.weight_map.values().any(|name| !names.contains(name))
@@ -164,7 +170,13 @@ fn sharded_builder(
         }
         buffers.push(shard);
     }
-    if payload_size != index.metadata.total_size || observed != index.weight_map {
+    let expected_payload = pin
+        .shard_payload
+        .as_ref()
+        .map_or(index.metadata.total_size, |payload| {
+            payload.tensor_payload_size
+        });
+    if payload_size != expected_payload || observed != index.weight_map {
         return Err(error("safetensors index differs from shard headers"));
     }
     Ok(VarBuilder::from_backend(
@@ -1305,6 +1317,7 @@ mod tests {
             revision: "fixture".into(),
             model_type: "qwen3".into(),
             chat_profile: None,
+            shard_payload: None,
             files,
         };
         let builder = sharded_builder(&pin, &folder, &candle_core::Device::Cpu).unwrap();
@@ -1327,6 +1340,33 @@ mod tests {
         assert!(builder
             .get(candle_core::Shape::from(vec![2]), "left")
             .is_err());
+        let mut legacy_index: serde_json::Value = serde_json::from_slice(&index).unwrap();
+        legacy_index["metadata"]["total_size"] = serde_json::json!(9);
+        let legacy_bytes = serde_json::to_vec(&legacy_index).unwrap();
+        std::fs::write(folder.join("model.safetensors.index.json"), &legacy_bytes).unwrap();
+        let index_pin = pin.files.get_mut("model.safetensors.index.json").unwrap();
+        index_pin.size = legacy_bytes.len() as u64;
+        index_pin.sha256 = digest(&legacy_bytes);
+        assert!(sharded_builder(&pin, &folder, &candle_core::Device::Cpu).is_err());
+        pin.shard_payload = Some(super::super::ShardPayloadPin {
+            index_total_size: 9,
+            tensor_payload_size: 8,
+        });
+        assert!(sharded_builder(&pin, &folder, &candle_core::Device::Cpu).is_ok());
+        pin.shard_payload.as_mut().unwrap().index_total_size = 10;
+        assert!(sharded_builder(&pin, &folder, &candle_core::Device::Cpu).is_err());
+        pin.shard_payload.as_mut().unwrap().index_total_size = 9;
+        pin.shard_payload.as_mut().unwrap().tensor_payload_size = 9;
+        assert!(sharded_builder(&pin, &folder, &candle_core::Device::Cpu).is_err());
+        pin.shard_payload.as_mut().unwrap().tensor_payload_size = 0;
+        assert!(pin.validate_weight_layout().is_err());
+        pin.shard_payload.as_mut().unwrap().tensor_payload_size = 12_000_000_001;
+        assert!(pin.validate_weight_layout().is_err());
+        pin.shard_payload = None;
+        std::fs::write(folder.join("model.safetensors.index.json"), &index).unwrap();
+        let index_pin = pin.files.get_mut("model.safetensors.index.json").unwrap();
+        index_pin.size = index.len() as u64;
+        index_pin.sha256 = digest(&index);
         let bad_index = serde_json::to_vec(&serde_json::json!({
             "metadata":{"total_size":8},
             "weight_map":{"left":"model-00002-of-00002.safetensors", "right":"model-00001-of-00002.safetensors"}
@@ -1807,6 +1847,7 @@ mod tests {
                     revision: "fixture".into(),
                     model_type: "llama".into(),
                     chat_profile: None,
+                    shard_payload: None,
                     files: BTreeMap::from([
                         (
                             "config.json".into(),

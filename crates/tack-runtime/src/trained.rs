@@ -355,6 +355,7 @@ mod tests {
                 revision: "base-revision".into(),
                 model_type: "llama".into(),
                 chat_profile: None,
+                shard_payload: None,
                 files: pins,
             };
             let record = json!({
