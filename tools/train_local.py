@@ -20,6 +20,85 @@ import model_assets
 require = model_assets.require
 MAX_TRAINING_QUESTIONS = 2500
 TRAINING_PROGRESS_INTERVAL = 25
+ANSWER_TOKEN_OBJECTIVE = 'complete-answer-token-nll-sum-v1'
+CANDIDATE_DISTRIBUTION_OBJECTIVE = 'complete-candidate-distribution-nll-v1'
+OBJECTIVE_CHOICES = {
+    'answer-token': ANSWER_TOKEN_OBJECTIVE,
+    'candidate-distribution': CANDIDATE_DISTRIBUTION_OBJECTIVE,
+}
+
+
+def validate_objective(objective):
+    require(objective in (ANSWER_TOKEN_OBJECTIVE, CANDIDATE_DISTRIBUTION_OBJECTIVE),
+            'unsupported training objective')
+    return objective
+
+
+def validate_candidate_answers(answers):
+    require(isinstance(answers, list) and 2 <= len(answers) <= 256,
+            'candidate count must be 2..256')
+    labels = []
+    token_sequences = []
+    weights = []
+    for answer in answers:
+        require(isinstance(answer, dict), 'invalid candidate answer')
+        label = answer.get('label_id')
+        require(isinstance(label, str) and bool(label.strip()),
+                'candidate label ID must be nonempty')
+        labels.append(label)
+        ids = answer.get('ids')
+        require(isinstance(ids, (list, tuple)) and bool(ids),
+                'candidate answer token IDs must be nonempty')
+        require(all(type(token) is int and token >= 0 for token in ids),
+                'invalid candidate answer token ID')
+        token_sequences.append(tuple(ids))
+        weight = answer.get('weight')
+        require(isinstance(weight, (int, float)) and not isinstance(weight, bool) and
+                math.isfinite(weight), 'candidate target weight must be finite')
+        require(0.0 <= weight <= 1.0, 'candidate target weight must be within 0..1')
+        weights.append(float(weight))
+    require(len(set(labels)) == len(labels), 'candidate label IDs must be unique')
+    require(len(set(token_sequences)) == len(token_sequences),
+            'candidate token sequences must be unique')
+    require(abs(math.fsum(weights) - 1.0) <= 1e-8,
+            'candidate target weights must sum to 1 within 1e-8')
+    return weights
+
+
+def candidate_distribution_terms(answer_nlls, target_weights):
+    """Return candidate NLL, probabilities, and exact replay gradient coefficients."""
+    require(isinstance(answer_nlls, (list, tuple)) and
+            2 <= len(answer_nlls) <= 256 and len(answer_nlls) == len(target_weights),
+            'candidate count must be 2..256')
+    nlls = [float(value) for value in answer_nlls]
+    weights = [float(value) for value in target_weights]
+    require(all(math.isfinite(value) for value in nlls),
+            f'candidate sequence NLLs must be finite: {nlls!r}')
+    require(all(math.isfinite(value) and 0.0 <= value <= 1.0 for value in weights),
+            'candidate target weights must be finite and within 0..1')
+    target_mass = math.fsum(weights)
+    require(abs(target_mass - 1.0) <= 1e-8,
+            'candidate target weights must sum to 1 within 1e-8')
+    scores = [-value for value in nlls]
+    maximum = max(scores)
+    shifted_scores = [score - maximum for score in scores]
+    log_denominator = math.log(math.fsum(math.exp(value) for value in shifted_scores))
+    log_probabilities = [value - log_denominator for value in shifted_scores]
+    probabilities = [math.exp(value) for value in log_probabilities]
+    loss = -math.fsum(weight * log_probability
+                      for weight, log_probability in zip(weights, log_probabilities))
+    coefficients = [weight - probability * target_mass
+                    for weight, probability in zip(weights, probabilities)]
+    require(math.isfinite(loss) and loss >= 0.0 and
+            all(math.isfinite(value) for value in probabilities + coefficients),
+            'nonfinite candidate-distribution objective')
+    return loss, probabilities, coefficients
+
+
+def validate_candidate_examples(examples):
+    for example in examples:
+        require(isinstance(example, dict), 'invalid candidate training example')
+        validate_candidate_answers(example.get('answers'))
 
 
 def select_device(name):
@@ -51,13 +130,18 @@ def sequence_nll(logits, prompt_length, answer_ids):
     return torch.nn.functional.cross_entropy(positions, targets, reduction='sum')
 
 
-def train_loop(model, examples, steps, learning_rate, seed):
+def train_loop(model, examples, steps, learning_rate, seed,
+               objective=ANSWER_TOKEN_OBJECTIVE):
     import torch
+    validate_objective(objective)
     require(bool(examples) and 1 <= steps <= 10_000, 'training needs examples and 1..10000 steps')
     require(math.isfinite(learning_rate) and 0 < learning_rate <= 0.1, 'invalid learning rate')
+    candidate_distribution = objective == CANDIDATE_DISTRIBUTION_OBJECTIVE
+    if candidate_distribution:
+        validate_candidate_examples(examples)
     torch.manual_seed(seed)
     torch.use_deterministic_algorithms(True)
-    model.train()
+    model.eval() if candidate_distribution else model.train()
     device = next(model.parameters()).device
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
     order = list(range(len(examples)))
@@ -69,16 +153,45 @@ def train_loop(model, examples, steps, learning_rate, seed):
             randomizer.shuffle(order)
         example = examples[order[step % len(order)]]
         optimizer.zero_grad(set_to_none=True)
-        question_loss = 0.0
-        for answer in example['answers']:
-            ids = example['prompt_ids'] + answer['ids']
-            tokens = torch.tensor([ids], dtype=torch.long, device=device)
-            logits = model(input_ids=tokens, use_cache=False,
-                           logits_to_keep=len(answer['ids']) + 1).logits
-            loss = sequence_nll(logits, 1, answer['ids']) * answer['weight']
-            require(bool(torch.isfinite(loss)), 'nonfinite training loss')
-            loss.backward()
-            question_loss += float(loss.detach())
+        if candidate_distribution:
+            answer_nlls = []
+            with torch.no_grad():
+                for answer in example['answers']:
+                    ids = example['prompt_ids'] + answer['ids']
+                    tokens = torch.tensor([ids], dtype=torch.long, device=device)
+                    logits = model(input_ids=tokens, use_cache=False,
+                                   logits_to_keep=len(answer['ids']) + 1).logits
+                    nll = sequence_nll(logits, 1, answer['ids'])
+                    require(bool(torch.isfinite(nll)), 'nonfinite candidate sequence NLL')
+                    answer_nlls.append(nll.detach().cpu().item())
+            target_weights = [answer['weight'] for answer in example['answers']]
+            question_loss, _probabilities, coefficients = candidate_distribution_terms(
+                answer_nlls, target_weights)
+            for answer, expected_nll, coefficient in zip(
+                    example['answers'], answer_nlls, coefficients):
+                ids = example['prompt_ids'] + answer['ids']
+                tokens = torch.tensor([ids], dtype=torch.long, device=device)
+                logits = model(input_ids=tokens, use_cache=False,
+                               logits_to_keep=len(answer['ids']) + 1).logits
+                nll = sequence_nll(logits, 1, answer['ids'])
+                require(bool(torch.isfinite(nll)), 'nonfinite candidate replay NLL')
+                replayed_nll = nll.detach().cpu().item()
+                require(abs(replayed_nll - expected_nll) <= 1e-5 * max(1.0, expected_nll),
+                        'candidate replay NLL drift')
+                replay_loss = nll * coefficient
+                require(bool(torch.isfinite(replay_loss)), 'nonfinite candidate replay loss')
+                replay_loss.backward()
+        else:
+            question_loss = 0.0
+            for answer in example['answers']:
+                ids = example['prompt_ids'] + answer['ids']
+                tokens = torch.tensor([ids], dtype=torch.long, device=device)
+                logits = model(input_ids=tokens, use_cache=False,
+                               logits_to_keep=len(answer['ids']) + 1).logits
+                loss = sequence_nll(logits, 1, answer['ids']) * answer['weight']
+                require(bool(torch.isfinite(loss)), 'nonfinite training loss')
+                loss.backward()
+                question_loss += float(loss.detach())
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         optimizer.step()
         first = question_loss if first is None else first
@@ -92,7 +205,9 @@ def train_loop(model, examples, steps, learning_rate, seed):
     return {'steps': steps, 'first_step_nll': first, 'last_step_nll': last}
 
 
-def prepare_examples(binary, directory, key, pin, cases, tokenizer, config, temporary):
+def prepare_examples(binary, directory, key, pin, cases, tokenizer, config, temporary,
+                     objective=ANSWER_TOKEN_OBJECTIVE):
+    validate_objective(objective)
     examples = []
     end = tokenizer.token_to_id('<|im_end|>')
     special = {id for id, token in tokenizer.get_added_tokens_decoder().items() if token.special}
@@ -123,10 +238,16 @@ def prepare_examples(binary, directory, key, pin, cases, tokenizer, config, temp
             answers = []
             for label in admission.answer_ids(question):
                 weight = case['targets'][question_id][label]
-                if weight > 0:
+                if weight > 0 or objective == CANDIDATE_DISTRIBUTION_OBJECTIVE:
                     text = json.dumps(label, ensure_ascii=False, separators=(',', ':')).replace('<', '\\u003c').replace('>', '\\u003e')
-                    answers.append({'ids': tokenizer.encode(text, add_special_tokens=False).ids + [end], 'weight': weight})
+                    answer = {'ids': tokenizer.encode(text, add_special_tokens=False).ids + [end],
+                              'weight': weight}
+                    if objective == CANDIDATE_DISTRIBUTION_OBJECTIVE:
+                        answer['label_id'] = label
+                    answers.append(answer)
             require(bool(answers), 'question has no positive target')
+            if objective == CANDIDATE_DISTRIBUTION_OBJECTIVE:
+                validate_candidate_answers(answers)
             examples.append({'case_id': case['id'], 'question_id': question_id, 'prompt_ids': prompt_ids, 'answers': answers})
             require(len(examples) <= MAX_TRAINING_QUESTIONS,
                     f'pilot training supports at most {MAX_TRAINING_QUESTIONS} questions')
@@ -160,9 +281,10 @@ def publish_directory(source, output):
 
 
 def worker(path):
+    task = json.loads(path.read_text(), object_pairs_hook=model_assets.unique_object)
+    objective = validate_objective(task.get('objective', ANSWER_TOKEN_OBJECTIVE))
     import torch
     from transformers import AutoModelForCausalLM
-    task = json.loads(path.read_text(), object_pairs_hook=model_assets.unique_object)
     device = select_device(task.get('device', 'cpu'))
     torch.set_num_threads(4)
     torch.set_num_interop_threads(1)
@@ -170,7 +292,8 @@ def worker(path):
     model = AutoModelForCausalLM.from_pretrained(task['folder'], local_files_only=True,
                                                 trust_remote_code=False, use_safetensors=True,
                                                 dtype=torch.float32, attn_implementation='eager').to(device)
-    result = train_loop(model, task['examples'], task['steps'], task['learning_rate'], task['seed'])
+    result = train_loop(model, task['examples'], task['steps'], task['learning_rate'],
+                        task['seed'], objective=objective)
     model.eval()
     model.to('cpu')
     model.save_pretrained(task['export'], push_to_hub=False, max_shard_size='50GB')
@@ -198,8 +321,10 @@ def main():
     parser.add_argument('--learning-rate', type=float, default=0.00001)
     parser.add_argument('--seed', type=int, default=17)
     parser.add_argument('--device', choices=('cpu', 'mps'), default='cpu')
+    parser.add_argument('--objective', choices=tuple(OBJECTIVE_CHOICES), default='answer-token')
     args = parser.parse_args()
     try:
+        objective = validate_objective(OBJECTIVE_CHOICES[args.objective])
         device = select_device(args.device)
         require(1 <= args.steps <= 10_000 and 1 <= args.max_seconds <= 86_400, 'invalid step or time limit')
         require(math.isfinite(args.learning_rate) and 0 < args.learning_rate <= 0.1, 'invalid learning rate')
@@ -228,11 +353,12 @@ def main():
             require(validation.returncode == 0, 'Rust dataset validation failed: ' + validation.stderr)
             require(set(json.loads(validation.stdout)['splits']) == {'train','development','calibration','test'}, 'training requires all four splits')
             cases = train_cases(admission.parse_records(data))
-            examples = prepare_examples(args.binary, args.directory, args.model, pin, cases, tokenizer, config, temporary)
+            examples = prepare_examples(args.binary, args.directory, args.model, pin, cases,
+                                        tokenizer, config, temporary, objective=objective)
             export = temporary / 'export'
             task = {'folder': str(folder), 'export': str(export), 'examples': examples,
                     'steps': args.steps, 'learning_rate': args.learning_rate, 'seed': args.seed,
-                    'device': device}
+                    'device': device, 'objective': objective}
             task_path = temporary / 'task.json'
             task_path.write_text(json.dumps(task, allow_nan=False))
             result = run_training_worker(
@@ -253,7 +379,7 @@ def main():
                        'training_cases': len(cases), 'training_questions': len(examples),
                        'training_sources': [json.loads(source) for source in sorted({json.dumps(case['source'], sort_keys=True) for case in cases})],
                        'training_records_sha256': hashlib.sha256(json.dumps(cases, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode()).hexdigest(),
-                       'record_digest_encoding': 'python-json-sort-keys-array-v1', 'objective': 'complete-answer-token-nll-sum-v1',
+                       'record_digest_encoding': 'python-json-sort-keys-array-v1', 'objective': objective,
                        'runtime_versions': VERSIONS, 'device': device, 'precision': 'f32',
                        'input_format': 'tack-single-question-json-label-v1',
                        'optimizer': {'name': 'adamw', 'betas': [0.9, 0.999], 'eps': 1e-8, 'weight_decay': 0.01},

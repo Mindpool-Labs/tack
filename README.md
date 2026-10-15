@@ -841,13 +841,34 @@ supports at most 2,500 training questions and 10,000 optimizer steps. Reserved
 development, calibration, and final test questions never reach training preparation
 or the optimizer.
 
-The objective is the target-weighted sum of next-token negative log likelihood for
-the complete JSON label and its end token. Prompt predictions carry no loss.
-This teacher-forced objective is not a fitted probability calibration or a loss
-normalized over supplied choices. Each optimizer step uses one question; positive
-soft targets contribute their weights. Questions shuffle with a fixed seed each
+The default `answer-token` objective is the target-weighted sum of next-token
+negative log likelihood for each complete JSON label and its end token. Prompt
+predictions carry no loss. Positive soft targets contribute their weights. This
+teacher-forced objective is not probability calibration and is not normalized over
+the supplied choices.
+
+The opt-in `--objective candidate-distribution` objective scores every supplied
+label, including labels with zero target weight. For candidate `i`, it uses the
+negative sum of token log probabilities for the complete JSON label and end token,
+then minimizes `-sum(target_i * log_softmax(-NLL)_i)`. It does not divide by answer
+length. The trainer checks that each question has 2..256 unique nonempty labels,
+finite target weights in `[0, 1]`, and target weight sum within `1e-8` of one. It
+does not renormalize targets.
+
+Candidate-distribution training sets the model to evaluation mode so dropout is
+off. It first scores candidates without gradients, computes stable probabilities
+from detached CPU f64 scalars, then replays one candidate graph at a time with the
+exact loss gradient. It checks replay scores before each update. This bounds graph
+memory to one candidate, but needs two forwards per candidate and CPU scalar copies.
+The candidate loss is the categorical objective value, not the signed replay
+surrogate. Neither objective establishes model quality.
+
+Each optimizer step uses one question; questions shuffle with a fixed seed each
 epoch. AdamW updates full model weights with gradient clipping. Learning rate,
-step count, and seed are explicit or recorded defaults. CPU is the default.
+step count, and seed are explicit or recorded defaults. CPU is the default. The
+runner records the selected objective as `complete-answer-token-nll-sum-v1` or
+`complete-candidate-distribution-nll-v1`; older task files without an objective
+continue to use answer-token training.
 
 The decoder processes the full prompt and complete answer. For an answer of A
 tokens, including the end token, the trainer asks Qwen3 or Llama to project only

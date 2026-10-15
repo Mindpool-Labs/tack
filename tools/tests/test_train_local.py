@@ -262,6 +262,142 @@ class TrainingDeviceCliTests(unittest.TestCase):
             verify_model.assert_called_once()
 
 
+class TrainingObjectiveBoundaryTests(unittest.TestCase):
+    def test_cli_rejects_unknown_objective_before_data_access(self):
+        argv = ['train_local.py', 'unused-binary', 'missing.jsonl', 'missing-models',
+                '--model', 'qwen3-0.6b', '--output', 'unused-output', '--steps', '1',
+                '--max-seconds', '1', '--objective', 'unknown']
+        with patch.object(sys, 'argv', argv), patch.object(Path, 'open',
+                                                          side_effect=AssertionError('dataset read')):
+            with self.assertRaises(SystemExit) as raised:
+                train_local.main()
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_worker_objective_propagates_and_old_task_defaults(self):
+        from types import SimpleNamespace
+
+        class TinyModel:
+            def to(self, _device):
+                return self
+
+            def eval(self):
+                return self
+
+            def save_pretrained(self, folder, **_kwargs):
+                output = Path(folder)
+                output.mkdir(parents=True)
+                (output / 'model.safetensors').write_bytes(b'fixture')
+
+        for task_objective, expected in (
+                (None, train_local.ANSWER_TOKEN_OBJECTIVE),
+                ('complete-candidate-distribution-nll-v1',
+                 'complete-candidate-distribution-nll-v1')):
+            with self.subTest(objective=task_objective), tempfile.TemporaryDirectory() as temporary:
+                task = {'folder': temporary, 'export': str(Path(temporary) / 'export'),
+                        'examples': [], 'steps': 1, 'learning_rate': 0.001, 'seed': 17}
+                if task_objective is not None:
+                    task['objective'] = task_objective
+                task_path = Path(temporary) / 'task.json'
+                task_path.write_text(json.dumps(task))
+                torch_stub = SimpleNamespace(set_num_threads=Mock(), set_num_interop_threads=Mock(),
+                                             manual_seed=Mock(), float32='float32')
+                model_loader = Mock(return_value=TinyModel())
+                transformers_stub = SimpleNamespace(AutoModelForCausalLM=SimpleNamespace(
+                    from_pretrained=model_loader))
+                stdout = io.StringIO()
+                with patch.dict(sys.modules, {'torch': torch_stub,
+                                               'transformers': transformers_stub}), \
+                     patch.object(train_local, 'train_loop', return_value={
+                         'steps': 1, 'first_step_nll': 1.0, 'last_step_nll': 0.5}) as loop, \
+                     contextlib.redirect_stdout(stdout):
+                    train_local.worker(task_path)
+                self.assertEqual(loop.call_args.kwargs['objective'], expected)
+                self.assertEqual(json.loads(stdout.getvalue())['steps'], 1)
+                model_loader.assert_called_once()
+
+    def test_worker_rejects_unknown_objective_before_model_load(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as temporary:
+            task_path = Path(temporary) / 'task.json'
+            task_path.write_text(json.dumps({'objective': 'unknown'}))
+            model_loader = Mock()
+            transformers_stub = SimpleNamespace(AutoModelForCausalLM=SimpleNamespace(
+                from_pretrained=model_loader))
+            with patch.dict(sys.modules, {'transformers': transformers_stub}):
+                with self.assertRaisesRegex(ValueError, 'objective'):
+                    train_local.worker(task_path)
+            model_loader.assert_not_called()
+
+    def test_cli_objective_is_bound_into_task_and_manifest(self):
+        from types import SimpleNamespace
+
+        class TokenizerStub:
+            @staticmethod
+            def from_file(_path):
+                return TokenizerStub()
+
+            def no_padding(self):
+                pass
+
+            def no_truncation(self):
+                pass
+
+        for cli_value, expected in (
+                (None, train_local.ANSWER_TOKEN_OBJECTIVE),
+                ('candidate-distribution', 'complete-candidate-distribution-nll-v1')):
+            with self.subTest(objective=cli_value), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                model_dir = root / 'models' / 'qwen3-0.6b' / ('1' * 40)
+                model_dir.mkdir(parents=True)
+                (model_dir / 'config.json').write_text('{}')
+                dataset = root / 'dataset.jsonl'
+                dataset.write_text(''.join(json.dumps(case) + '\n'
+                                              for case in build_dataset.synthetic_cases(1)))
+                output = root / 'output'
+                argv = ['train_local.py', 'unused-binary', str(dataset), str(root / 'models'),
+                        '--model', 'qwen3-0.6b', '--output', str(output), '--steps', '1',
+                        '--max-seconds', '3']
+                if cli_value is not None:
+                    argv += ['--objective', cli_value]
+                manifest = {'models': {'qwen3-0.6b': {
+                    'revision': '1' * 40,
+                    'files': {'model.safetensors': {'sha256': 'a' * 64}}}}}
+                validation = subprocess.CompletedProcess(
+                    [], 0, json.dumps({'splits': dict.fromkeys(
+                        ('train', 'development', 'calibration', 'test'), 1)}), '')
+                captured = {}
+
+                def run_worker(command, _timeout, stderr=None):
+                    self.assertIsNone(stderr)
+                    task = json.loads(Path(command[-1]).read_text())
+                    captured['task_objective'] = task['objective']
+                    export = Path(task['export'])
+                    export.mkdir()
+                    (export / 'model.safetensors').write_bytes(b'fixture')
+                    return subprocess.CompletedProcess(
+                        command, 0, json.dumps({'steps': 1, 'first_step_nll': 1.0,
+                                                'last_step_nll': 0.5}), '')
+
+                stdout = io.StringIO()
+                with patch.object(sys, 'argv', argv), \
+                     patch.object(train_local.importlib.metadata, 'version',
+                                  side_effect=train_local.VERSIONS.__getitem__), \
+                     patch.object(train_local.model_assets, 'load_manifest', return_value=manifest), \
+                     patch.object(train_local.model_assets, 'verify_model'), \
+                     patch.dict(sys.modules, {'tokenizers': SimpleNamespace(Tokenizer=TokenizerStub)}), \
+                     patch.object(train_local.subprocess, 'run', return_value=validation), \
+                     patch.object(train_local, 'prepare_examples', return_value=[{
+                         'case_id': 'train', 'question_id': 'q', 'prompt_ids': [1],
+                         'answers': [{'label_id': 'yes', 'ids': [2], 'weight': 1.0}]}]), \
+                     patch.object(train_local, 'run_training_worker', side_effect=run_worker), \
+                     contextlib.redirect_stdout(stdout):
+                    self.assertEqual(train_local.main(), 0)
+                summary = json.loads(stdout.getvalue())
+                self.assertEqual(captured['task_objective'], expected)
+                self.assertEqual(summary['objective'], expected)
+
+
 @unittest.skipUnless(os.environ.get('TACK_TRAINING_TESTS'), 'set TACK_TRAINING_TESTS with pinned Python libraries')
 class TrainingGradientTests(unittest.TestCase):
     def test_train_loop_emits_bounded_flushed_progress_before_completion(self):
@@ -415,6 +551,232 @@ class TrainingGradientTests(unittest.TestCase):
         expected = torch.tensor([[[0,0,0], [1/3-0.25,1/3-0.75,1/3], [1/3,1/3,1/3-1], [0,0,0]]])
         torch.testing.assert_close(model.rows.grad,expected,rtol=0,atol=1e-6)
 
+    def assert_candidate_distribution_matches_full_graph(self, device):
+        import torch
+        from types import SimpleNamespace
+
+        class TinyCausalModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embedding = torch.nn.Embedding(16, 8)
+                self.dropout = torch.nn.Dropout(0.4)
+                self.lm_head = torch.nn.Linear(8, 16)
+
+            def forward(self, input_ids, use_cache, logits_to_keep=0):
+                logits = self.lm_head(self.dropout(self.embedding(input_ids)))
+                if logits_to_keep:
+                    logits = logits[:, -logits_to_keep:]
+                return SimpleNamespace(logits=logits)
+
+        scenarios = (
+            ([1, 2], [('alpha', [4, 6, 2], 1.0), ('beta', [4, 7, 8, 2], 0.0)]),
+            ([1, 2], [('alpha', [4, 6, 2], 0.2),
+                      ('beta', [4, 7, 8, 2], 0.3), ('gamma', [9, 2], 0.500000005)]),
+        )
+        for case_index, (prompt_ids, candidates) in enumerate(scenarios):
+            with self.subTest(device=device, candidates=len(candidates)):
+                torch.manual_seed(193 + case_index)
+                reference = TinyCausalModel().to(device).eval()
+                replayed = copy.deepcopy(reference)
+                weights = torch.tensor([weight for _label, _ids, weight in candidates],
+                                       dtype=torch.float64 if device == 'cpu' else torch.float32,
+                                       device=device)
+                candidate_scores = []
+                for _label, answer_ids, _weight in candidates:
+                    tokens = torch.tensor([prompt_ids + answer_ids], dtype=torch.long, device=device)
+                    logits = reference(input_ids=tokens, use_cache=False).logits
+                    nll = train_local.sequence_nll(logits, len(prompt_ids), answer_ids)
+                    candidate_scores.append(-nll)
+                scores = torch.stack(candidate_scores)
+                if device == 'cpu':
+                    scores = scores.to(dtype=torch.float64)
+                expected_loss = -(weights * torch.log_softmax(scores, dim=0)).sum()
+                expected_loss.backward()
+                reference_raw_grads = {
+                    name: parameter.grad.detach().clone()
+                    for name, parameter in reference.named_parameters()
+                }
+                torch.nn.utils.clip_grad_norm_(reference.parameters(), 1.0, error_if_nonfinite=True)
+
+                example = {'prompt_ids': prompt_ids, 'answers': [
+                    {'label_id': label, 'ids': answer_ids, 'weight': weight}
+                    for label, answer_ids, weight in candidates]}
+                replayed_raw_grads = {}
+                clip_grad_norm = torch.nn.utils.clip_grad_norm_
+
+                def capture_then_clip(parameters, *args, **kwargs):
+                    replayed_raw_grads.update({
+                        name: parameter.grad.detach().clone()
+                        for name, parameter in replayed.named_parameters()
+                    })
+                    return clip_grad_norm(parameters, *args, **kwargs)
+
+                with patch.object(torch.nn.utils, 'clip_grad_norm_',
+                                  side_effect=capture_then_clip):
+                    result = train_local.train_loop(
+                        replayed, [example], 1, 1e-8, 17,
+                        objective='complete-candidate-distribution-nll-v1')
+                self.assertFalse(replayed.training, 'candidate objective must disable dropout')
+                self.assertAlmostEqual(result['first_step_nll'], float(expected_loss.detach()), places=5)
+                ref_params = dict(reference.named_parameters())
+                actual_params = dict(replayed.named_parameters())
+                self.assertEqual(ref_params.keys(), actual_params.keys())
+                self.assertEqual(reference_raw_grads.keys(), replayed_raw_grads.keys())
+                for name in ref_params:
+                    self.assertIsNotNone(actual_params[name].grad, name)
+                    torch.testing.assert_close(replayed_raw_grads[name],
+                                               reference_raw_grads[name],
+                                               rtol=2e-4, atol=2e-5, msg=name)
+                    torch.testing.assert_close(actual_params[name].grad, ref_params[name].grad,
+                                               rtol=2e-4, atol=2e-5, msg=name)
+                # The zero-target beta alternative still receives a gradient.
+                if case_index == 0:
+                    self.assertNotEqual(float(replayed.lm_head.bias.grad[8]), 0.0)
+
+    def test_candidate_distribution_matches_full_graph_loss_and_all_gradients(self):
+        self.assert_candidate_distribution_matches_full_graph('cpu')
+
+    def test_candidate_distribution_terms_are_offset_and_order_invariant(self):
+        import math
+        nlls = [4.5, 1.25, 7.0]
+        weights = [0.2, 0.3, 0.500000005]
+        loss, probabilities, coefficients = train_local.candidate_distribution_terms(nlls, weights)
+        shifted_loss, shifted_probabilities, _ = train_local.candidate_distribution_terms(
+            [value + 1_000_000_000_000.0 for value in nlls], weights)
+        order = [2, 0, 1]
+        permuted_loss, permuted_probabilities, permuted_coefficients = \
+            train_local.candidate_distribution_terms([nlls[i] for i in order],
+                                                     [weights[i] for i in order])
+        self.assertAlmostEqual(loss, shifted_loss, delta=2e-12)
+        self.assertAlmostEqual(loss, permuted_loss, delta=2e-12)
+        for index, source_index in enumerate(order):
+            self.assertAlmostEqual(probabilities[source_index], permuted_probabilities[index], places=12)
+            self.assertAlmostEqual(coefficients[source_index], permuted_coefficients[index], places=12)
+        self.assertAlmostEqual(math.fsum(probabilities), 1.0, places=12)
+        self.assertAlmostEqual(math.fsum(coefficients), 0.0, places=12)
+
+        extreme_loss, extreme_probabilities, extreme_coefficients = \
+            train_local.candidate_distribution_terms([1e20, 1e20], [1.0, 0.0])
+        self.assertAlmostEqual(extreme_loss, math.log(2.0), places=12)
+        self.assertEqual(extreme_probabilities, [0.5, 0.5])
+        self.assertEqual(extreme_coefficients, [0.5, -0.5])
+
+    def test_candidate_preflight_rejects_invalid_counts_weights_and_ids(self):
+        import torch
+        from types import SimpleNamespace
+
+        class NoForward(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(1))
+                self.calls = 0
+
+            def forward(self, **_kwargs):
+                self.calls += 1
+                raise AssertionError('invalid candidates must fail before model forward')
+
+        good = [{'label_id': 'a', 'ids': [2], 'weight': 0.5},
+                {'label_id': 'b', 'ids': [3, 2], 'weight': 0.5}]
+        invalid = [
+            ([{'label_id': 'a', 'ids': [2], 'weight': 1.0}], '2..256'),
+            (good * 129, '2..256'),
+            ([good[0], {'label_id': 'b', 'ids': [3], 'weight': float('nan')}], 'finite'),
+            ([good[0], {'label_id': 'b', 'ids': [3], 'weight': -0.1}], '0..1'),
+            ([good[0], {'label_id': 'b', 'ids': [3], 'weight': 0.4}], 'sum'),
+            ([good[0], {'label_id': 'a', 'ids': [3], 'weight': 0.5}], 'unique'),
+            ([good[0], {'label_id': 'b', 'ids': [2], 'weight': 0.5}], 'token sequences'),
+            ([good[0], {'label_id': '', 'ids': [3], 'weight': 0.5}], 'nonempty'),
+            ([good[0], {'label_id': 'b', 'ids': [], 'weight': 0.5}], 'nonempty'),
+        ]
+        for answers, message in invalid:
+            with self.subTest(message=message, count=len(answers)):
+                model = NoForward()
+                with self.assertRaisesRegex(ValueError, message):
+                    train_local.train_loop(
+                        model, [{'prompt_ids': [1], 'answers': answers}], 1, 0.001, 17,
+                        objective='complete-candidate-distribution-nll-v1')
+                self.assertEqual(model.calls, 0)
+
+    def test_candidate_preparation_keeps_zero_target_and_question_order(self):
+        from types import SimpleNamespace
+        import hashlib
+
+        pin = {'revision': 'v1', 'files': {'tokenizer.json': {'sha256': 'tokenizer'},
+                                         'tokenizer_config.json': {'sha256': 'template'}}}
+
+        class TokenizerStub:
+            def token_to_id(self, _token):
+                return 9
+
+            def get_added_tokens_decoder(self):
+                return {9: SimpleNamespace(special=True)}
+
+            def encode(self, text, **_kwargs):
+                return SimpleNamespace(ids=[3] if text == '"no"' else [4] if text == '"yes"' else [1])
+
+        def prepare(*args, **kwargs):
+            request = json.loads(Path(args[0][-1]).read_text())
+            return subprocess.CompletedProcess(args[0], 0, json.dumps({
+                'model': 'fixture', 'revision': 'v1', 'format': 'tack-single-question-json-label-v1',
+                'tokenizer_version': '0.23.2', 'tokenizer_sha256': 'tokenizer', 'template_sha256': 'template',
+                'questions': [{'question_id': key, 'messages': [{}, {'content': json.dumps({
+                    'version': 1, 'state': request['state'], 'questions': {key: question}})}],
+                    'prompt': 'prompt', 'token_ids': [1], 'token_count': 1,
+                    'prompt_sha256': hashlib.sha256(b'prompt').hexdigest()}
+                    for key, question in sorted(request['questions'].items())]}), '')
+
+        case = {'id': 'train', 'split': 'train',
+                'request': {'version': 1, 'state': {'x': 1},
+                            'questions': {'decision': {'type': 'yes_no', 'instructions': 'Is x true?'}}},
+                'targets': {'decision': {'no': 0.0, 'yes': 1.0}}}
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch.object(train_local.subprocess, 'run', side_effect=prepare):
+            root = Path(temporary)
+            examples = train_local.prepare_examples(
+                (root / 'binary'), root, 'fixture', pin, [case], TokenizerStub(),
+                {'eos_token_id': 9, 'max_position_embeddings': 32}, root,
+                objective='complete-candidate-distribution-nll-v1')
+        self.assertEqual([answer['label_id'] for answer in examples[0]['answers']], ['no', 'yes'])
+        self.assertEqual([answer['weight'] for answer in examples[0]['answers']], [0.0, 1.0])
+        self.assertEqual([answer['ids'] for answer in examples[0]['answers']], [[3, 9], [4, 9]])
+
+    def test_candidate_distribution_reduces_wrong_label_preference(self):
+        import torch
+        from types import SimpleNamespace
+
+        class TinyCausalModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embedding = torch.nn.Embedding(12, 8)
+                self.lm_head = torch.nn.Linear(8, 12)
+
+            def forward(self, input_ids, use_cache, logits_to_keep=0):
+                logits = self.lm_head(self.embedding(input_ids))
+                if logits_to_keep:
+                    logits = logits[:, -logits_to_keep:]
+                return SimpleNamespace(logits=logits)
+
+        torch.manual_seed(17)
+        model = TinyCausalModel()
+        example = {'prompt_ids': [1, 2], 'answers': [
+            {'label_id': 'gold', 'ids': [4, 2], 'weight': 1.0},
+            {'label_id': 'wrong', 'ids': [5, 2], 'weight': 0.0}]}
+        result = train_local.train_loop(
+            model, [example], 20, 0.03, 17,
+            objective='complete-candidate-distribution-nll-v1')
+        self.assertLess(result['last_step_nll'], result['first_step_nll'])
+
+        def margin():
+            model.eval()
+            values = []
+            for answer in example['answers']:
+                ids = example['prompt_ids'] + answer['ids']
+                logits = model(input_ids=torch.tensor([ids]), use_cache=False).logits
+                values.append(float(train_local.sequence_nll(logits, len(example['prompt_ids']),
+                                                              answer['ids']).detach()))
+            return values[1] - values[0]
+        self.assertGreater(margin(), 0.0)
+
     def check_orchestration_failure(self, preparation_fails):
         from tokenizers import Tokenizer
         from tokenizers.models import WordLevel
@@ -520,6 +882,12 @@ class MpsTrainingTests(unittest.TestCase):
             self.skipTest('PyTorch MPS is not available')
         TrainingGradientTests().assert_full_and_projected_gradients_match('mps')
 
+    def test_candidate_distribution_matches_full_graph_loss_and_all_gradients_on_mps(self):
+        import torch
+        if not torch.backends.mps.is_available():
+            self.skipTest('PyTorch MPS is not available')
+        TrainingGradientTests().assert_candidate_distribution_matches_full_graph('mps')
+
     def test_worker_trains_on_mps_and_exports_cpu_reloadable_f32_safetensors(self):
         import torch
         if not torch.backends.mps.is_available():
@@ -555,7 +923,7 @@ sys.path.insert(0, str(tools))
 import train_local
 task_path, report_path = map(Path, sys.argv[1:3])
 train = train_local.train_loop
-def checked_train_loop(model, *args):
+def checked_train_loop(model, *args, **kwargs):
     import torch
     params = list(model.parameters())
     assert params and all(p.device.type == 'mps' for p in params), 'worker model is not on MPS'
@@ -568,7 +936,7 @@ def checked_train_loop(model, *args):
         input_devices.append(ids.device.type)
     hook = model.register_forward_pre_hook(check_input, with_kwargs=True)
     try:
-        result = train(model, *args)
+        result = train(model, *args, **kwargs)
     finally:
         hook.remove()
     report = {
