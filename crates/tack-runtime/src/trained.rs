@@ -134,10 +134,13 @@ fn validate_record(record: &TrainingRecord, base: &ModelPin) -> Result<(), Valid
     require(
         record.input_format == INPUT_FORMAT
             && record.record_digest_encoding == "python-json-sort-keys-array-v1"
-            && record.objective == "complete-answer-token-nll-sum-v1"
+            && matches!(
+                record.objective.as_str(),
+                "complete-answer-token-nll-sum-v1" | "complete-candidate-distribution-nll-v1"
+            )
             && matches!(record.device.as_str(), "cpu" | "mps")
             && record.precision == "f32",
-        "unsupported training format or method",
+        "unsupported training format or objective",
     )?;
     require(
         record.learning_rate.is_finite()
@@ -409,6 +412,24 @@ mod tests {
             validate_record(&record, &f.pin).is_err(),
             "accepted MPS/f16 training"
         );
+    }
+
+    #[test]
+    fn training_objective_accepts_known_versions_and_rejects_unknown() {
+        let f = Fixture::new();
+        let mut record: TrainingRecord = serde_json::from_value(f.record.clone()).unwrap();
+        for objective in [
+            "complete-answer-token-nll-sum-v1",
+            "complete-candidate-distribution-nll-v1",
+        ] {
+            record.objective = objective.into();
+            assert!(
+                validate_record(&record, &f.pin).is_ok(),
+                "rejected {objective}"
+            );
+        }
+        record.objective = "unknown-objective".into();
+        assert!(validate_record(&record, &f.pin).is_err());
     }
 
     #[test]
