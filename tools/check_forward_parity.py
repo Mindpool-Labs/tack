@@ -107,7 +107,7 @@ def verify_export(binary, directory, key, pin):
     require(result.returncode == 0 and bool(result.stdout), 'trained verification failed: ' + result.stderr)
     identity = json.loads(result.stdout, object_pairs_hook=model_assets.unique_object)
     require(identity['base_model'] == key and identity['base_revision'] == pin['revision'] and
-            identity['base_weights_sha256'] == pin['files']['model.safetensors']['sha256'] and
+            identity['base_weights_sha256'] == model_assets.weights_sha256(pin) and
             identity['quality_accepted'] is False, 'trained base identity differs')
     return identity
 
@@ -159,7 +159,7 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("directory", type=Path, help="base asset root, or a pilot export with --trained")
     parser.add_argument("--trained", action="store_true", help="check one verified pilot export; requires --model")
-    parser.add_argument("--model", choices=("qwen3-0.6b", "smollm2-360m-instruct"))
+    parser.add_argument("--model", choices=("qwen3-0.6b", "smollm2-360m-instruct", "qwen3-1.7b", "qwen3-4b-instruct-2507"))
     parser.add_argument("--cached", action="store_true", help="check isolated prefix-cache scoring")
     parser.add_argument("--wide-labels", action="store_true", help="add a 77-label fixture; requires --cached")
     parser.add_argument("--device", choices=('cpu', 'metal'), default='cpu')
@@ -196,7 +196,7 @@ def main():
                                     env={**os.environ, "RAYON_NUM_THREADS": "4", "TACK_DEVICE": args.device})
             require(result.returncode == 0 and bool(result.stdout), "Rust forward check failed: " + result.stderr)
             report = json.loads(result.stdout)
-            expected_weights = trained['weights_sha256'] if trained else pin['files']['model.safetensors']['sha256']
+            expected_weights = trained['weights_sha256'] if trained else model_assets.weights_sha256(pin)
             check_runtime_identity(report, args.device, args.cpu_backend, expected_weights)
             if args.cached:
                 path.write_text(json.dumps(fixtures(), ensure_ascii=False), encoding='utf-8')

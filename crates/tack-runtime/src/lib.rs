@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -55,6 +55,8 @@ struct Manifest {
 struct ModelPin {
     revision: String,
     model_type: String,
+    #[serde(default)]
+    chat_profile: Option<String>,
     files: BTreeMap<String, FilePin>,
 }
 #[derive(Debug, Clone, Deserialize)]
@@ -62,6 +64,89 @@ struct FilePin {
     sha256: String,
     size: u64,
     role: String,
+}
+
+impl ModelPin {
+    fn validate_weight_layout(&self) -> Result<(), ValidationError> {
+        let mut weights: Vec<_> = self
+            .files
+            .iter()
+            .filter(|(_, pin)| pin.role == "weights")
+            .map(|(name, _)| name.as_str())
+            .collect();
+        weights.sort_unstable();
+        if weights.as_slice() == ["model.safetensors"] {
+            if self.files.keys().any(|name| {
+                name == "model.safetensors.index.json"
+                    || (name.starts_with("model-") && name.ends_with(".safetensors"))
+            }) {
+                return Err(error("mixed single-file and sharded weight layout"));
+            }
+            return Ok(());
+        }
+        if !(2..=8).contains(&weights.len())
+            || self.files.contains_key("model.safetensors")
+            || self
+                .files
+                .get("model.safetensors.index.json")
+                .is_none_or(|pin| pin.role != "metadata" || pin.size == 0 || pin.size > 1_048_576)
+        {
+            return Err(error("invalid sharded weight layout"));
+        }
+        for (index, name) in weights.iter().enumerate() {
+            if *name != format!("model-{:05}-of-{:05}.safetensors", index + 1, weights.len())
+                || self.files[*name].role != "weights"
+                || self.files[*name].size == 0
+                || self.files[*name].size > 4_000_000_000
+            {
+                return Err(error("invalid sharded weight filename or size"));
+            }
+        }
+        if weights
+            .iter()
+            .map(|name| self.files[*name].size)
+            .sum::<u64>()
+            > 12_000_000_000
+        {
+            return Err(error("sharded weights exceed 12 GB"));
+        }
+        if self.files.keys().any(|name| {
+            (name.ends_with(".safetensors") && !weights.contains(&name.as_str()))
+                || (name.ends_with(".safetensors.index.json")
+                    && name != "model.safetensors.index.json")
+        }) {
+            return Err(error("unverified safetensors file pin"));
+        }
+        Ok(())
+    }
+
+    #[cfg(any(feature = "checkpoint", test))]
+    fn weights_sha256(&self) -> Result<String, ValidationError> {
+        self.validate_weight_layout()?;
+        let weights: Vec<_> = self
+            .files
+            .iter()
+            .filter(|(_, pin)| pin.role == "weights")
+            .collect();
+        if weights.len() == 1 && weights[0].0 == "model.safetensors" {
+            return Ok(weights[0].1.sha256.clone());
+        }
+        if weights.len() < 2 || !self.files.contains_key("model.safetensors.index.json") {
+            return Err(error("invalid pinned weight set"));
+        }
+        let mut names: Vec<&str> = weights.iter().map(|(name, _)| name.as_str()).collect();
+        names.push("model.safetensors.index.json");
+        names.sort_unstable();
+        let mut content = String::from("tack-weight-set-v1\n");
+        for name in names {
+            let pin = self
+                .files
+                .get(name)
+                .ok_or_else(|| error("invalid pinned weight set"))?;
+            content.push_str(&format!("{}\t{}\t{}\n", name, pin.size, pin.sha256));
+        }
+        Ok(digest(content.as_bytes()))
+    }
 }
 
 fn error(message: impl Into<String>) -> ValidationError {
@@ -84,6 +169,7 @@ pub fn render_chat(kind: &str, system: &str, user: &str) -> Result<String, Valid
     let mut prompt = format!("<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n");
     match kind {
         "qwen3" => prompt.push_str("<think>\n\n</think>\n\n"),
+        "qwen3-instruct" => (),
         "llama" => (),
         _ => return Err(error("unsupported chat profile")),
     }
@@ -231,6 +317,13 @@ impl LocalTokenizer {
             .get(key)
             .ok_or_else(|| error("unknown model key"))?
             .clone();
+        if pin
+            .chat_profile
+            .as_deref()
+            .is_some_and(|profile| profile != "qwen3-instruct" || pin.model_type != "qwen3")
+        {
+            return Err(error("unsupported chat profile"));
+        }
         let folder = root.join(key).join(&pin.revision);
         for path in [root, root.join(key).as_path(), folder.as_path()] {
             if path.is_symlink() {
@@ -246,6 +339,18 @@ impl LocalTokenizer {
         folder: PathBuf,
         trained: Option<TrainedIdentity>,
     ) -> Result<Self, ValidationError> {
+        pin.validate_weight_layout()?;
+        let expected: BTreeSet<_> = pin.files.keys().map(String::as_str).collect();
+        for entry in std::fs::read_dir(&folder).map_err(|_| error("cannot read model directory"))? {
+            let entry = entry.map_err(|_| error("cannot read model directory entry"))?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if (name.ends_with(".safetensors") || name.ends_with(".safetensors.index.json"))
+                && !expected.contains(name.as_ref())
+            {
+                return Err(error("unverified safetensors file in model directory"));
+            }
+        }
         #[cfg(feature = "checkpoint")]
         let device = DeviceSelection::from_environment()?;
         let mut tokenizer_bytes = Vec::new();
@@ -282,7 +387,10 @@ impl LocalTokenizer {
         let mut questions = Vec::new();
         for question in question_messages(request)? {
             let prompt = render_chat(
-                &self.pin.model_type,
+                self.pin
+                    .chat_profile
+                    .as_deref()
+                    .unwrap_or(&self.pin.model_type),
                 &question.messages[0].content,
                 &question.messages[1].content,
             )?;
@@ -415,5 +523,89 @@ mod tests {
                 .contains("symlink"));
         }
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn chat_profiles_keep_qwen_bytes_and_omit_instruct_thinking_block() {
+        let legacy = render_chat("qwen3", "sys", "user").unwrap();
+        assert!(legacy.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+        let instruct = render_chat("qwen3-instruct", "sys", "user").unwrap();
+        assert!(instruct.ends_with("<|im_start|>assistant\n"));
+        assert!(!instruct.contains("<think>"));
+    }
+
+    #[test]
+    fn sharded_weight_identity_is_stable_and_single_file_identity_is_unchanged() {
+        let single = ModelPin {
+            revision: "r".into(),
+            model_type: "qwen3".into(),
+            chat_profile: None,
+            files: BTreeMap::from([(
+                "model.safetensors".into(),
+                FilePin {
+                    sha256: "a".repeat(64),
+                    size: 10,
+                    role: "weights".into(),
+                },
+            )]),
+        };
+        assert_eq!(single.weights_sha256().unwrap(), "a".repeat(64));
+        let sharded = ModelPin {
+            revision: "r".into(),
+            model_type: "qwen3".into(),
+            chat_profile: None,
+            files: BTreeMap::from([
+                (
+                    "model-00001-of-00002.safetensors".into(),
+                    FilePin {
+                        sha256: "b".repeat(64),
+                        size: 11,
+                        role: "weights".into(),
+                    },
+                ),
+                (
+                    "model-00002-of-00002.safetensors".into(),
+                    FilePin {
+                        sha256: "c".repeat(64),
+                        size: 12,
+                        role: "weights".into(),
+                    },
+                ),
+                (
+                    "model.safetensors.index.json".into(),
+                    FilePin {
+                        sha256: "d".repeat(64),
+                        size: 13,
+                        role: "metadata".into(),
+                    },
+                ),
+            ]),
+        };
+        assert_eq!(
+            sharded.weights_sha256().unwrap(),
+            "895d5d0666b2d16a71f925a96547436fb342daa49849d45937ae8939f2b699be"
+        );
+    }
+
+    #[test]
+    fn embedded_manifest_admits_pinned_qwen_shards_and_profiles() {
+        let manifest: Manifest =
+            tack_core::parse_json(include_str!("../../../tools/models.json")).unwrap();
+        let old = manifest.models.get("qwen3-0.6b").unwrap();
+        let one_seven = manifest.models.get("qwen3-1.7b").unwrap();
+        let four_b = manifest.models.get("qwen3-4b-instruct-2507").unwrap();
+        assert_eq!(
+            old.weights_sha256().unwrap(),
+            "f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b"
+        );
+        assert_eq!(
+            one_seven.weights_sha256().unwrap(),
+            "83a10dc1984f00f864dfd5cea1160a87ce2213b9993edecb961bf3fbb8524a4e"
+        );
+        assert_eq!(
+            four_b.weights_sha256().unwrap(),
+            "a9dab92a31d35c17375bb311dca75b15944b75d0cc63beccdca5eb54af979f91"
+        );
+        assert_eq!(four_b.chat_profile.as_deref(), Some("qwen3-instruct"));
     }
 }

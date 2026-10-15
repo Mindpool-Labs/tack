@@ -1026,10 +1026,11 @@ TACK_TRAINING_TESTS=1 .venv/bin/python -m unittest discover -s tools/tests -p te
 ```
 
 `tools/models.json` pins full upstream commit hashes, file sizes, and SHA-256
-hashes for both candidates. The model cards record the declared Apache-2.0 licence.
+hashes for the candidates. The model cards record the declared Apache-2.0 licence.
 Qwen also supplies a separate licence file. SmolLM2's pinned repository has no
 separate licence file; its model card is the licence evidence. The weight hashes
-come from upstream file metadata and were checked against local downloads.
+come from upstream file metadata. The original two weight files were checked
+against local downloads; the larger candidates still need that check.
 
 The metadata and weight fetch commands are separate network actions. Existing files
 are checked and never overwritten. All runtime commands read local files only.
@@ -1048,6 +1049,31 @@ revisions, unsupported paths, duplicate manifest keys, symlink files or model
 directories, missing metadata, and size or checksum mismatches. Weight downloads
 are streamed to temporary files and published only after size and hash checks.
 A failed download leaves no partial model file. Assets stay in ignored `data/`.
+
+Two larger pretrained candidates are pinned for an inference-first comparison:
+`qwen3-1.7b` at `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e` and
+`qwen3-4b-instruct-2507` at `cdbee75f17c01a7cc42f958dc650907174af0554`.
+Both use split safetensors files. Their total pinned weight sizes are
+4,063,515,592 and 8,044,982,000 bytes. Licence, tokenizer, configuration, and index
+metadata have been downloaded and checked. Actual weight loading, prediction
+parity, and quality acceptance remain separate gates. Neither candidate is
+accepted by adding its pins.
+
+The asset tools support two to eight consecutively numbered shards, with at most
+4 GB per shard, 12 GB of weights per model, a 1 MiB index, and 16 MB per shard
+header. They reject mixed single-file/sharded layouts and unpinned safetensors
+files. Every file has a size and hash pin. The index must match the actual tensor
+names, shard locations, and payload size; duplicate keys or tensors fail. Valid
+parts of an interrupted download are retained and checked before fetching missing
+parts. Rust loads owned, verified buffers rather than reopening unchecked files.
+
+Single-file model identities keep their original weight-file SHA-256. A sharded
+identity is SHA-256 of ASCII `tack-weight-set-v1\n`, followed by rows sorted by
+filename for the index and all shards. Each row is `name\tsize\tsha256\n`.
+Python and Rust use the same encoding. The 4B model uses the pinned
+`qwen3-instruct` profile, which omits the empty thinking block. Existing model
+prompt bytes stay unchanged. Training still supports only the original two
+models; loading a trained export from a sharded base fails explicitly.
 
 ## Local Rust compatibility checks
 

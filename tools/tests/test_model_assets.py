@@ -37,6 +37,32 @@ class ModelAssetTests(unittest.TestCase):
                 (folder / name).write_bytes(value)
         return manifest, folder, content
 
+    def sharded_fixture(self, root):
+        manifest, folder, content = self.fixture(root)
+        model = manifest["models"]["fixture"]
+        model["model_type"] = "qwen3"
+        config = b'{"model_type":"qwen3","vocab_size":3,"num_hidden_layers":2}'
+        (folder / "config.json").write_bytes(config)
+        model["files"]["config.json"].update(size=len(config), sha256=hashlib.sha256(config).hexdigest())
+        model["files"].pop("model.safetensors")
+        names = ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]
+        tensor_names = ["layer.a", "layer.b"]
+        shards = {}
+        for filename, tensor in zip(names, tensor_names):
+            header = json.dumps({tensor: {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}},
+                                separators=(",", ":")).encode()
+            shards[filename] = len(header).to_bytes(8, "little") + header + b"data"
+            (folder / filename).write_bytes(shards[filename])
+            model["files"][filename] = {"sha256": hashlib.sha256(shards[filename]).hexdigest(),
+                                         "size": len(shards[filename]), "role": "weights"}
+        index = json.dumps({"metadata": {"total_size": 8},
+                            "weight_map": dict(zip(tensor_names, names))}, separators=(",", ":")).encode()
+        (folder / "model.safetensors.index.json").write_bytes(index)
+        model["files"]["model.safetensors.index.json"] = {
+            "sha256": hashlib.sha256(index).hexdigest(), "size": len(index), "role": "metadata"}
+        del content["model.safetensors"]
+        return manifest, folder, shards
+
     def test_verification_is_offline_and_does_not_claim_inference(self):
         with tempfile.TemporaryDirectory() as directory:
             manifest, _, _ = self.fixture(Path(directory))
@@ -207,6 +233,169 @@ class ModelAssetTests(unittest.TestCase):
             pin.update(size=len(content), sha256=hashlib.sha256(content).hexdigest())
             with patch.object(assets.urllib.request, "urlopen", return_value=BoundedStream(content)):
                 self.assertTrue(assets.fetch_weights(manifest, "fixture", root)["weights_present"])
+
+    def test_sharded_assets_verify_index_headers_and_weight_set_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest, folder, _ = self.sharded_fixture(root)
+            model = manifest["models"]["fixture"]
+            assets.validate_manifest(manifest)
+            summary = assets.verify_model(manifest, "fixture", root, require_weights=True)
+            self.assertTrue(summary["weights_present"])
+            self.assertEqual(len(assets.weights_sha256(model)), 64)
+            index_path = folder / "model.safetensors.index.json"
+            original_index = index_path.read_bytes()
+            wrong_map = json.dumps({"metadata": {"total_size": 8}, "weight_map": {
+                "layer.a": "model-00002-of-00002.safetensors",
+                "layer.b": "model-00001-of-00002.safetensors"}}, separators=(",", ":")).encode()
+            index_path.write_bytes(wrong_map)
+            index_pin = model["files"][index_path.name]
+            index_pin.update(size=len(wrong_map), sha256=hashlib.sha256(wrong_map).hexdigest())
+            with self.assertRaisesRegex(ValueError, "differs from shard headers"):
+                assets.verify_model(manifest, "fixture", root)
+            index_path.write_bytes(original_index)
+            index_pin.update(size=len(original_index), sha256=hashlib.sha256(original_index).hexdigest())
+            (folder / "model-00002-of-00002.safetensors").unlink()
+            self.assertFalse(assets.verify_model(manifest, "fixture", root)["weights_present"])
+            with self.assertRaisesRegex(ValueError, "missing"):
+                assets.verify_model(manifest, "fixture", root, require_weights=True)
+
+    def test_weight_identity_keeps_single_file_and_matches_shard_set_contract(self):
+        self.assertEqual(assets.weights_sha256({"files": {"model.safetensors": {
+            "sha256": "a" * 64, "size": 10, "role": "weights"}}}), "a" * 64)
+        pin = {"files": {
+            "model-00001-of-00002.safetensors": {"sha256": "b" * 64, "size": 11, "role": "weights"},
+            "model-00002-of-00002.safetensors": {"sha256": "c" * 64, "size": 12, "role": "weights"},
+            "model.safetensors.index.json": {"sha256": "d" * 64, "size": 13, "role": "metadata"},
+        }}
+        self.assertEqual(assets.weights_sha256(pin),
+                         "895d5d0666b2d16a71f925a96547436fb342daa49849d45937ae8939f2b699be")
+
+    def test_sharded_index_inspection_uses_the_verified_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest, folder, shards = self.sharded_fixture(root)
+            for name in shards:
+                (folder / name).unlink()
+            index_path = folder / "model.safetensors.index.json"
+            changed = json.dumps({"metadata": {"total_size": 9}, "weight_map": {
+                "layer.a": "model-00001-of-00002.safetensors",
+                "layer.b": "model-00002-of-00002.safetensors"}}, separators=(",", ":")).encode()
+            original_check = assets.check_file
+
+            def replace_after_check(path, pin):
+                original_check(path, pin)
+                if path.name == index_path.name:
+                    index_path.write_bytes(changed)
+
+            with patch.object(assets, "check_file", side_effect=replace_after_check):
+                with self.assertRaisesRegex(ValueError, "checksum"):
+                    assets.verify_model(manifest, "fixture", root)
+
+    def test_pinned_index_reads_are_bounded_and_reject_oversize_or_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest, folder, _ = self.sharded_fixture(root)
+            model = manifest["models"]["fixture"]
+            pin = model["files"]["model.safetensors.index.json"]
+            read = assets.os.read
+            sizes = []
+
+            def bounded_read(descriptor, size):
+                self.assertGreater(size, 0)
+                self.assertLessEqual(size, assets.INDEX_LIMIT + 1)
+                sizes.append(size)
+                return read(descriptor, size)
+
+            with patch.object(assets.os, "read", side_effect=bounded_read):
+                self.assertEqual(assets.read_pinned_index(folder, model),
+                                 (folder / "model.safetensors.index.json").read_bytes())
+            self.assertTrue(sizes)
+
+            saved_size = pin["size"]
+            pin["size"] = assets.INDEX_LIMIT + 1
+            with patch.object(assets.os, "open", side_effect=AssertionError("opened oversize index")):
+                with self.assertRaisesRegex(ValueError, "invalid safetensors index size"):
+                    assets.read_pinned_index(folder, model)
+            pin["size"] = saved_size
+
+            index_path = folder / "model.safetensors.index.json"
+            outside = root / "outside-index"
+            outside.write_bytes(index_path.read_bytes())
+            index_path.unlink()
+            index_path.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "safely open"):
+                assets.read_pinned_index(folder, model)
+
+    def test_builtin_larger_model_pins_validate_without_changing_old_single_weight_digests(self):
+        manifest = assets.load_manifest()
+        self.assertEqual(assets.weights_sha256(manifest["models"]["qwen3-0.6b"]),
+                         "f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b")
+        self.assertEqual(len(assets.weight_files(manifest["models"]["qwen3-1.7b"])), 2)
+        instruct = manifest["models"]["qwen3-4b-instruct-2507"]
+        self.assertEqual(len(assets.weight_files(instruct)), 3)
+        self.assertEqual(instruct["chat_profile"], "qwen3-instruct")
+
+    def test_sharded_assets_reject_bad_map_duplicate_keys_and_unpinned_single_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest, folder, _ = self.sharded_fixture(root)
+            index_path = folder / "model.safetensors.index.json"
+            index_path.write_text('{"metadata":{"total_size":8},"weight_map":{"layer.a":"missing"}}')
+            pin = manifest["models"]["fixture"]["files"][index_path.name]
+            raw = index_path.read_bytes()
+            pin.update(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+            with self.assertRaisesRegex(ValueError, "weight_map"):
+                assets.verify_model(manifest, "fixture", root)
+            index_path.write_text('{"metadata":{"total_size":8,"total_size":8},"weight_map":{}}')
+            raw = index_path.read_bytes()
+            pin.update(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                assets.verify_model(manifest, "fixture", root)
+            (folder / "model.safetensors").write_bytes(b"unverified")
+            (folder / "model.safetensors.index.json").write_text(
+                json.dumps({"metadata": {"total_size": 8}, "weight_map": {"layer.a": "model-00001-of-00002.safetensors", "layer.b": "model-00002-of-00002.safetensors"}}))
+            with self.assertRaisesRegex(ValueError, "unverified"):
+                assets.verify_model(manifest, "fixture", root)
+            with patch.object(assets.urllib.request, "urlopen", side_effect=AssertionError("network")):
+                with self.assertRaisesRegex(ValueError, "unverified"):
+                    assets.fetch_metadata(manifest, "fixture", root)
+
+    def test_sharded_weight_fetch_resumes_valid_parts_and_never_claims_partial_set(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest, folder, shards = self.sharded_fixture(root)
+            for name in shards:
+                (folder / name).unlink()
+
+            def fetch(url, timeout):
+                filename = url.rsplit("/", 1)[-1]
+                return io.BytesIO(shards[filename])
+
+            with patch.object(assets.urllib.request, "urlopen", side_effect=fetch) as mocked:
+                report = assets.fetch_weights(manifest, "fixture", root)
+            self.assertTrue(report["weights_present"])
+            self.assertEqual(mocked.call_count, 2)
+            for name, content in shards.items():
+                self.assertEqual((folder / name).read_bytes(), content)
+
+            for name in shards:
+                (folder / name).unlink()
+            calls = 0
+
+            def fail_second(url, timeout):
+                nonlocal calls
+                calls += 1
+                filename = url.rsplit("/", 1)[-1]
+                return io.BytesIO(shards[filename] if calls == 1 else b"bad")
+
+            with patch.object(assets.urllib.request, "urlopen", side_effect=fail_second):
+                with self.assertRaisesRegex(ValueError, "size|checksum"):
+                    assets.fetch_weights(manifest, "fixture", root)
+            self.assertTrue((folder / "model-00001-of-00002.safetensors").is_file())
+            self.assertFalse((folder / "model-00002-of-00002.safetensors").exists())
+            self.assertFalse(assets.verify_model(manifest, "fixture", root)["weights_present"])
+            self.assertEqual(list(folder.glob(".download-*")), [])
 
 
 if __name__ == "__main__":
