@@ -1083,6 +1083,56 @@ Python and Rust use the same encoding. The 4B model uses the pinned
 prompt bytes stay unchanged. Training still supports only the original two
 models; loading a trained export from a sharded base fails explicitly.
 
+### Larger candidate measurements
+
+Both larger checkpoints now load on CPU. Python, Rust CPU, and Metal f32
+prediction parity passed on seven authored questions, including 77 options and
+566 answer tokens. Repeated requests, prefix-cache scores, and top labels matched.
+The largest probability differences from Python were 0.000000362 for 1.7B and
+0.0000263 for 4B, below the fixed 0.0001 tolerance. These checks establish runtime
+agreement on those inputs, not answer quality. All 112 Rust tests and 129 Python
+tests passed, including four MPS tests with CPU fallback disabled. Formatting,
+Clippy, and independent review passed.
+
+The unchanged four caller probes required twelve correct answers and choice-order
+total variation at most 0.02. The 1.7B base answered 8/12 correctly, with variation
+0.772778. The 4B base answered 10/12, with variation 0.000000118. Its two errors
+selected `high` instead of `low` on changed-state and changed-criteria score
+questions. Neither candidate passed this gate.
+
+The same frozen 96-case development sample was then used to measure the failures.
+It contains 32 questions per mode and sixteen changed-criteria pairs per mode.
+Both native scoring and independent native re-evaluation completed successfully.
+Neither model had tied top probabilities. Both fail the fixed requirement of at
+least 30/32 correct unique tops in every mode.
+
+| Base candidate | Choice correct | Score correct | Yes/no correct | Changed-criteria pairs with both answers correct: choice / score / yes-no |
+| --- | ---: | ---: | ---: | --- |
+| Qwen3-1.7B | 22/32 | 13/32 | 17/32 | 7/16 / 0/16 / 2/16 |
+| Qwen3-4B-Instruct-2507 | 30/32 | 17/32 | 22/32 | 14/16 / 1/16 / 6/16 |
+
+The 4B candidate has the higher minimum mode accuracy on this sample, so it is
+preferred for the next bounded training experiment. It is not an accepted model.
+First establish a training path that fits the 48 GiB Mac and check its gradients,
+export integrity, and Rust prediction parity. Do not start a full-weight 4B AdamW
+job: f32 parameters, gradients, and two optimizer moments alone need about 64 GB.
+No larger-candidate training, full development run, calibration fitting, or final
+test inference has run. Quality gates remain unchanged; paid-job spending stays
+at USD 0.
+
+The source sample SHA-256 is
+`3e4b4255e0c94d75b7a935029bda63c4b8110ad4c42621fa01a357bcc46171dd`.
+Its typed `tack-serde-json-array-v1` data digest is
+`cd736207b6c76807900a173f383d3310519ee9afc3c9f4399566b649bf0d1243`.
+Typed prediction digests are
+`13c33093523295aff6a704e34d8a39fe0b26429d08b33824114237fa1b7b47dd`
+for 1.7B and
+`dca3f962ba8898052e8396088026acfd467c459fe82b5ea3c7a31cb4d87af973`
+for 4B. The scoring binary SHA-256 is
+`6c96271cdf95c872b6cb8d8252ef2477da166f16fbafb099efe6668e3291b9ca`.
+Both probe and sample runs used OS-level network denial and denied reads from the
+linked worktree. Assets and binaries are preserved in the primary checkout.
+
 ## Local Rust compatibility checks
 
 The runtime pins tokenizers 0.23.2 and optional Candle 0.11.0. `prepare` validates
