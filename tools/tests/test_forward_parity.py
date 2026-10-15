@@ -32,7 +32,7 @@ class ForwardParityTests(unittest.TestCase):
 
     def test_trained_profile_binds_verified_export_and_requires_explicit_model(self):
         manifest = {'models': {'candidate': {'revision': 'revision', 'files': {
-            'model.safetensors': {'sha256': 'base'}}}}}
+            'model.safetensors': {'sha256': 'base', 'size': 10, 'role': 'weights'}}}}}
         identity = {'base_model': 'candidate', 'base_revision': 'revision',
                     'base_weights_sha256': 'base', 'weights_sha256': 'trained', 'quality_accepted': False}
         with patch.object(parity, 'verify_export', return_value=identity) as verify:
@@ -47,7 +47,7 @@ class ForwardParityTests(unittest.TestCase):
         self.assertEqual(parity.forward_command(Path('binary'), Path('root'), 'candidate', Path('requests'), False, False), expected)
 
     def test_verify_export_rejects_wrong_base_and_failed_native_verification(self):
-        pin = {'revision': 'revision', 'files': {'model.safetensors': {'sha256': 'base'}}}
+        pin = {'revision': 'revision', 'files': {'model.safetensors': {'sha256': 'base', 'size': 10, 'role': 'weights'}}}
         identity = {'base_model': 'candidate', 'base_revision': 'revision',
                     'base_weights_sha256': 'base', 'weights_sha256': 'trained', 'quality_accepted': False}
         result = type('Result', (), {'returncode': 0, 'stdout': json.dumps(identity), 'stderr': ''})()
