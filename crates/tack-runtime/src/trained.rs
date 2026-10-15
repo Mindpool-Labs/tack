@@ -114,6 +114,10 @@ fn read_record(folder: &Path) -> Result<(TrainingRecord, String), ValidationErro
 
 fn validate_record(record: &TrainingRecord, base: &ModelPin) -> Result<(), ValidationError> {
     require(
+        base.files.contains_key("model.safetensors"),
+        "training exports from sharded base models are not supported",
+    )?;
+    require(
         record.format == "tack-training-v1"
             && record.base_revision == base.revision
             && record.base_weights_sha256 == base.files["model.safetensors"].sha256,
@@ -350,6 +354,7 @@ mod tests {
             let pin = ModelPin {
                 revision: "base-revision".into(),
                 model_type: "llama".into(),
+                chat_profile: None,
                 files: pins,
             };
             let record = json!({
@@ -491,6 +496,41 @@ mod tests {
             .unwrap()
             .0
             .contains("unknown training base"));
+    }
+
+    #[test]
+    fn trained_exports_reject_sharded_base_before_single_weight_lookup() {
+        let mut fixture = Fixture::new();
+        let record: TrainingRecord = serde_json::from_value(fixture.record.clone()).unwrap();
+        fixture.pin.files.remove("model.safetensors");
+        fixture.pin.files.insert(
+            "model-00001-of-00002.safetensors".into(),
+            FilePin {
+                size: 1,
+                sha256: "a".repeat(64),
+                role: "weights".into(),
+            },
+        );
+        fixture.pin.files.insert(
+            "model-00002-of-00002.safetensors".into(),
+            FilePin {
+                size: 1,
+                sha256: "b".repeat(64),
+                role: "weights".into(),
+            },
+        );
+        fixture.pin.files.insert(
+            "model.safetensors.index.json".into(),
+            FilePin {
+                size: 1,
+                sha256: "c".repeat(64),
+                role: "metadata".into(),
+            },
+        );
+        assert!(validate_record(&record, &fixture.pin)
+            .unwrap_err()
+            .0
+            .contains("sharded base models are not supported"));
     }
 
     #[test]

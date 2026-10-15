@@ -73,7 +73,7 @@ class GatePolicyTests(unittest.TestCase):
         model = 'qwen3-0.6b'
         pin = manifest['models'][model]
         identity = {'base_model': model, 'base_revision': pin['revision'],
-                    'base_weights_sha256': pin['files']['model.safetensors']['sha256'],
+                    'base_weights_sha256': model_assets.weights_sha256(pin),
                     'weights_sha256': '1' * 64, 'training_manifest_sha256': '2' * 64,
                     'data_sha256': '3' * 64, 'training_records_sha256': '4' * 64,
                     'training_tool_sha256': '5' * 64, 'quality_accepted': False}
@@ -93,7 +93,7 @@ class GatePolicyTests(unittest.TestCase):
                 gates.check_identity(Path('binary'), changed, manifest, Path('export'))
             with self.assertRaises(ValueError):
                 gates.check_identity(Path('binary'), scored, manifest, None)
-        base = {'model': model, 'weights_sha256': pin['files']['model.safetensors']['sha256']}
+        base = {'model': model, 'weights_sha256': model_assets.weights_sha256(pin)}
         self.assertIsNone(gates.check_identity(Path('binary'), base, manifest, None))
         with self.assertRaises(ValueError):
             gates.check_identity(Path('binary'), base, manifest, Path('export'))
@@ -178,7 +178,7 @@ class RustGateIntegrationTests(unittest.TestCase):
         model = 'qwen3-0.6b'
         pin = self.manifest['models'][model]
         self.scored = {'format': 'tack-development-scoring-v1', 'split': 'development', 'model': model,
-                       'revision': pin['revision'], 'weights_sha256': pin['files']['model.safetensors']['sha256'],
+                       'revision': pin['revision'], 'weights_sha256': model_assets.weights_sha256(pin),
                        'tokenizer_sha256': pin['files']['tokenizer.json']['sha256'],
                        'template_sha256': pin['files']['tokenizer_config.json']['sha256'],
                        'input_format': 'tack-single-question-json-label-v1', 'tokenizer_version': '0.23.2',
@@ -260,7 +260,7 @@ class RustGateIntegrationTests(unittest.TestCase):
     def test_trained_reports_keep_verified_lineage_and_reject_missing_export(self):
         pin = self.manifest['models'][self.scored['model']]
         identity = {'base_model': self.scored['model'], 'base_revision': pin['revision'],
-                    'base_weights_sha256': pin['files']['model.safetensors']['sha256'],
+                    'base_weights_sha256': model_assets.weights_sha256(pin),
                     'weights_sha256': '1' * 64, 'training_manifest_sha256': '2' * 64,
                     'data_sha256': '3' * 64, 'training_records_sha256': '4' * 64,
                     'training_tool_sha256': '5' * 64, 'quality_accepted': False}

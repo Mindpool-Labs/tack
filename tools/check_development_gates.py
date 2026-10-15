@@ -98,7 +98,7 @@ def check_identity(binary, scored, manifest, trained_export):
     pin = manifest['models'][scored['model']]
     if 'trained' not in scored:
         require(trained_export is None, 'base scoring cannot be bound to a trained export')
-        require(scored['weights_sha256'] == pin['files']['model.safetensors']['sha256'],
+        require(scored['weights_sha256'] == model_assets.weights_sha256(pin),
                 'weights_sha256 differs from the pinned scoring contract')
         return None
     require(trained_export is not None and isinstance(scored['trained'], dict),
@@ -107,7 +107,7 @@ def check_identity(binary, scored, manifest, trained_export):
     require(json.dumps(scored['trained'], sort_keys=True, allow_nan=False) ==
             json.dumps(verified, sort_keys=True, allow_nan=False), 'trained identity differs from verified export')
     require(verified['base_model'] == scored['model'] and verified['base_revision'] == pin['revision'] and
-            verified['base_weights_sha256'] == pin['files']['model.safetensors']['sha256'],
+            verified['base_weights_sha256'] == model_assets.weights_sha256(pin),
             'trained base identity differs from pinned candidate')
     require(verified['quality_accepted'] is False, 'trained pilot cannot claim accepted quality')
     require(scored['weights_sha256'] == verified['weights_sha256'], 'trained scoring weights differ from export')
