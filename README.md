@@ -1217,6 +1217,37 @@ Maximum probability, target-logit, and token-log-probability differences were
 0.001 for token scores. The completion record remained unchanged. This passes
 runtime parity only; no 4B model, calibration fit, or final-test quality is accepted.
 
+The next 4B adapter trial completed 1,608 steps on the same 804 caller training
+questions: rank 8, alpha 16.0, candidate-distribution objective, learning rate
+0.0001, seed 17, MPS f32, and gradient checkpointing. Its export is
+`data/training/qwen3-4b-lora-caller-v1-two-epochs`. Worker elapsed time was
+4,509.832 seconds; process maximum RSS was 24,512,479,232 bytes. All ten pinned
+base files were unchanged and all 144 adapter tensors were finite F32 values.
+Native verification passed. The completion-record SHA-256 is
+`30e1cf86b2907ce10b8e5926a815f383e6c05ab18a7cae16fadfd4a242d0823d`;
+the effective-weight identity is
+`b145e18314ef3f3baca5c9b5b6dbe97c066fb2e3f3218d200e79c30ca9bf4bab`.
+
+This trained export passed Python CPU, Rust CPU, and Metal parity on the same
+seven questions and 566 answer tokens. Maximum probability, target-logit, and
+token-log-probability differences were `0.0000037901018967723132`,
+`0.0003586127929722238`, and `0.0002476769262553802`, within the unchanged limits.
+The frozen authored caller gate passed all twelve answers, including changed
+state and changed criteria. Choice option-order total variation was
+`0.0000003887519177021533`, below 0.02.
+
+The unchanged 96-case development sample then passed its minimum of 30 correct
+unique top answers out of 32 in each mode: choice 32, score 32, and yes/no 31,
+with no ties. Both members were correct in all sixteen changed-criteria pairs
+for choice and score, and fifteen of sixteen for yes/no. The typed prediction
+digest is `f45fa127b49f80cfcff71dc71d5ceb0b9b4c5ec34f26686bda838498ab08b6d2`;
+raw prediction JSONL SHA-256 is
+`70d0ce264a4f4a41b6ce3813ccc27256e5df9cb71bb540bb9a0bf7bce9d63a09`.
+The sample data remains the frozen file identified below. These are small,
+correlated diagnostics. The full original development set, separate caller
+challenge, source-separated confidence support, calibration, and reserved final
+test acceptance remain required. No model is accepted by these results.
+
 ## Local Rust compatibility checks
 
 The runtime pins tokenizers 0.23.2 and optional Candle 0.11.0. `prepare` validates
