@@ -890,6 +890,12 @@ marker `training.json` is linked last; readers must require this marker before u
 an export. A failure removes files linked by the publisher. This does not promise
 durability across a machine or filesystem failure.
 
+The worker writes progress to stderr after step 1, every 25 steps, and the final
+step. Elapsed time starts when the training loop starts, after model loading. The
+remaining-time estimate covers training steps only; it excludes model loading and
+export. These values are operational estimates, not quality metrics. The worker
+keeps its final JSON result on stdout.
+
 The export retains pinned configuration, tokenizer, model-card and available licence
 files, and adds one trained safetensors checkpoint. Training metadata binds the base
 weights, raw dataset bytes, selected training records, source attribution, versions,

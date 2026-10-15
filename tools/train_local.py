@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 import check_development_admission as admission
 from check_forward_parity import VERSIONS
@@ -18,6 +19,7 @@ import model_assets
 
 require = model_assets.require
 MAX_TRAINING_QUESTIONS = 2500
+TRAINING_PROGRESS_INTERVAL = 25
 
 
 def select_device(name):
@@ -61,6 +63,7 @@ def train_loop(model, examples, steps, learning_rate, seed):
     order = list(range(len(examples)))
     randomizer = random.Random(seed)
     first = last = None
+    started = time.monotonic()
     for step in range(steps):
         if step % len(order) == 0:
             randomizer.shuffle(order)
@@ -80,6 +83,12 @@ def train_loop(model, examples, steps, learning_rate, seed):
         optimizer.step()
         first = question_loss if first is None else first
         last = question_loss
+        completed = step + 1
+        if completed == 1 or completed % TRAINING_PROGRESS_INTERVAL == 0 or completed == steps:
+            elapsed = max(0.0, time.monotonic() - started)
+            remaining = elapsed / completed * (steps - completed)
+            print(f'training progress: step={completed}/{steps} elapsed_seconds={elapsed:.1f} '
+                  f'estimated_remaining_seconds={remaining:.1f}', file=sys.stderr, flush=True)
     return {'steps': steps, 'first_step_nll': first, 'last_step_nll': last}
 
 
@@ -168,6 +177,11 @@ def worker(path):
     print(json.dumps(result, allow_nan=False))
 
 
+def run_training_worker(command, timeout, stderr=None):
+    """Keep final JSON on stdout and let worker progress/errors stream to stderr."""
+    return subprocess.run(command, stdout=subprocess.PIPE, text=True, stderr=stderr, timeout=timeout)
+
+
 def main():
     os.environ.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', HF_HUB_DISABLE_TELEMETRY='1', TOKENIZERS_PARALLELISM='false')
     if len(sys.argv) == 3 and sys.argv[1] == '--worker':
@@ -221,9 +235,11 @@ def main():
                     'device': device}
             task_path = temporary / 'task.json'
             task_path.write_text(json.dumps(task, allow_nan=False))
-            result = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--worker', str(task_path)],
-                                    capture_output=True, text=True, timeout=args.max_seconds)
-            require(result.returncode == 0, 'training worker failed: ' + result.stderr[-2000:])
+            result = run_training_worker(
+                [sys.executable, str(Path(__file__).resolve()), '--worker', str(task_path)],
+                args.max_seconds)
+            require(result.returncode == 0,
+                    f'training worker failed with exit code {result.returncode}; see worker stderr above')
             losses = json.loads(result.stdout)
             # Keep the pinned inference configuration and tokenizer unchanged.
             shutil.copyfile(folder / 'config.json', export / 'config.json')
