@@ -1151,7 +1151,8 @@ factors enter the optimizer and gradient clipping. Non-reentrant gradient
 checkpointing is on by default and requires zero dropout. Hard and soft target
 losses, every adapter gradient before clipping, and updates match a
 checkpointing-disabled reference on tiny Qwen3 models on CPU and MPS. These are
-mechanical checks; actual 4B training memory and quality remain unmeasured.
+mechanical checks; the actual one-step 4B measurements are below. Model quality
+remains unaccepted.
 
 The new `tack-lora-training-v1` completion record binds the unchanged pinned base
 files, train-only records, tool and five helper-source hashes, settings, and
@@ -1189,8 +1190,32 @@ PYTORCH_ENABLE_MPS_FALLBACK=0 .venv/bin/python tools/train_adapter.py \
 
 The time limit covers the worker's loading, training, and adapter save. Its memory
 measurements include process maximum RSS and post-step MPS current/driver snapshots;
-those snapshots are not peak GPU measurements. No accepted 4B adapter, calibration
-fit, or final-test result is supplied by adding this tool.
+those snapshots are not peak GPU measurements.
+
+The actual one-step MPS smoke completed on the 48 GB Apple M5 Pro. It prepared
+804 training questions, updated 2,949,120 adapter parameters, and published
+`data/training/qwen3-4b-lora-smoke-v1`. Its finite loss was
+`0.5750347169793483`. Worker elapsed time was 4.943 seconds, excluding parent
+preparation. Process maximum RSS was 24,512,839,680 bytes; post-step MPS current
+and driver allocations were 16,247,945,728 and 16,675,586,048 bytes. These are
+one-step resource observations, not a full-training or product latency estimate.
+All ten pinned base files were unchanged, and all 144 adapter tensors were finite
+F32 values. Native verification passed. The adapter file SHA-256 is
+`cb53477f90ba03a149b7e362164749e5e8532e99febbd6e410cff9bb6cb02f8f`;
+the completion-record SHA-256 is
+`1258ec78e5f39330b72d6cae7ae441ac881bf34981c12431a07369cd1839474a`.
+The capture shell failed after trainer success because it used a reserved zsh
+variable; separate native verification and integrity checks both exited zero.
+Training was not repeated.
+
+The saved adapter passed actual Python CPU, Rust CPU, and Metal parity on seven
+authored questions and 566 answer tokens, including the 77-label fixture. Cached
+and separate Rust scores matched exactly; top labels and repeated requests matched.
+Maximum probability, target-logit, and token-log-probability differences were
+`0.000006676749002260118`, `0.0003718074951173378`, and
+`0.0003575805757369821`. The fixed limits remained 0.0001 for probabilities and
+0.001 for token scores. The completion record remained unchanged. This passes
+runtime parity only; no 4B model, calibration fit, or final-test quality is accepted.
 
 ## Local Rust compatibility checks
 
