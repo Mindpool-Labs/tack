@@ -1030,7 +1030,7 @@ hashes for the candidates. The model cards record the declared Apache-2.0 licenc
 Qwen also supplies a separate licence file. SmolLM2's pinned repository has no
 separate licence file; its model card is the licence evidence. The weight hashes
 come from upstream file metadata. The original two weight files were checked
-against local downloads; the larger candidates still need that check.
+against local downloads. Both larger candidates' files also match their pins.
 
 The metadata and weight fetch commands are separate network actions. Existing files
 are checked and never overwritten. All runtime commands read local files only.
@@ -1055,7 +1055,7 @@ Two larger pretrained candidates are pinned for an inference-first comparison:
 `qwen3-4b-instruct-2507` at `cdbee75f17c01a7cc42f958dc650907174af0554`.
 Both use split safetensors files. Their total pinned weight sizes are
 4,063,515,592 and 8,044,982,000 bytes. Licence, tokenizer, configuration, and index
-metadata have been downloaded and checked. Actual weight loading, prediction
+metadata and weight files have been downloaded and checked. Actual weight loading, prediction
 parity, and quality acceptance remain separate gates. Neither candidate is
 accepted by adding its pins.
 
@@ -1066,6 +1066,14 @@ files. Every file has a size and hash pin. The index must match the actual tenso
 names, shard locations, and payload size; duplicate keys or tensors fail. Valid
 parts of an interrupted download are retained and checked before fetching missing
 parts. Rust loads owned, verified buffers rather than reopening unchecked files.
+
+The pinned 4B upstream index declares 8,045,591,552 tensor bytes, but its 398
+tensors contain 8,044,936,192 bytes. Its optional `shard_payload` pin records both
+exact values. Verification checks the upstream declaration against the first pin
+and the complete stored tensor payload against the second. All file hashes,
+tensor names, routing, offsets, and runtime shape checks still apply. Other
+models require the index total to equal the stored payload. Upstream files are
+not changed. This compatibility check does not establish model quality.
 
 Single-file model identities keep their original weight-file SHA-256. A sharded
 identity is SHA-256 of ASCII `tack-weight-set-v1\n`, followed by rows sorted by

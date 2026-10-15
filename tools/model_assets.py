@@ -54,10 +54,9 @@ def validate_manifest(manifest):
     require(isinstance(models, dict) and 1 <= len(models) <= 16, "manifest needs 1..16 models")
     for key, model in models.items():
         require(identifier(key), "invalid model key")
-        require(isinstance(model, dict) and set(model) in (
-            {"repository", "revision", "license", "license_evidence", "model_type", "files"},
-            {"repository", "revision", "license", "license_evidence", "model_type", "files", "chat_profile"},
-        ), "invalid model fields")
+        required = {"repository", "revision", "license", "license_evidence", "model_type", "files"}
+        require(isinstance(model, dict) and required <= set(model) <= required | {"chat_profile", "shard_payload"},
+                "invalid model fields")
         repo = model["repository"]
         require(isinstance(repo, str) and len(repo.split("/")) == 2
                 and all(identifier(part) for part in repo.split("/")), "invalid model repository")
@@ -84,6 +83,12 @@ def validate_manifest(manifest):
             require("model.safetensors.index.json" in files, "missing shard index pin")
         else:
             require(singles, "missing required model file pins")
+        if "shard_payload" in model:
+            payload = model["shard_payload"]
+            require(index and isinstance(payload, dict) and set(payload) == {"index_total_size", "tensor_payload_size"},
+                    "invalid shard payload pin")
+            require(all(type(value) is int and 0 < value <= WEIGHTS_TOTAL_LIMIT for value in payload.values()),
+                    "invalid shard payload size")
         allowed = REQUIRED_METADATA | {"LICENSE", "model.safetensors", "model.safetensors.index.json"} | set(shards)
         require(set(files) <= allowed, "unsupported model file")
         require(model["license_evidence"] == "README.md", "license evidence must be the pinned model card")
@@ -161,6 +166,9 @@ def inspect_sharded_index(folder, model):
     metadata, weight_map = index["metadata"], index["weight_map"]
     require(isinstance(metadata, dict) and set(metadata) == {"total_size"}, "invalid safetensors index metadata")
     require(type(metadata["total_size"]) is int and metadata["total_size"] > 0, "invalid safetensors total_size")
+    payload_pin = model.get("shard_payload")
+    if payload_pin is not None:
+        require(metadata["total_size"] == payload_pin["index_total_size"], "pinned index total_size mismatch")
     shards = set(weight_files(model))
     require(isinstance(weight_map, dict) and bool(weight_map), "invalid safetensors weight_map")
     require(all(isinstance(k, str) and k and isinstance(v, str) and v in shards for k, v in weight_map.items()),
@@ -201,7 +209,8 @@ def inspect_sharded_index(folder, model):
                 and (not ranges or (ranges[0][0] == 0 and ranges[-1][1] == data_length)),
                 "safetensors data offsets have gaps or overlap")
     require(actual == weight_map, "safetensors index differs from shard headers")
-    require(payload_size == metadata["total_size"], "safetensors index total_size differs from tensor payload")
+    expected_size = payload_pin["tensor_payload_size"] if payload_pin is not None else metadata["total_size"]
+    require(payload_size == expected_size, "safetensors index or pinned total_size differs from tensor payload")
 
 
 def model_directory(manifest, key, root):

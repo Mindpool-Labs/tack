@@ -57,7 +57,15 @@ struct ModelPin {
     model_type: String,
     #[serde(default)]
     chat_profile: Option<String>,
+    #[serde(default)]
+    shard_payload: Option<ShardPayloadPin>,
     files: BTreeMap<String, FilePin>,
+}
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShardPayloadPin {
+    index_total_size: u64,
+    tensor_payload_size: u64,
 }
 #[derive(Debug, Clone, Deserialize)]
 struct FilePin {
@@ -75,6 +83,16 @@ impl ModelPin {
             .map(|(name, _)| name.as_str())
             .collect();
         weights.sort_unstable();
+        if let Some(payload) = &self.shard_payload {
+            if !self.files.contains_key("model.safetensors.index.json")
+                || payload.index_total_size == 0
+                || payload.index_total_size > 12_000_000_000
+                || payload.tensor_payload_size == 0
+                || payload.tensor_payload_size > 12_000_000_000
+            {
+                return Err(error("invalid shard payload pin"));
+            }
+        }
         if weights.as_slice() == ["model.safetensors"] {
             if self.files.keys().any(|name| {
                 name == "model.safetensors.index.json"
@@ -540,6 +558,7 @@ mod tests {
             revision: "r".into(),
             model_type: "qwen3".into(),
             chat_profile: None,
+            shard_payload: None,
             files: BTreeMap::from([(
                 "model.safetensors".into(),
                 FilePin {
@@ -554,6 +573,7 @@ mod tests {
             revision: "r".into(),
             model_type: "qwen3".into(),
             chat_profile: None,
+            shard_payload: None,
             files: BTreeMap::from([
                 (
                     "model-00001-of-00002.safetensors".into(),
