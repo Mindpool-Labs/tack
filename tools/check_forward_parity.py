@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import socket
+import stat
 import subprocess
 import tempfile
 from unittest.mock import patch
@@ -123,6 +124,29 @@ def verify_unchanged_export(binary, folder, key, pin, trained):
     require(same_identity(verify_export(binary, folder, key, pin), trained), 'trained export changed during parity check')
 
 
+def apply_reference_adapter(model, folder, pin, trained):
+    """A base from_pretrained load alone does not apply Tack's adapter export."""
+    if trained is None or 'adapter' not in trained:
+        return
+    import lora
+    descriptor = os.open(folder / 'training.json', os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0))
+    try:
+        require(stat.S_ISREG(os.fstat(descriptor).st_mode), 'adapter metadata must be a regular file')
+        with os.fdopen(descriptor, 'rb', closefd=False) as stream:
+            raw = stream.read(1_048_577)
+    finally:
+        os.close(descriptor)
+    require(len(raw) <= 1_048_576 and hashlib.sha256(raw).hexdigest() == trained['training_manifest_sha256'],
+            'adapter training metadata changed after verification')
+    record = json.loads(raw, object_pairs_hook=model_assets.unique_object)
+    require(record['format'] == 'tack-lora-training-v1' and same_identity(record['adapter'], trained['adapter']),
+            'adapter training config differs')
+    file_pin = record['files'][lora.ADAPTER_FILE_NAME]
+    require(lora.effective_weights_sha256(model_assets.weights_sha256(pin), file_pin['sha256'], record['adapter']) ==
+            trained['weights_sha256'], 'adapter effective weight identity differs')
+    lora.load_adapter(model, folder / lora.ADAPTER_FILE_NAME, file_pin, record['adapter'])
+
+
 def asset_profiles(binary, directory, model, manifest, trained):
     require(not trained or model is not None, '--trained requires --model')
     profiles = []
@@ -226,6 +250,7 @@ def main():
                 patch.object(socket, "create_connection", side_effect=AssertionError("network forbidden")):
             model = AutoModelForCausalLM.from_pretrained(str(folder.resolve()), local_files_only=True, trust_remote_code=False,
                                                        dtype=torch.float32, attn_implementation="eager", use_safetensors=True).to("cpu").eval()
+            apply_reference_adapter(model, folder, pin, trained)
             with torch.inference_mode():
                 for request_index, (request, output) in enumerate(zip(requests, report["inputs"])):
                     require(len(output["questions"]) == len(request["questions"]), "question count differs")

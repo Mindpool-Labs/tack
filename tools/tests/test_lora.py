@@ -1,7 +1,11 @@
 import copy
+import hashlib
+import json
 import os
 from pathlib import Path
+import struct
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 
@@ -226,7 +230,9 @@ class QwenFixture:
         class Model(torch.nn.Module):
             def __init__(self):
                 super().__init__()
-                self.config = SimpleNamespace(model_type='qwen3', num_hidden_layers=2)
+                self.config = SimpleNamespace(model_type='qwen3', num_hidden_layers=2,
+                                              hidden_size=4, num_attention_heads=1,
+                                              num_key_value_heads=1, head_dim=4)
                 self.model = torch.nn.Module()
                 self.model.layers = torch.nn.ModuleList([Layer(), Layer()])
                 self.model.embed_tokens = torch.nn.Embedding(8, 4)
@@ -234,6 +240,192 @@ class QwenFixture:
                 self.lm_head.weight = self.model.embed_tokens.weight
 
         return Model()
+
+
+@unittest.skipUnless(os.environ.get('TACK_TRAINING_TESTS'),
+                     'set TACK_TRAINING_TESTS with pinned Python libraries')
+class LoRAAdapterFileTests(unittest.TestCase):
+    def setUp(self):
+        import torch
+        self.torch = torch
+
+    def tiny_causal_model(self, device='cpu'):
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+        return Qwen3ForCausalLM(Qwen3Config(
+            vocab_size=32, hidden_size=16, intermediate_size=32,
+            num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1,
+            head_dim=8, attention_dropout=0.0, tie_word_embeddings=True,
+        )).to(device)
+
+    @staticmethod
+    def expected_config():
+        return {'format': 'tack-qwen3-lora-v1', 'rank': 2, 'alpha': 4.0,
+                'targets': ['q_proj', 'v_proj']}
+
+    def create_saved_adapter(self, folder, device='cpu'):
+        import lora
+        model = self.tiny_causal_model(device)
+        original = {name: tensor.detach().clone() for name, tensor in model.state_dict().items()}
+        modules = lora.attach_lora(model, rank=2, alpha=4.0, seed=19)
+        with self.torch.no_grad():
+            for index, module in enumerate(modules.values(), 1):
+                module.lora_B.fill_(index / 100)
+        path = Path(folder) / 'adapter.safetensors'
+        result = lora.save_adapter(model, path)
+        return model, original, modules, path, result
+
+    @staticmethod
+    def model_snapshot(model):
+        return (dict(model.named_modules()),
+                {id(parameter): (parameter, parameter.detach().clone(), parameter.requires_grad)
+                 for parameter in model.parameters()})
+
+    def assert_model_snapshot(self, model, snapshot):
+        modules, parameters = snapshot
+        self.assertEqual(dict(model.named_modules()), modules)
+        for parameter, value, requires_grad in parameters.values():
+            self.assertEqual(parameter.requires_grad, requires_grad)
+            self.assertTrue(self.torch.equal(parameter, value))
+
+    def assert_roundtrip(self, device):
+        import lora
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, base_state, modules, path, saved = self.create_saved_adapter(root, device)
+            self.assertEqual(saved['config'], self.expected_config())
+            self.assertEqual(set(saved['file_pin']), {'size', 'sha256'})
+            self.assertLessEqual(saved['file_pin']['size'], lora.MAX_ADAPTER_FILE_BYTES)
+            self.assertEqual(saved['file_pin']['sha256'], hashlib.sha256(path.read_bytes()).hexdigest())
+            state = lora.adapter_state_dict(source)
+            self.assertTrue(state)
+            self.assertEqual(set(state), {
+                f'model.layers.{index}.self_attn.{projection}.lora_{factor}'
+                for index in range(2) for projection in ('q_proj', 'v_proj')
+                for factor in ('A', 'B')
+            })
+            self.assertTrue(all(value.device.type == 'cpu' and value.grad_fn is None
+                                for value in state.values()))
+
+            target = self.tiny_causal_model(device)
+            target.load_state_dict(base_state)
+            loaded = lora.load_adapter(target, path, saved['file_pin'], saved['config'], seed=19)
+            self.assertEqual(set(loaded), set(modules))
+            restored = lora.adapter_state_dict(target)
+            self.assertEqual(set(restored), set(state))
+            for name in state:
+                self.assertTrue(self.torch.equal(restored[name], state[name]))
+            tokens = self.torch.tensor([[1, 4, 7]], dtype=self.torch.long, device=device)
+            self.torch.testing.assert_close(source(input_ids=tokens).logits,
+                                            target(input_ids=tokens).logits, rtol=0, atol=0)
+            adapter_parameters = {id(parameter) for module in loaded.values()
+                                  for parameter in (module.lora_A, module.lora_B)}
+            self.assertTrue(all(not parameter.requires_grad
+                                for parameter in target.parameters()
+                                if id(parameter) not in adapter_parameters))
+
+    def test_cpu_adapter_file_roundtrip_and_exact_tensor_contract(self):
+        self.assert_roundtrip('cpu')
+
+    def test_effective_weight_identity_matches_fixed_independent_vector(self):
+        import lora
+        config = self.expected_config()
+        identity = lora.effective_weights_sha256('0' * 64, '1' * 64, config)
+        body = ('tack-lora-weight-set-v1\n'
+                f'base\t{"0" * 64}\n'
+                f'adapter\t{"1" * 64}\n'
+                'rank\t2\n'
+                f'alpha_f64_bits\t{struct.pack(">d", 4.0).hex()}\n'
+                'targets\tq_proj,v_proj\n')
+        self.assertEqual(hashlib.sha256(body.encode('ascii')).hexdigest(),
+                         'ea76dbf39f942cf395409537a9ef18adb2e690b8c5dba3cf285f4e1089016e50')
+        self.assertEqual(identity, 'ea76dbf39f942cf395409537a9ef18adb2e690b8c5dba3cf285f4e1089016e50')
+
+    def test_bad_adapter_bytes_fail_before_any_model_mutation(self):
+        import lora
+        from safetensors.torch import save
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, base_state, _, valid_path, saved = self.create_saved_adapter(root)
+            good_state = lora.adapter_state_dict(source)
+            first_name = next(iter(good_state))
+            bad_shape = dict(good_state)
+            bad_shape[first_name] = bad_shape[first_name].reshape(-1)[:-1]
+            bad_dtype = dict(good_state)
+            bad_dtype[first_name] = bad_dtype[first_name].double()
+            bad_nonfinite = dict(good_state)
+            bad_nonfinite[first_name] = bad_nonfinite[first_name].clone()
+            bad_nonfinite[first_name].view(-1)[0] = float('nan')
+            bad_name = dict(good_state)
+            bad_name['not-an-adapter.weight'] = self.torch.zeros(1)
+
+            duplicate_entry = json.dumps({'dtype': 'F32', 'shape': [1],
+                                          'data_offsets': [0, 4]}, separators=(',', ':'))
+            duplicate_name = first_name
+            duplicate_header = ('{"' + duplicate_name + '":' + duplicate_entry +
+                                ',"' + duplicate_name + '":' + duplicate_entry + '}').encode()
+            duplicate_json = struct.pack('<Q', len(duplicate_header)) + duplicate_header + b'\0' * 4
+            malformed = [
+                ('changed-bytes', valid_path.read_bytes()[:-1] + bytes([valid_path.read_bytes()[-1] ^ 1]),
+                 saved['file_pin'], 'checksum|SHA'),
+                ('unknown-name', save(bad_name), None, 'tensor|name'),
+                ('wrong-shape', save(bad_shape), None, 'shape'),
+                ('wrong-dtype', save(bad_dtype), None, 'F32|dtype'),
+                ('nonfinite', save(bad_nonfinite), None, 'finite'),
+                ('duplicate-header', duplicate_json, None, 'duplicate'),
+            ]
+            for name, payload, pin, expected_error in malformed:
+                with self.subTest(name=name):
+                    case_dir = root / name
+                    case_dir.mkdir()
+                    path = case_dir / 'adapter.safetensors'
+                    path.write_bytes(payload)
+                    file_pin = pin or {'size': len(payload),
+                                       'sha256': hashlib.sha256(payload).hexdigest()}
+                    target = self.tiny_causal_model()
+                    target.load_state_dict(base_state)
+                    snapshot = self.model_snapshot(target)
+                    with self.assertRaisesRegex((ValueError, OSError), expected_error):
+                        lora.load_adapter(target, path, file_pin, saved['config'], seed=19)
+                    self.assert_model_snapshot(target, snapshot)
+
+    def test_adapter_symlink_is_rejected_before_mutation(self):
+        import lora
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _, base_state, _, path, saved = self.create_saved_adapter(root)
+            link_dir = root / 'symlink'
+            link_dir.mkdir()
+            link = link_dir / 'adapter.safetensors'
+            link.symlink_to(path)
+            target = self.tiny_causal_model()
+            target.load_state_dict(base_state)
+            snapshot = self.model_snapshot(target)
+            with self.assertRaisesRegex(ValueError, 'symlink|regular'):
+                lora.load_adapter(target, link, saved['file_pin'], saved['config'], seed=19)
+            self.assert_model_snapshot(target, snapshot)
+
+    def test_save_refuses_overwrite_and_bad_config_does_not_change_model(self):
+        import lora
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            model, _, _, path, _ = self.create_saved_adapter(root)
+            saved = path.read_bytes()
+            with self.assertRaises(FileExistsError):
+                lora.save_adapter(model, path)
+            self.assertEqual(path.read_bytes(), saved)
+            target = self.tiny_causal_model()
+            snapshot = self.model_snapshot(target)
+            bad_config = dict(self.expected_config(), unexpected='value')
+            with self.assertRaisesRegex(ValueError, 'config|keys'):
+                lora.load_adapter(target, root / 'missing' / 'adapter.safetensors',
+                                  {'size': 1, 'sha256': '0' * 64}, bad_config)
+            self.assert_model_snapshot(target, snapshot)
+
+    def tiny_causal_model_from_state(self, state):
+        model = self.tiny_causal_model()
+        model.load_state_dict(state)
+        return model
 
 
 @unittest.skipUnless(os.environ.get('TACK_MPS_TRAINING_TESTS'),
@@ -258,3 +450,23 @@ class MpsLoRATests(unittest.TestCase):
         if os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK') == '1':
             self.skipTest('MPS regression requires CPU fallback disabled')
         LoRATests.assert_causal_model_adapter_path(self, 'mps')
+
+
+@unittest.skipUnless(os.environ.get('TACK_MPS_TRAINING_TESTS'),
+                     'set TACK_MPS_TRAINING_TESTS on Apple Silicon')
+class MpsLoRAAdapterFileTests(unittest.TestCase):
+    tiny_causal_model = LoRAAdapterFileTests.tiny_causal_model
+    create_saved_adapter = LoRAAdapterFileTests.create_saved_adapter
+    expected_config = staticmethod(LoRAAdapterFileTests.expected_config)
+
+    def setUp(self):
+        import torch
+        self.torch = torch
+
+    def test_mps_adapter_file_roundtrip(self):
+        torch = self.torch
+        if not torch.backends.mps.is_available():
+            self.skipTest('PyTorch MPS is not available')
+        if os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK') == '1':
+            self.skipTest('MPS regression requires CPU fallback disabled')
+        LoRAAdapterFileTests.assert_roundtrip(self, 'mps')
