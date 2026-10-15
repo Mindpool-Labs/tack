@@ -29,6 +29,7 @@ struct ShardMetadata {
 struct OwnedShardedBackend {
     shards: Vec<BufferedSafetensors>,
     routing: BTreeMap<String, usize>,
+    adapter: Option<(BufferedSafetensors, f64)>,
 }
 
 fn validate_safetensors_header(bytes: &[u8]) -> Result<(), ValidationError> {
@@ -47,12 +48,10 @@ fn validate_safetensors_header(bytes: &[u8]) -> Result<(), ValidationError> {
     Ok(())
 }
 
-impl SimpleBackend for OwnedShardedBackend {
-    fn get(
+impl OwnedShardedBackend {
+    fn load_tensor(
         &self,
-        shape: Shape,
         name: &str,
-        _: Init,
         dtype: DType,
         device: &Device,
     ) -> candle_core::Result<Tensor> {
@@ -62,7 +61,42 @@ impl SimpleBackend for OwnedShardedBackend {
             }
             .bt()
         })?;
-        let tensor = self.shards[index].load(name, device)?.to_dtype(dtype)?;
+        let mut tensor = self.shards[index].load(name, device)?.to_dtype(dtype)?;
+        if let Some((adapter, scale)) = &self.adapter {
+            if name.ends_with(".self_attn.q_proj.weight")
+                || name.ends_with(".self_attn.v_proj.weight")
+            {
+                if dtype != DType::F32 {
+                    candle_core::bail!("adapted checkpoints require f32");
+                }
+                let prefix = name.strip_suffix(".weight").unwrap();
+                let a = adapter.load(&format!("{prefix}.lora_A"), device)?;
+                let b = adapter.load(&format!("{prefix}.lora_B"), device)?;
+                tensor = (tensor + b.matmul(&a)?.affine(*scale, 0.0)?)?;
+                if tensor
+                    .flatten_all()?
+                    .to_vec1::<f32>()?
+                    .iter()
+                    .any(|value| !value.is_finite())
+                {
+                    candle_core::bail!("adapter produced nonfinite merged weights");
+                }
+            }
+        }
+        Ok(tensor)
+    }
+}
+
+impl SimpleBackend for OwnedShardedBackend {
+    fn get(
+        &self,
+        shape: Shape,
+        name: &str,
+        _: Init,
+        dtype: DType,
+        device: &Device,
+    ) -> candle_core::Result<Tensor> {
+        let tensor = self.load_tensor(name, dtype, device)?;
         if tensor.shape() != &shape {
             return Err(candle_core::Error::UnexpectedShape {
                 msg: format!("shape mismatch for {name}"),
@@ -80,13 +114,7 @@ impl SimpleBackend for OwnedShardedBackend {
         dtype: DType,
         device: &Device,
     ) -> candle_core::Result<Tensor> {
-        let index = *self.routing.get(name).ok_or_else(|| {
-            candle_core::Error::CannotFindTensor {
-                path: name.to_owned(),
-            }
-            .bt()
-        })?;
-        self.shards[index].load(name, device)?.to_dtype(dtype)
+        self.load_tensor(name, dtype, device)
     }
 
     fn contains_tensor(&self, name: &str) -> bool {
@@ -107,15 +135,14 @@ fn sharded_builder(
         .map(|(name, _)| name.clone())
         .collect();
     names.sort();
-    if !(2..=8).contains(&names.len())
-        || pin.files.contains_key("model.safetensors")
-        || !pin.files.contains_key("model.safetensors.index.json")
-    {
-        return Err(error("invalid sharded checkpoint layout"));
-    }
+    let single = names == ["model.safetensors"];
     let count = names.len();
     for (offset, name) in names.iter().enumerate() {
-        let expected = format!("model-{:05}-of-{:05}.safetensors", offset + 1, count);
+        let expected = if single {
+            "model.safetensors".into()
+        } else {
+            format!("model-{:05}-of-{:05}.safetensors", offset + 1, count)
+        };
         if name != &expected || pin.files[name].size > 4_000_000_000 {
             return Err(error("invalid sharded checkpoint filename or size"));
         }
@@ -123,32 +150,37 @@ fn sharded_builder(
     if names.iter().map(|name| pin.files[name].size).sum::<u64>() > 12_000_000_000 {
         return Err(error("sharded checkpoint exceeds 12 GB"));
     }
-    let index_pin = pin
-        .files
-        .get("model.safetensors.index.json")
-        .ok_or_else(|| error("missing safetensors index pin"))?;
-    if index_pin.role != "metadata" || index_pin.size == 0 || index_pin.size > 1_048_576 {
-        return Err(error("invalid safetensors index pin size"));
-    }
-    let index_bytes = checked_file(folder, "model.safetensors.index.json", index_pin)?;
-    let index_text = std::str::from_utf8(&index_bytes)
-        .map_err(|_| error("invalid safetensors index encoding"))?;
-    let index: ShardIndex =
-        tack_core::parse_json(index_text).map_err(|_| error("invalid safetensors index"))?;
-    if let Some(payload) = &pin.shard_payload {
-        if index.metadata.total_size != payload.index_total_size {
-            return Err(error("pinned index total_size mismatch"));
+    let index = if single {
+        None
+    } else {
+        let index_pin = pin
+            .files
+            .get("model.safetensors.index.json")
+            .ok_or_else(|| error("missing safetensors index pin"))?;
+        if index_pin.role != "metadata" || index_pin.size == 0 || index_pin.size > 1_048_576 {
+            return Err(error("invalid safetensors index pin size"));
         }
-    }
-    if index.metadata.total_size == 0
-        || index.weight_map.is_empty()
-        || index.weight_map.values().any(|name| !names.contains(name))
-        || names
-            .iter()
-            .any(|name| !index.weight_map.values().any(|entry| entry == name))
-    {
-        return Err(error("invalid safetensors weight map"));
-    }
+        let index_bytes = checked_file(folder, "model.safetensors.index.json", index_pin)?;
+        let index_text = std::str::from_utf8(&index_bytes)
+            .map_err(|_| error("invalid safetensors index encoding"))?;
+        let index: ShardIndex =
+            tack_core::parse_json(index_text).map_err(|_| error("invalid safetensors index"))?;
+        if let Some(payload) = &pin.shard_payload {
+            if index.metadata.total_size != payload.index_total_size {
+                return Err(error("pinned index total_size mismatch"));
+            }
+        }
+        if index.metadata.total_size == 0
+            || index.weight_map.is_empty()
+            || index.weight_map.values().any(|name| !names.contains(name))
+            || names
+                .iter()
+                .any(|name| !index.weight_map.values().any(|entry| entry == name))
+        {
+            return Err(error("invalid safetensors weight map"));
+        }
+        Some(index)
+    };
     let mut buffers = Vec::with_capacity(names.len());
     let mut routing = BTreeMap::new();
     let mut observed = BTreeMap::new();
@@ -170,19 +202,35 @@ fn sharded_builder(
         }
         buffers.push(shard);
     }
-    let expected_payload = pin
-        .shard_payload
-        .as_ref()
-        .map_or(index.metadata.total_size, |payload| {
-            payload.tensor_payload_size
-        });
-    if payload_size != expected_payload || observed != index.weight_map {
-        return Err(error("safetensors index differs from shard headers"));
+    if let Some(index) = index {
+        let expected_payload = pin
+            .shard_payload
+            .as_ref()
+            .map_or(index.metadata.total_size, |payload| {
+                payload.tensor_payload_size
+            });
+        if payload_size != expected_payload || observed != index.weight_map {
+            return Err(error("safetensors index differs from shard headers"));
+        }
     }
+    let adapter = if let Some(adapter_pin) = &pin.adapter {
+        let bytes = checked_file(folder, super::adapter::ADAPTER_FILE, &adapter_pin.file)?;
+        let config = checked_file(folder, "config.json", &pin.files["config.json"])?;
+        super::adapter::verify_bytes(&bytes, &config, &adapter_pin.config)?;
+        let buffer =
+            BufferedSafetensors::new(bytes).map_err(|_| error("invalid adapter safetensors"))?;
+        Some((
+            buffer,
+            adapter_pin.config.alpha / adapter_pin.config.rank as f64,
+        ))
+    } else {
+        None
+    };
     Ok(VarBuilder::from_backend(
         Box::new(OwnedShardedBackend {
             shards: buffers,
             routing,
+            adapter,
         }),
         DType::F32,
         device.clone(),
@@ -580,17 +628,18 @@ impl LocalTokenizer {
                 }
             }
         };
-        let builder = if self.pin.files.contains_key("model.safetensors") {
-            let weights = checked_file(
-                &self.folder,
-                "model.safetensors",
-                &self.pin.files["model.safetensors"],
-            )?;
-            VarBuilder::from_buffered_safetensors(weights, DType::F32, &device)
-                .map_err(|_| error("cannot read pinned safetensors checkpoint"))?
-        } else {
-            sharded_builder(&self.pin, &self.folder, &device)?
-        };
+        let builder =
+            if self.pin.files.contains_key("model.safetensors") && self.pin.adapter.is_none() {
+                let weights = checked_file(
+                    &self.folder,
+                    "model.safetensors",
+                    &self.pin.files["model.safetensors"],
+                )?;
+                VarBuilder::from_buffered_safetensors(weights, DType::F32, &device)
+                    .map_err(|_| error("cannot read pinned safetensors checkpoint"))?
+            } else {
+                sharded_builder(&self.pin, &self.folder, &device)?
+            };
         match self.pin.model_type.as_str() {
             "qwen3" => {
                 let cfg: qwen3::Config = serde_json::from_slice(&config)
@@ -1266,6 +1315,118 @@ mod tests {
     use tokenizers::{models::wordlevel::WordLevel, AddedToken, Tokenizer};
 
     #[test]
+    fn owned_adapter_builder_merges_exact_delta_and_rejects_changes_or_overflow() {
+        let folder = std::env::temp_dir().join(format!(
+            "tack-adapter-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        let mut header = BTreeMap::new();
+        let mut payload = Vec::new();
+        for projection in ["q_proj", "v_proj"] {
+            let start = payload.len();
+            for value in [1.0f32, 2.0, 3.0, 4.0] {
+                payload.extend(value.to_le_bytes());
+            }
+            header.insert(format!("model.layers.0.self_attn.{projection}.weight"),serde_json::json!({"dtype":"F32","shape":[2,2],"data_offsets":[start,payload.len()]}));
+        }
+        let start = payload.len();
+        payload.extend(5.0f32.to_le_bytes());
+        header.insert(
+            "other".into(),
+            serde_json::json!({"dtype":"F32","shape":[1],"data_offsets":[start,payload.len()]}),
+        );
+        let mut header = serde_json::to_vec(&header).unwrap();
+        while !header.len().is_multiple_of(8) {
+            header.push(b' ');
+        }
+        let mut base = (header.len() as u64).to_le_bytes().to_vec();
+        base.extend(header);
+        base.extend(payload);
+        let config = crate::adapter::tests::CONFIG;
+        let bytes = crate::adapter::tests::fixture();
+        let mut files = BTreeMap::new();
+        for (name, content, role) in [
+            ("model.safetensors", base.as_slice(), "weights"),
+            ("config.json", config, "metadata"),
+        ] {
+            std::fs::write(folder.join(name), content).unwrap();
+            files.insert(
+                name.into(),
+                FilePin {
+                    size: content.len() as u64,
+                    sha256: digest(content),
+                    role: role.into(),
+                },
+            );
+        }
+        std::fs::write(folder.join(crate::adapter::ADAPTER_FILE), &bytes).unwrap();
+        let mut pin = ModelPin {
+            revision: "fixture".into(),
+            model_type: "qwen3".into(),
+            chat_profile: None,
+            shard_payload: None,
+            adapter: Some(crate::AdapterPin {
+                config: crate::adapter::tests::config(),
+                file: FilePin {
+                    size: bytes.len() as u64,
+                    sha256: digest(&bytes),
+                    role: "adapter".into(),
+                },
+            }),
+            files,
+        };
+        let builder = sharded_builder(&pin, &folder, &candle_core::Device::Cpu).unwrap();
+        for projection in ["q_proj", "v_proj"] {
+            assert_eq!(
+                builder
+                    .get(
+                        (2, 2),
+                        &format!("model.layers.0.self_attn.{projection}.weight")
+                    )
+                    .unwrap()
+                    .to_vec2::<f32>()
+                    .unwrap(),
+                vec![vec![1.125, 2.125], vec![3.125, 4.125]]
+            );
+        }
+        assert_eq!(
+            builder
+                .get_unchecked("other")
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap(),
+            vec![5.0]
+        );
+        std::fs::write(folder.join(crate::adapter::ADAPTER_FILE), b"changed").unwrap();
+        assert_eq!(
+            builder
+                .get((2, 2), "model.layers.0.self_attn.q_proj.weight")
+                .unwrap()
+                .to_vec2::<f32>()
+                .unwrap()[0][0],
+            1.125
+        );
+        assert!(sharded_builder(&pin, &folder, &candle_core::Device::Cpu).is_err());
+        let mut overflow = bytes;
+        let n = u64::from_le_bytes(overflow[..8].try_into().unwrap()) as usize;
+        for chunk in overflow[8 + n..].as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&f32::MAX.to_le_bytes());
+        }
+        std::fs::write(folder.join(crate::adapter::ADAPTER_FILE), &overflow).unwrap();
+        pin.adapter.as_mut().unwrap().file.sha256 = digest(&overflow);
+        let builder = sharded_builder(&pin, &folder, &candle_core::Device::Cpu).unwrap();
+        assert!(builder
+            .get((2, 2), "model.layers.0.self_attn.q_proj.weight")
+            .is_err());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn owned_sharded_backend_routes_tensors_and_checks_pinned_index() {
         let folder = std::env::temp_dir().join(format!(
             "tack-shards-{}-{}",
@@ -1318,6 +1479,7 @@ mod tests {
             model_type: "qwen3".into(),
             chat_profile: None,
             shard_payload: None,
+            adapter: None,
             files,
         };
         let builder = sharded_builder(&pin, &folder, &candle_core::Device::Cpu).unwrap();
@@ -1848,6 +2010,7 @@ mod tests {
                     model_type: "llama".into(),
                     chat_profile: None,
                     shard_payload: None,
+                    adapter: None,
                     files: BTreeMap::from([
                         (
                             "config.json".into(),

@@ -131,19 +131,41 @@ def sequence_nll(logits, prompt_length, answer_ids):
 
 
 def train_loop(model, examples, steps, learning_rate, seed,
-               objective=ANSWER_TOKEN_OBJECTIVE):
+               objective=ANSWER_TOKEN_OBJECTIVE, gradient_checkpointing=False):
     import torch
     validate_objective(objective)
     require(bool(examples) and 1 <= steps <= 10_000, 'training needs examples and 1..10000 steps')
     require(math.isfinite(learning_rate) and 0 < learning_rate <= 0.1, 'invalid learning rate')
+    require(type(gradient_checkpointing) is bool,
+            'gradient_checkpointing must be a boolean')
     candidate_distribution = objective == CANDIDATE_DISTRIBUTION_OBJECTIVE
     if candidate_distribution:
         validate_candidate_examples(examples)
+    if gradient_checkpointing:
+        config = getattr(model, 'config', None)
+        attention_dropout = getattr(config, 'attention_dropout', 0.0)
+        require(isinstance(attention_dropout, (int, float)) and
+                not isinstance(attention_dropout, bool) and
+                math.isfinite(attention_dropout) and attention_dropout == 0.0,
+                'gradient checkpointing requires attention_dropout=0')
+        dropout_types = torch.nn.modules.dropout._DropoutNd
+        require(all(module.p == 0.0 for module in model.modules()
+                    if isinstance(module, dropout_types)),
+                'gradient checkpointing requires all dropout probabilities to be zero')
+        enable_checkpointing = getattr(model, 'gradient_checkpointing_enable', None)
+        require(callable(enable_checkpointing),
+                'model does not support gradient checkpointing')
+        enable_checkpointing(gradient_checkpointing_kwargs={'use_reentrant': False})
     torch.manual_seed(seed)
     torch.use_deterministic_algorithms(True)
-    model.eval() if candidate_distribution else model.train()
+    model.train() if gradient_checkpointing else (
+        model.eval() if candidate_distribution else model.train())
     device = next(model.parameters()).device
-    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
+    trainable_parameters = [parameter for parameter in model.parameters()
+                            if parameter.requires_grad]
+    require(bool(trainable_parameters), 'model has no trainable parameters')
+    optimizer = torch.optim.AdamW(trainable_parameters, lr=learning_rate,
+                                  betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
     order = list(range(len(examples)))
     randomizer = random.Random(seed)
     first = last = None
@@ -192,7 +214,7 @@ def train_loop(model, examples, steps, learning_rate, seed,
                 require(bool(torch.isfinite(loss)), 'nonfinite training loss')
                 loss.backward()
                 question_loss += float(loss.detach())
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+        torch.nn.utils.clip_grad_norm_(trainable_parameters, 1.0, error_if_nonfinite=True)
         optimizer.step()
         first = question_loss if first is None else first
         last = question_loss

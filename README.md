@@ -1080,8 +1080,9 @@ identity is SHA-256 of ASCII `tack-weight-set-v1\n`, followed by rows sorted by
 filename for the index and all shards. Each row is `name\tsize\tsha256\n`.
 Python and Rust use the same encoding. The 4B model uses the pinned
 `qwen3-instruct` profile, which omits the empty thinking block. Existing model
-prompt bytes stay unchanged. Training still supports only the original two
-models; loading a trained export from a sharded base fails explicitly.
+prompt bytes stay unchanged. Full-weight training still supports only the original
+two models; a full-weight export from a sharded base fails explicitly. The separate
+adapter path below supports the pinned Qwen3 candidates.
 
 ### Larger candidate measurements
 
@@ -1140,8 +1141,56 @@ frozen. Zero-initialized output factors preserve the base output; local seeds do
 not change the global random generator. All targets are checked before replacing
 modules. CPU and MPS tests compare outputs and input/factor gradients against a
 dense matrix oracle and exercise a tiny real Qwen3 causal LM. The complete Python
-suite now has 138 passing tests with no skips. Adapter training, export, Rust
-loading, and actual 4B training memory checks remain to be implemented.
+suite passed 138 tests with no skips at that step.
+
+`tools/train_adapter.py` now adds a separate train-only adapter experiment path.
+It uses the same Rust preparation, token limits, pinned Python libraries, and
+answer objectives as full-weight training. Its default is rank 8, alpha 16.0,
+learning rate 0.0001, and candidate-distribution loss. Only query and value adapter
+factors enter the optimizer and gradient clipping. Non-reentrant gradient
+checkpointing is on by default and requires zero dropout. Hard and soft target
+losses, every adapter gradient before clipping, and updates match a
+checkpointing-disabled reference on tiny Qwen3 models on CPU and MPS. These are
+mechanical checks; actual 4B training memory and quality remain unmeasured.
+
+The new `tack-lora-training-v1` completion record binds the unchanged pinned base
+files, train-only records, tool and five helper-source hashes, settings, and
+`adapter.safetensors`. Source hashes must remain unchanged across the job.
+The worker saves no full model file. The parent checks the base files again,
+links them into the export, writes the completion marker last, and runs native
+verification before publishing a new output directory. Existing outputs are never
+replaced. Hard links share storage; do not edit exported base files in place.
+
+Adapter files are limited to 128 MB with a 16 MB header. Verification requires the
+exact per-layer query/value A and B tensor names, config-derived shapes, contiguous
+offsets, finite f32 values, and a size and SHA-256 pin. Native file opens use
+descriptor-level no-follow and nonblocking flags, then require a regular file.
+This currently requires Unix; other platforms fail closed. Rust rechecks owned
+bytes and adds `B @ A * (alpha / rank)` while loading the f32 base weights. A
+nonfinite merged weight fails. No Python is needed for inference. Python parity
+explicitly applies the verified adapter to the base; loading the base alone is
+not an adapter check. Existing full-weight exports retain their identity format.
+
+The effective adapter weight identity is SHA-256 of ASCII
+`tack-lora-weight-set-v1\nbase\tBASE\nadapter\tADAPTER\nrank\tRANK\nalpha_f64_bits\tHEX\ntargets\tq_proj,v_proj\n`.
+`BASE` is the pinned base weight-set identity; `ADAPTER` is the adapter file hash.
+`HEX` is the 16 lower-case hex digits of the big-endian float64 alpha bits. Python
+and Rust test the same encoding. The completion record is provenance, not proof
+that training occurred or that quality gates passed.
+
+After building a Metal binary, a one-step memory check can use:
+
+```sh
+PYTORCH_ENABLE_MPS_FALLBACK=0 .venv/bin/python tools/train_adapter.py \
+  target/metal/release/tack data/cases-caller-pilot-v6.jsonl data/models \
+  --model qwen3-4b-instruct-2507 --output data/training/qwen3-4b-lora-smoke-v1 \
+  --device mps --steps 1 --max-seconds 600
+```
+
+The time limit covers the worker's loading, training, and adapter save. Its memory
+measurements include process maximum RSS and post-step MPS current/driver snapshots;
+those snapshots are not peak GPU measurements. No accepted 4B adapter, calibration
+fit, or final-test result is supplied by adding this tool.
 
 ## Local Rust compatibility checks
 

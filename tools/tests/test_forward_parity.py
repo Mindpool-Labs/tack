@@ -1,12 +1,53 @@
 import copy
+import hashlib
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_forward_parity as parity
+
+
+@unittest.skipUnless(os.environ.get('TACK_TRAINING_TESTS'), 'set TACK_TRAINING_TESTS with pinned libraries')
+class AdapterReferenceTests(unittest.TestCase):
+    def test_reference_applies_verified_adapter_and_rejects_changed_metadata(self):
+        import torch
+        import lora
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+        model = Qwen3ForCausalLM(Qwen3Config(vocab_size=16, hidden_size=4, intermediate_size=8,
+                                           num_hidden_layers=1, num_attention_heads=1,
+                                           num_key_value_heads=1, head_dim=4, attention_dropout=0.0)).eval()
+        reference = copy.deepcopy(model)
+        modules = lora.attach_lora(model, rank=1, alpha=2.0, seed=17)
+        with torch.no_grad():
+            for module in modules.values():
+                module.lora_A.fill_(0.25)
+                module.lora_B.fill_(0.5)
+        pin = {'files': {'model.safetensors': {'sha256': 'a' * 64, 'size': 1, 'role': 'weights'}}}
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            result = lora.save_adapter(model, folder / lora.ADAPTER_FILE_NAME)
+            record = {'format': 'tack-lora-training-v1', 'adapter': result['config'],
+                      'files': {lora.ADAPTER_FILE_NAME: result['file_pin']}}
+            raw = json.dumps(record).encode()
+            (folder / 'training.json').write_bytes(raw)
+            trained = {'adapter': result['config'], 'training_manifest_sha256': hashlib.sha256(raw).hexdigest(),
+                       'weights_sha256': lora.effective_weights_sha256('a' * 64, result['file_pin']['sha256'], result['config'])}
+            parity.apply_reference_adapter(reference, folder, pin, trained)
+            tokens = torch.tensor([[1, 2, 3]])
+            with torch.inference_mode():
+                torch.testing.assert_close(reference(tokens).logits, model(tokens).logits, rtol=0, atol=0)
+            self.assertEqual(len([module for module in reference.modules() if isinstance(module, lora.LoRALinear)]), 2)
+            (folder / 'training.json').write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'metadata changed'):
+                parity.apply_reference_adapter(reference, folder, pin, trained)
+            (folder / 'training.json').write_bytes(b'x' * 1_048_577)
+            with self.assertRaisesRegex(ValueError, 'metadata changed'):
+                parity.apply_reference_adapter(reference, folder, pin, trained)
 
 
 class ForwardParityTests(unittest.TestCase):

@@ -10,6 +10,9 @@ use std::{
 use tack_core::{Request, ValidationError};
 use tokenizers::Tokenizer;
 
+mod adapter;
+pub use adapter::AdapterConfig;
+
 pub const MAX_INPUT_TOKENS: usize = 2048;
 pub const TOKENIZER_VERSION: &str = "0.23.2";
 pub const INPUT_FORMAT: &str = "tack-single-question-json-label-v1";
@@ -59,7 +62,14 @@ struct ModelPin {
     chat_profile: Option<String>,
     #[serde(default)]
     shard_payload: Option<ShardPayloadPin>,
+    #[serde(skip)]
+    adapter: Option<AdapterPin>,
     files: BTreeMap<String, FilePin>,
+}
+#[derive(Debug, Clone)]
+struct AdapterPin {
+    config: AdapterConfig,
+    file: FilePin,
 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +86,16 @@ struct FilePin {
 
 impl ModelPin {
     fn validate_weight_layout(&self) -> Result<(), ValidationError> {
+        if let Some(adapter) = &self.adapter {
+            adapter.config.validate()?;
+            if self.model_type != "qwen3"
+                || adapter.file.role != "adapter"
+                || adapter.file.size == 0
+                || adapter.file.size > adapter::MAX_ADAPTER_BYTES
+            {
+                return Err(error("invalid adapter file pin"));
+            }
+        }
         let mut weights: Vec<_> = self
             .files
             .iter()
@@ -138,8 +158,15 @@ impl ModelPin {
         Ok(())
     }
 
-    #[cfg(any(feature = "checkpoint", test))]
     fn weights_sha256(&self) -> Result<String, ValidationError> {
+        let base = self.base_weights_sha256()?;
+        match &self.adapter {
+            Some(adapter) => adapter.config.weights_identity(&base, &adapter.file.sha256),
+            None => Ok(base),
+        }
+    }
+
+    fn base_weights_sha256(&self) -> Result<String, ValidationError> {
         self.validate_weight_layout()?;
         let weights: Vec<_> = self
             .files
@@ -290,12 +317,50 @@ impl DeviceSelection {
     }
 }
 
+#[cfg(test)]
+type FileOpenHook = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
+#[cfg(test)]
+thread_local! { static BEFORE_OPEN: FileOpenHook = const { std::cell::RefCell::new(None) }; }
+
+fn open_regular_file(path: &Path) -> Result<File, ValidationError> {
+    #[cfg(test)]
+    BEFORE_OPEN.with(|hook| {
+        if let Some(action) = hook.borrow_mut().take() {
+            action();
+        }
+    });
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|_| error("cannot open regular file without following symlinks"))?;
+        if !file
+            .metadata()
+            .map_err(|_| error("cannot inspect opened file"))?
+            .is_file()
+        {
+            return Err(error("opened file must be a regular file"));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(error(
+            "no-follow regular file access is unsupported on this platform",
+        ))
+    }
+}
+
 fn checked_file(folder: &Path, name: &str, pin: &FilePin) -> Result<Vec<u8>, ValidationError> {
     let path = folder.join(name);
     if path.is_symlink() || !path.is_file() {
         return Err(error(format!("missing or symlink model file: {name}")));
     }
-    let file = File::open(&path).map_err(|_| error(format!("cannot read model file: {name}")))?;
+    let file = open_regular_file(&path)?;
     if file
         .metadata()
         .map_err(|_| error("cannot inspect model file"))?
@@ -358,7 +423,10 @@ impl LocalTokenizer {
         trained: Option<TrainedIdentity>,
     ) -> Result<Self, ValidationError> {
         pin.validate_weight_layout()?;
-        let expected: BTreeSet<_> = pin.files.keys().map(String::as_str).collect();
+        let mut expected: BTreeSet<_> = pin.files.keys().map(String::as_str).collect();
+        if pin.adapter.is_some() {
+            expected.insert(adapter::ADAPTER_FILE);
+        }
         for entry in std::fs::read_dir(&folder).map_err(|_| error("cannot read model directory"))? {
             let entry = entry.map_err(|_| error("cannot read model directory entry"))?;
             let name = entry.file_name();
@@ -544,6 +612,50 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn file_open_rejects_special_files_and_model_path_replacement() {
+        let folder = std::env::temp_dir().join(format!(
+            "tack-file-open-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        assert!(open_regular_file(&folder).is_err());
+        let pipe = folder.join("pipe");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success());
+        assert!(open_regular_file(&pipe).is_err());
+        let path = folder.join("model");
+        let other = folder.join("other");
+        std::fs::write(&path, b"good").unwrap();
+        std::fs::write(&other, b"good").unwrap();
+        let marker = path.clone();
+        BEFORE_OPEN.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(&marker).unwrap();
+                std::os::unix::fs::symlink(other, marker).unwrap();
+            }))
+        });
+        assert!(checked_file(
+            &folder,
+            "model",
+            &FilePin {
+                size: 4,
+                sha256: digest(b"good"),
+                role: "weights".into()
+            }
+        )
+        .is_err());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn chat_profiles_keep_qwen_bytes_and_omit_instruct_thinking_block() {
         let legacy = render_chat("qwen3", "sys", "user").unwrap();
         assert!(legacy.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
@@ -559,6 +671,7 @@ mod tests {
             model_type: "qwen3".into(),
             chat_profile: None,
             shard_payload: None,
+            adapter: None,
             files: BTreeMap::from([(
                 "model.safetensors".into(),
                 FilePin {
@@ -574,6 +687,7 @@ mod tests {
             model_type: "qwen3".into(),
             chat_profile: None,
             shard_payload: None,
+            adapter: None,
             files: BTreeMap::from([
                 (
                     "model-00001-of-00002.safetensors".into(),
