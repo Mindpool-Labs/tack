@@ -1,10 +1,27 @@
 """Small, deterministic LoRA wrappers for Qwen3 attention projections."""
 
 import math
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import tempfile
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+import model_assets
+
+
+ADAPTER_FORMAT = 'tack-qwen3-lora-v1'
+ADAPTER_FILE_NAME = 'adapter.safetensors'
+MAX_ADAPTER_FILE_BYTES = 128_000_000
+MAX_ADAPTER_HEADER_BYTES = 16_000_000
+TARGETS = ('q_proj', 'v_proj')
 
 
 def _validate_parameters(rank, alpha, seed):
@@ -26,6 +43,85 @@ def _validate_linear(base, rank):
         raise ValueError('LoRA base weights must use f32')
     if rank > min(base.in_features, base.out_features):
         raise ValueError('LoRA rank exceeds target dimensions')
+
+
+def _qwen3_targets(model, rank, *, require_adapters=False, alpha=None):
+    config = getattr(model, 'config', None)
+    if getattr(config, 'model_type', None) != 'qwen3':
+        raise ValueError('LoRA supports model.config.model_type == qwen3 only')
+    layer_count = getattr(config, 'num_hidden_layers', None)
+    hidden_size = getattr(config, 'hidden_size', None)
+    query_heads = getattr(config, 'num_attention_heads', None)
+    key_value_heads = getattr(config, 'num_key_value_heads', None)
+    head_dim = getattr(config, 'head_dim', None)
+    for name, value, maximum in (
+            ('num_hidden_layers', layer_count, 128), ('hidden_size', hidden_size, 16_384),
+            ('num_attention_heads', query_heads, 256),
+            ('num_key_value_heads', key_value_heads, 256), ('head_dim', head_dim, 512)):
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise ValueError(f'invalid Qwen3 config {name}')
+    if key_value_heads > query_heads or query_heads % key_value_heads:
+        raise ValueError('invalid Qwen3 query/key-value head counts')
+    layers = getattr(getattr(model, 'model', None), 'layers', None)
+    if layers is None or len(layers) != layer_count:
+        raise ValueError('Qwen3 causal LM model.layers must match config.num_hidden_layers')
+
+    targets = []
+    expected_wrappers = set()
+    for index, layer in enumerate(layers):
+        attention = getattr(layer, 'self_attn', None)
+        if attention is None:
+            raise ValueError(f'Qwen3 layer {index} is missing self_attn')
+        for name in TARGETS:
+            path = f'model.layers.{index}.self_attn.{name}'
+            module = getattr(attention, name, None)
+            if require_adapters:
+                if not isinstance(module, LoRALinear):
+                    raise ValueError(f'{path} is missing a LoRA adapter')
+                if module.rank != rank or module.alpha != alpha:
+                    raise ValueError(f'{path} adapter rank/alpha mismatch')
+                base = module.base
+                expected_wrappers.add(path)
+            else:
+                if isinstance(module, LoRALinear):
+                    raise ValueError('LoRA adapters are already injected')
+                base = module
+            try:
+                _validate_linear(base, rank)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f'{path}: {exc}') from exc
+            expected_output = query_heads * head_dim if name == 'q_proj' else key_value_heads * head_dim
+            if base.in_features != hidden_size or base.out_features != expected_output:
+                raise ValueError(f'{path} dimensions differ from Qwen3 config')
+            if require_adapters:
+                if module.lora_A.shape != (rank, hidden_size) or \
+                        module.lora_B.shape != (expected_output, rank):
+                    raise ValueError(f'{path} adapter tensor shape mismatch')
+                if module.lora_A.dtype is not torch.float32 or module.lora_B.dtype is not torch.float32:
+                    raise ValueError(f'{path} adapter tensors must use f32')
+                if module.lora_A.device != base.weight.device or module.lora_B.device != base.weight.device:
+                    raise ValueError(f'{path} adapter device differs from base weights')
+                if module.base.weight.requires_grad:
+                    raise ValueError(f'{path} base weight must be frozen')
+            targets.append((path, attention, name, module if require_adapters else base))
+
+    if require_adapters:
+        actual_wrappers = {name for name, module in model.named_modules()
+                           if isinstance(module, LoRALinear)}
+        if actual_wrappers != expected_wrappers:
+            raise ValueError('model has missing or unexpected LoRA modules')
+        adapter_parameter_ids = {id(parameter) for _, _, _, module in targets
+                                 for parameter in (module.lora_A, module.lora_B)}
+        for parameter in model.parameters():
+            if parameter.requires_grad != (id(parameter) in adapter_parameter_ids):
+                raise ValueError('model trainable parameters are not adapter-only')
+
+    total_tensor_bytes = sum((rank * hidden_size + rank *
+                              (module[3].base.out_features if isinstance(module[3], LoRALinear)
+                               else module[3].out_features)) * 4 for module in targets)
+    if total_tensor_bytes > MAX_ADAPTER_FILE_BYTES:
+        raise ValueError('adapter tensor payload exceeds 128 MB')
+    return config, targets
 
 
 class LoRALinear(nn.Module):
@@ -66,30 +162,7 @@ class LoRALinear(nn.Module):
 def attach_lora(model, rank, alpha, seed):
     """Attach adapters to q_proj and v_proj in each Qwen3 transformer layer."""
     _validate_parameters(rank, alpha, seed)
-    config = getattr(model, 'config', None)
-    if getattr(config, 'model_type', None) != 'qwen3':
-        raise ValueError('LoRA supports model.config.model_type == qwen3 only')
-    layer_count = getattr(config, 'num_hidden_layers', None)
-    backbone = getattr(model, 'model', None)
-    layers = getattr(backbone, 'layers', None)
-    if type(layer_count) is not int or layer_count < 1 or layers is None or \
-            len(layers) != layer_count:
-        raise ValueError('Qwen3 causal LM model.layers must match config.num_hidden_layers')
-
-    targets = []
-    for index, layer in enumerate(layers):
-        attention = getattr(layer, 'self_attn', None)
-        if attention is None:
-            raise ValueError(f'Qwen3 layer {index} is missing self_attn')
-        for name in ('q_proj', 'v_proj'):
-            target = getattr(attention, name, None)
-            if isinstance(target, LoRALinear):
-                raise ValueError('LoRA adapters are already injected')
-            try:
-                _validate_linear(target, rank)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f'Qwen3 layer {index} {name}: {exc}') from exc
-            targets.append((f'model.layers.{index}.self_attn.{name}', attention, name, target))
+    _, targets = _qwen3_targets(model, rank)
 
     # Build every wrapper before changing the model's module tree or trainable flags.
     wrappers = [(path, attention, name,
@@ -101,3 +174,188 @@ def attach_lora(model, rank, alpha, seed):
     for _, attention, name, wrapper in wrappers:
         setattr(attention, name, wrapper)
     return {path: wrapper for path, _, _, wrapper in wrappers}
+
+
+def validate_adapter_config(config):
+    if not isinstance(config, dict) or set(config) != {'format', 'rank', 'alpha', 'targets'}:
+        raise ValueError('adapter config has invalid keys')
+    if config['format'] != ADAPTER_FORMAT:
+        raise ValueError('unsupported adapter config format')
+    if type(config['rank']) is not int or not 1 <= config['rank'] <= 32:
+        raise ValueError('adapter rank must be an integer in 1..32')
+    alpha = config['alpha']
+    if type(alpha) is not float or not math.isfinite(alpha) or not 0 < alpha <= 64:
+        raise ValueError('adapter alpha must be a finite float in 0..64')
+    if config['targets'] != list(TARGETS) or any(type(name) is not str for name in config['targets']):
+        raise ValueError('adapter targets must be exactly q_proj,v_proj')
+    return {'format': ADAPTER_FORMAT, 'rank': config['rank'], 'alpha': alpha,
+            'targets': list(TARGETS)}
+
+
+def _adapter_config_from_model(model):
+    modules = [module for module in model.modules() if isinstance(module, LoRALinear)]
+    if not modules:
+        raise ValueError('model has no LoRA adapters')
+    rank, alpha = modules[0].rank, modules[0].alpha
+    return validate_adapter_config({'format': ADAPTER_FORMAT, 'rank': rank,
+                                    'alpha': alpha, 'targets': list(TARGETS)})
+
+
+def adapter_state_dict(model):
+    config = _adapter_config_from_model(model)
+    _, targets = _qwen3_targets(model, config['rank'], require_adapters=True,
+                                alpha=config['alpha'])
+    state = {}
+    for path, _, _, module in targets:
+        for suffix, parameter in (('lora_A', module.lora_A), ('lora_B', module.lora_B)):
+            if not torch.isfinite(parameter).all().detach().cpu().item():
+                raise ValueError(f'{path}.{suffix} contains nonfinite values')
+            state[f'{path}.{suffix}'] = parameter.detach().to(device='cpu').contiguous().clone()
+    return state
+
+
+def _tensor_shapes(config, model):
+    _, targets = _qwen3_targets(model, config['rank'])
+    shapes = {}
+    for path, _, _, base in targets:
+        shapes[f'{path}.lora_A'] = (config['rank'], base.in_features)
+        shapes[f'{path}.lora_B'] = (base.out_features, config['rank'])
+    return shapes
+
+
+def save_adapter(model, path):
+    """Publish adapter-only safetensors without replacing an existing file."""
+    from safetensors.torch import save
+
+    path = Path(path)
+    if path.name != ADAPTER_FILE_NAME:
+        raise ValueError(f'adapter file must be named {ADAPTER_FILE_NAME}')
+    if path.exists() or path.is_symlink():
+        raise FileExistsError(path)
+    if not path.parent.is_dir():
+        raise FileNotFoundError(path.parent)
+    config = _adapter_config_from_model(model)
+    state = adapter_state_dict(model)
+    payload = save(state)
+    if len(payload) > MAX_ADAPTER_FILE_BYTES:
+        raise ValueError('adapter file exceeds 128 MB')
+    pin = {'size': len(payload), 'sha256': hashlib.sha256(payload).hexdigest()}
+
+    descriptor, temporary_name = tempfile.mkstemp(prefix='.adapter.safetensors.',
+                                                   dir=path.parent)
+    try:
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary_name, path)
+    finally:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+    return {'config': config, 'file_pin': pin}
+
+
+def _read_adapter_snapshot(path, file_pin):
+    if not isinstance(file_pin, dict) or set(file_pin) != {'size', 'sha256'}:
+        raise ValueError('invalid adapter file pin')
+    size, digest = file_pin['size'], file_pin['sha256']
+    if type(size) is not int or not 0 < size <= MAX_ADAPTER_FILE_BYTES:
+        raise ValueError('adapter file size pin is outside limits')
+    if not isinstance(digest, str) or re.fullmatch(r'[0-9a-f]{64}', digest) is None:
+        raise ValueError('invalid adapter SHA-256 pin')
+    path = Path(path)
+    if path.name != ADAPTER_FILE_NAME:
+        raise ValueError(f'adapter file must be named {ADAPTER_FILE_NAME}')
+    if path.is_symlink():
+        raise ValueError('adapter file must not be a symlink')
+    if not hasattr(os, 'O_NOFOLLOW'):
+        raise OSError('platform does not support no-follow adapter opens')
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0))
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('adapter file must be a regular file')
+        if info.st_size != size:
+            raise ValueError('adapter file size differs from pin')
+        with os.fdopen(descriptor, 'rb', closefd=False) as stream:
+            raw = stream.read(MAX_ADAPTER_FILE_BYTES + 1)
+        if len(raw) != size:
+            raise ValueError('adapter file changed or was truncated while reading')
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError('adapter file checksum differs from pin')
+        return raw
+    finally:
+        os.close(descriptor)
+
+
+def _inspect_adapter_header(raw, expected_shapes):
+    if len(raw) < 8:
+        raise ValueError('truncated adapter safetensors header')
+    header_size = struct.unpack('<Q', raw[:8])[0]
+    if not 0 < header_size <= MAX_ADAPTER_HEADER_BYTES or 8 + header_size > len(raw):
+        raise ValueError('adapter safetensors header exceeds 16 MB or is truncated')
+    header = json.loads(raw[8:8 + header_size], object_pairs_hook=model_assets.unique_object)
+    if not isinstance(header, dict) or set(header) != set(expected_shapes):
+        raise ValueError('adapter tensor names differ from the exact expected set')
+    payload_size = len(raw) - 8 - header_size
+    ranges = []
+    for name, shape in expected_shapes.items():
+        entry = header[name]
+        if not isinstance(entry, dict) or set(entry) != {'dtype', 'shape', 'data_offsets'}:
+            raise ValueError(f'{name} has invalid safetensors metadata')
+        if entry['dtype'] != 'F32' or entry['shape'] != list(shape):
+            raise ValueError(f'{name} must have the expected shape and F32 dtype')
+        offsets = entry['data_offsets']
+        expected_bytes = math.prod(shape) * 4
+        if not isinstance(offsets, list) or len(offsets) != 2 or \
+                any(type(offset) is not int for offset in offsets):
+            raise ValueError(f'{name} has invalid data offsets')
+        start, end = offsets
+        if not 0 <= start <= end <= payload_size or end - start != expected_bytes:
+            raise ValueError(f'{name} tensor byte range differs from its shape')
+        ranges.append((start, end))
+    ranges.sort()
+    if not ranges or ranges[0][0] != 0 or ranges[-1][1] != payload_size or \
+            any(end != next_start for (_, end), (next_start, _) in zip(ranges, ranges[1:])):
+        raise ValueError('adapter tensor data has gaps or overlaps')
+
+
+def load_adapter(model, path, file_pin, config, seed=17):
+    """Verify a complete adapter snapshot before attaching or copying any weights."""
+    from safetensors.torch import load
+
+    config = validate_adapter_config(config)
+    _validate_parameters(config['rank'], config['alpha'], seed)
+    expected_shapes = _tensor_shapes(config, model)
+    raw = _read_adapter_snapshot(path, file_pin)
+    _inspect_adapter_header(raw, expected_shapes)
+    tensors = load(raw)
+    if set(tensors) != set(expected_shapes):
+        raise ValueError('loaded adapter tensor names differ from the exact expected set')
+    for name, tensor in tensors.items():
+        if tensor.dtype is not torch.float32 or tuple(tensor.shape) != expected_shapes[name]:
+            raise ValueError(f'{name} tensor dtype or shape is invalid')
+        if not torch.isfinite(tensor).all().detach().cpu().item():
+            raise ValueError(f'{name} contains nonfinite values')
+
+    modules = attach_lora(model, config['rank'], config['alpha'], seed)
+    with torch.no_grad():
+        for name, tensor in tensors.items():
+            path_name, suffix = name.rsplit('.', 1)
+            parameter = getattr(modules[path_name], suffix)
+            parameter.copy_(tensor.to(device=parameter.device))
+    return modules
+
+
+def effective_weights_sha256(base_weights_sha256, adapter_sha256, config):
+    config = validate_adapter_config(config)
+    for value in (base_weights_sha256, adapter_sha256):
+        if not isinstance(value, str) or re.fullmatch(r'[0-9a-f]{64}', value) is None:
+            raise ValueError('weight identity inputs must be lowercase SHA-256 values')
+    body = (f'tack-lora-weight-set-v1\nbase\t{base_weights_sha256}\n'
+            f'adapter\t{adapter_sha256}\nrank\t{config["rank"]}\n'
+            f'alpha_f64_bits\t{struct.pack(">d", config["alpha"]).hex()}\n'
+            f'targets\t{",".join(config["targets"])}\n')
+    return hashlib.sha256(body.encode('ascii')).hexdigest()

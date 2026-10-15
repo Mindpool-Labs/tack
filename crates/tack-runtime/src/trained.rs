@@ -1,9 +1,10 @@
 //! Integrity checks for local training exports. These checks do not attest training or quality.
 use super::{
-    checked_file, digest, error, FilePin, LocalTokenizer, Manifest, ModelPin, INPUT_FORMAT,
+    adapter, checked_file, digest, error, AdapterConfig, AdapterPin, FilePin, LocalTokenizer,
+    Manifest, ModelPin, INPUT_FORMAT,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
+use std::{collections::BTreeMap, io::Read, path::Path};
 use tack_core::{Provenance, Split, ValidationError};
 
 #[derive(Debug, Clone, Serialize)]
@@ -17,6 +18,8 @@ pub struct TrainedIdentity {
     pub training_records_sha256: String,
     pub training_tool_sha256: String,
     pub quality_accepted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<AdapterConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -39,6 +42,12 @@ struct Optimizer {
 #[serde(deny_unknown_fields)]
 struct TrainingRecord {
     format: String,
+    #[serde(default)]
+    adapter: Option<AdapterConfig>,
+    #[serde(default)]
+    training_code_sha256: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    gradient_checkpointing: Option<bool>,
     base_model: String,
     base_revision: String,
     base_weights_sha256: String,
@@ -97,8 +106,7 @@ fn read_record(folder: &Path) -> Result<(TrainingRecord, String), ValidationErro
         "missing or symlink training completion marker",
     )?;
     let mut bytes = Vec::new();
-    File::open(path)
-        .map_err(|_| error("cannot read training completion marker"))?
+    super::open_regular_file(&path)?
         .take(1_048_577)
         .read_to_end(&mut bytes)
         .map_err(|_| error("cannot read training completion marker"))?;
@@ -113,14 +121,46 @@ fn read_record(folder: &Path) -> Result<(TrainingRecord, String), ValidationErro
 }
 
 fn validate_record(record: &TrainingRecord, base: &ModelPin) -> Result<(), ValidationError> {
+    let adapted = match (record.format.as_str(), &record.adapter) {
+        ("tack-training-v1", None) => {
+            require(
+                record.training_code_sha256.is_none() && record.gradient_checkpointing.is_none(),
+                "adapter settings cannot appear in full-weight exports",
+            )?;
+            require(
+                base.files.contains_key("model.safetensors"),
+                "training exports from sharded base models are not supported",
+            )?;
+            false
+        }
+        ("tack-lora-training-v1", Some(config)) => {
+            config.validate()?;
+            let helpers = record
+                .training_code_sha256
+                .as_ref()
+                .ok_or_else(|| error("missing adapter training code hashes"))?;
+            require(
+                helpers.keys().map(String::as_str).eq([
+                    "check_development_admission.py",
+                    "check_forward_parity.py",
+                    "lora.py",
+                    "model_assets.py",
+                    "train_local.py",
+                ]) && helpers.values().all(|value| sha(value))
+                    && record.gradient_checkpointing.is_some(),
+                "invalid adapter training code hashes or checkpoint setting",
+            )?;
+            require(
+                base.model_type == "qwen3",
+                "adapters require a pinned Qwen3 base",
+            )?;
+            true
+        }
+        _ => return Err(error("unsupported training export format")),
+    };
     require(
-        base.files.contains_key("model.safetensors"),
-        "training exports from sharded base models are not supported",
-    )?;
-    require(
-        record.format == "tack-training-v1"
-            && record.base_revision == base.revision
-            && record.base_weights_sha256 == base.files["model.safetensors"].sha256,
+        record.base_revision == base.revision
+            && record.base_weights_sha256 == base.weights_sha256()?,
         "training base identity mismatch",
     )?;
     require(
@@ -216,8 +256,13 @@ fn validate_record(record: &TrainingRecord, base: &ModelPin) -> Result<(), Valid
     }
     // The seed is typed as u32 to enforce the runner's range.
     let _ = record.seed;
+    let mut expected: std::collections::BTreeSet<_> =
+        base.files.keys().map(String::as_str).collect();
+    if adapted {
+        expected.insert(adapter::ADAPTER_FILE);
+    }
     require(
-        record.files.keys().eq(base.files.keys()),
+        record.files.keys().map(String::as_str).eq(expected),
         "training export filenames differ from pinned base",
     )?;
     for (name, file) in &record.files {
@@ -225,7 +270,12 @@ fn validate_record(record: &TrainingRecord, base: &ModelPin) -> Result<(), Valid
             sha(&file.sha256) && file.size > 0,
             "invalid export file pin",
         )?;
-        if name == "model.safetensors" {
+        if adapted && name == adapter::ADAPTER_FILE {
+            require(
+                file.size <= adapter::MAX_ADAPTER_BYTES,
+                "adapter checkpoint exceeds 128 MB",
+            )?;
+        } else if !adapted && name == "model.safetensors" {
             // Qwen's full f32 export is larger than its original bfloat16 checkpoint.
             require(
                 file.size <= 4_000_000_000,
@@ -248,29 +298,51 @@ fn load_export(
     mut pin: ModelPin,
 ) -> Result<LocalTokenizer, ValidationError> {
     validate_record(&record, &pin)?;
-    let weights = &record.files["model.safetensors"];
+    if let Some(config) = &record.adapter {
+        let file = &record.files[adapter::ADAPTER_FILE];
+        pin.adapter = Some(AdapterPin {
+            config: config.clone(),
+            file: FilePin {
+                size: file.size,
+                sha256: file.sha256.clone(),
+                role: "adapter".into(),
+            },
+        });
+        // Every base file remains pinned, including all weight shards.
+        for (name, file) in &pin.files {
+            let _ = checked_file(folder, name, file)?;
+        }
+        let config_bytes = checked_file(folder, "config.json", &pin.files["config.json"])?;
+        let bytes = checked_file(
+            folder,
+            adapter::ADAPTER_FILE,
+            &pin.adapter.as_ref().unwrap().file,
+        )?;
+        adapter::verify_bytes(&bytes, &config_bytes, config)?;
+    } else {
+        let weights = &record.files["model.safetensors"];
+        pin.files.insert(
+            "model.safetensors".into(),
+            FilePin {
+                size: weights.size,
+                sha256: weights.sha256.clone(),
+                role: "weights".into(),
+            },
+        );
+        let _ = checked_file(folder, "model.safetensors", &pin.files["model.safetensors"])?;
+    }
     let identity = TrainedIdentity {
         base_model: record.base_model.clone(),
         base_revision: record.base_revision,
         base_weights_sha256: record.base_weights_sha256,
-        weights_sha256: weights.sha256.clone(),
+        weights_sha256: pin.weights_sha256()?,
         training_manifest_sha256: manifest_hash,
         data_sha256: record.data_sha256,
         training_records_sha256: record.training_records_sha256,
         training_tool_sha256: record.training_tool_sha256,
         quality_accepted: false,
+        adapter: record.adapter,
     };
-    pin.files.insert(
-        "model.safetensors".into(),
-        FilePin {
-            size: weights.size,
-            sha256: weights.sha256.clone(),
-            role: "weights".into(),
-        },
-    );
-    // Verify the declared weight bytes as well as all pinned metadata. Forward loading
-    // checks them again so mutations after tokenizer construction cannot pass inference.
-    let _ = checked_file(folder, "model.safetensors", &pin.files["model.safetensors"])?;
     LocalTokenizer::from_folder(&record.base_model, pin, folder.into(), Some(identity))
 }
 
@@ -356,6 +428,7 @@ mod tests {
                 model_type: "llama".into(),
                 chat_profile: None,
                 shard_payload: None,
+                adapter: None,
                 files: pins,
             };
             let record = json!({
@@ -394,6 +467,116 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.folder).unwrap();
         }
+    }
+
+    #[test]
+    fn adapter_export_keeps_pinned_base_and_binds_adapter_identity() {
+        let mut f = Fixture::new();
+        f.pin.model_type = "qwen3".into();
+        let config = br#"{"model_type":"qwen3","num_hidden_layers":1,"hidden_size":2,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":2}"#;
+        std::fs::write(f.folder.join("config.json"), config).unwrap();
+        f.pin.files.insert(
+            "config.json".into(),
+            FilePin {
+                size: config.len() as u64,
+                sha256: digest(config),
+                role: "metadata".into(),
+            },
+        );
+        let base = b"base bytes";
+        std::fs::write(f.folder.join("model.safetensors"), base).unwrap();
+        f.pin.files.get_mut("model.safetensors").unwrap().size = base.len() as u64;
+        let mut header = BTreeMap::new();
+        for (index, name) in [
+            "q_proj.lora_A",
+            "q_proj.lora_B",
+            "v_proj.lora_A",
+            "v_proj.lora_B",
+        ]
+        .iter()
+        .enumerate()
+        {
+            header.insert(
+                format!("model.layers.0.self_attn.{name}"),
+                json!({
+                    "dtype":"F32", "shape":if name.ends_with('A') {vec![1,2]} else {vec![2,1]},
+                    "data_offsets":[index*8,index*8+8],
+                }),
+            );
+        }
+        let mut header = serde_json::to_vec(&header).unwrap();
+        while !header.len().is_multiple_of(8) {
+            header.push(b' ');
+        }
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header);
+        for _ in 0..8 {
+            bytes.extend(0.25f32.to_le_bytes());
+        }
+        std::fs::write(f.folder.join("adapter.safetensors"), &bytes).unwrap();
+        let mut files = serde_json::Map::new();
+        for (name, pin) in &f.pin.files {
+            files.insert(name.clone(), json!({"size":pin.size,"sha256":pin.sha256}));
+        }
+        files.insert(
+            "adapter.safetensors".into(),
+            json!({"size":bytes.len(),"sha256":digest(&bytes)}),
+        );
+        f.record["format"] = json!("tack-lora-training-v1");
+        f.record["gradient_checkpointing"] = json!(true);
+        f.record["training_code_sha256"] = json!({"check_development_admission.py":"a".repeat(64),"check_forward_parity.py":"b".repeat(64),"lora.py":"c".repeat(64),"model_assets.py":"d".repeat(64),"train_local.py":"e".repeat(64)});
+        f.record["adapter"] = json!({"format":"tack-qwen3-lora-v1","rank":1,"alpha":2.0,"targets":["q_proj","v_proj"]});
+        f.record["files"] = json!(files);
+        f.write();
+        let local = f.load().unwrap();
+        let identity = serde_json::to_value(local.trained_identity().unwrap()).unwrap();
+        assert_eq!(identity["adapter"], f.record["adapter"]);
+        assert_eq!(identity["base_weights_sha256"], digest(base));
+        assert_ne!(identity["weights_sha256"], digest(&bytes));
+        assert_ne!(identity["weights_sha256"], digest(base));
+        assert_eq!(identity["quality_accepted"], false);
+        let original = f.record.clone();
+        for (field, value) in [
+            ("format", json!("tack-training-v1")),
+            ("adapter", serde_json::Value::Null),
+        ] {
+            f.record = original.clone();
+            f.record[field] = value;
+            f.write();
+            assert!(f.load().is_err());
+        }
+        f.record = original.clone();
+        f.record["files"]["model.safetensors"]["sha256"] = json!("0".repeat(64));
+        f.write();
+        assert!(f.load().is_err());
+        f.record = original.clone();
+        f.record["files"]["adapter.safetensors"]["size"] = json!(128_000_001);
+        f.write();
+        assert!(f.load().is_err());
+        f.record = original;
+        f.write();
+        std::fs::write(f.folder.join("adapter.safetensors"), b"changed").unwrap();
+        assert!(f.load().is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn completion_marker_replacement_cannot_follow_symlink() {
+        let f = Fixture::new();
+        f.write();
+        let marker = f.folder.join("training.json");
+        let replacement = f.folder.join("other-marker.json");
+        std::fs::write(&replacement, serde_json::to_vec(&f.record).unwrap()).unwrap();
+        super::super::BEFORE_OPEN.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(&marker).unwrap();
+                std::os::unix::fs::symlink(replacement, marker).unwrap();
+            }))
+        });
+        assert!(
+            f.load().is_err(),
+            "completion reader followed a symlink inserted after its path check"
+        );
     }
 
     #[test]
