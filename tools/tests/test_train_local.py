@@ -5,9 +5,12 @@ import io
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -17,6 +20,40 @@ import train_local
 
 
 class TrainingBoundaryTests(unittest.TestCase):
+    def test_worker_runner_keeps_progress_on_stderr_and_json_on_stdout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stderr_path = root / 'worker.stderr'
+            release_path = root / 'release'
+            code = ('import json,pathlib,sys,time; '
+                    'print("training progress: step=1/1 elapsed_seconds=0.1 '
+                    'estimated_remaining_seconds=0.0",file=sys.stderr,flush=True); '
+                    'release=pathlib.Path(sys.argv[1]); '
+                    'deadline=time.monotonic()+3; '
+                    'exec("while not release.exists() and time.monotonic()<deadline: time.sleep(0.01)"); '
+                    'print(json.dumps({"steps":1}))')
+            result_holder = []
+            with stderr_path.open('w') as worker_stderr:
+                worker = threading.Thread(target=lambda: result_holder.append(
+                    train_local.run_training_worker(
+                        [sys.executable, '-c', code, str(release_path)], 5,
+                        stderr=worker_stderr)))
+                worker.start()
+                try:
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline and not stderr_path.read_text().strip():
+                        time.sleep(0.01)
+                    self.assertTrue(worker.is_alive(), 'worker ended before receiving the release signal')
+                    self.assertIn('training progress: step=1/1', stderr_path.read_text())
+                finally:
+                    release_path.touch()
+                    worker.join(timeout=5)
+            self.assertFalse(worker.is_alive(), 'worker did not finish after release')
+            self.assertEqual(len(result_holder), 1)
+            result = result_holder[0]
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(json.loads(result.stdout), {'steps': 1})
+
     def test_preparation_accepts_2500_questions_and_rejects_2501(self):
         from types import SimpleNamespace
         import hashlib
@@ -227,6 +264,57 @@ class TrainingDeviceCliTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('TACK_TRAINING_TESTS'), 'set TACK_TRAINING_TESTS with pinned Python libraries')
 class TrainingGradientTests(unittest.TestCase):
+    def test_train_loop_emits_bounded_flushed_progress_before_completion(self):
+        import torch
+        from types import SimpleNamespace
+
+        class ProgressStream(io.StringIO):
+            def __init__(self):
+                super().__init__()
+                self.flushed = False
+
+            def flush(self):
+                self.flushed = True
+                super().flush()
+
+        progress = ProgressStream()
+
+        class ProgressLogits(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.rows = torch.nn.Parameter(torch.zeros((1, 4, 3)))
+                self.calls = 0
+
+            def forward(self, input_ids, use_cache, logits_to_keep=0):
+                self.calls += 1
+                if self.calls == 2:
+                    self.assert_progress_arrived()
+                rows = self.rows if not logits_to_keep else self.rows[:, -logits_to_keep:]
+                return SimpleNamespace(logits=rows)
+
+            def assert_progress_arrived(self):
+                self_outer.assertTrue(progress.flushed)
+                self_outer.assertRegex(progress.getvalue(), r"step=1/52\b")
+
+        self_outer = self
+        model = ProgressLogits()
+        stdout = io.StringIO()
+        example = {'prompt_ids': [2, 2], 'answers': [{'ids': [0, 2], 'weight': 1.0}]}
+        with patch.object(train_local.sys, 'stderr', progress), contextlib.redirect_stdout(stdout):
+            result = train_local.train_loop(model, [example], 52, 0.001, 17)
+
+        self.assertEqual(result['steps'], 52)
+        self.assertEqual(stdout.getvalue(), '')
+        lines = progress.getvalue().splitlines()
+        parsed = [re.fullmatch(
+            r"training progress: step=(\d+)/52 elapsed_seconds=([0-9]+(?:\.[0-9]+)?) "
+            r"estimated_remaining_seconds=([0-9]+(?:\.[0-9]+)?)", line) for line in lines]
+        self.assertTrue(all(parsed), lines)
+        self.assertEqual([int(match.group(1)) for match in parsed], [1, 25, 50, 52])
+        self.assertTrue(all(float(match.group(2)) >= 0 and float(match.group(3)) >= 0
+                            for match in parsed))
+        self.assertEqual(float(parsed[-1].group(3)), 0.0)
+
     def assert_full_and_projected_gradients_match(self, device):
         import torch
         from transformers import (LlamaConfig, LlamaForCausalLM, Qwen3Config,
@@ -355,6 +443,8 @@ class TrainingGradientTests(unittest.TestCase):
                 self.assertEqual(run.call_count,1 if preparation_fails else 2)
                 if not preparation_fails:
                     self.assertEqual(run.call_args.kwargs['timeout'],3)
+                    self.assertEqual(run.call_args.kwargs['stdout'],subprocess.PIPE)
+                    self.assertIsNone(run.call_args.kwargs['stderr'])
             self.assertEqual(stdout.getvalue(),'')
             self.assertIn('local training failed:',stderr.getvalue())
             self.assertFalse(output.exists())
@@ -415,6 +505,10 @@ class TrainingGradientTests(unittest.TestCase):
             summary = json.loads(result.stdout)
             self.assertEqual(summary['steps'],2)
             self.assertTrue(math.isfinite(summary['last_step_nll']))
+            progress = [line for line in result.stderr.splitlines() if line.startswith('training progress:')]
+            self.assertEqual(len(progress),2)
+            self.assertIn('step=1/2',progress[0])
+            self.assertIn('step=2/2',progress[1])
             self.assertTrue((export / 'model.safetensors').is_file())
 
 
