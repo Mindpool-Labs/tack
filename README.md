@@ -9,9 +9,8 @@ and will retain its policy, placement, and execution authority checks.
 scoring, calibration tools, confidence controls, and a draft loopback server are
 available. CPU is the default; Apple Metal inference and Python MPS training are
 explicit options. The latest caller-only Qwen GPU pilot passed Python/Rust/Metal
-parity, but failed its fixed question-following gates. On a small development
-sample, it answered all 32 choice questions correctly, 12 of 32 score questions,
-and 16 of 32 yes/no questions. Numeric answers did not follow changed criteria.
+parity, but failed its fixed question-following gate with six of twelve expected
+answers correct. Answers did not follow changed state or criteria.
 There is no accepted model, feasible fit for all modes, production decision API,
 or Bowline adapter. Final test data remains reserved.
 The request and prediction formats remain draft internal contracts. Packages are
@@ -1552,6 +1551,37 @@ Only three were correct; both no cases were answered yes. This checks selected
 seen examples, not held-out quality, and does not establish the cause of the
 numeric failure. Review training preparation, loss, and runtime scoring before
 choosing another training schedule.
+
+Independent review found no blocking defect in training preparation, loss,
+updates, or runtime scoring. On sixteen fixed training questions, token loss
+fell without improving top-label accuracy. A separate candidate-distribution
+objective was then checked against full-graph loss and every parameter gradient
+on CPU and MPS, both before and after clipping. All 121 Python tests, including
+four MPS tests, and all 107 Rust tests passed. Independent review also checked
+the new objective's derivatives and provenance.
+
+The seventh pilot used this objective with the same 804 training questions,
+1,608 steps, learning rate, and seed. It completed in 2,428.8 training-loop
+seconds with a 10,800-second worker limit. Its export is
+`data/training/qwen3-caller-pilot-v7-candidate-mps-two-epochs`.
+Weights SHA-256 is
+`1526f28ebc1179278446258a5e7fe02d20c33ec0e2180e2bd69664e7f3e30068`;
+training-manifest SHA-256 is
+`c584e136ff43d838e7eaf3362afcfc18bbcc8a2f06355100c9030fb1612f1974`.
+Finite-tensor checks, CPU loading, and Python/Rust CPU/Metal parity passed.
+All eight export files are preserved in the primary checkout. The unchanged
+authored probes produced six correct answers out of twelve. The model kept
+nearly the same answer distributions when state or criteria changed. This
+pilot is also rejected; no calibration or final-test inference was run.
+On the same frozen 96-case development sample it answered 14/32 choice,
+14/32 score, and 16/32 yes/no questions correctly, below every mode's gate.
+None of the sixteen changed-criteria pairs in any mode had both answers correct.
+The native scoring and re-evaluation commands completed successfully. Evaluation
+bound the raw data bytes to SHA-256
+`3e4b4255e0c94d75b7a935029bda63c4b8110ad4c42621fa01a357bcc46171dd`
+and prediction bytes to SHA-256
+`8b4002f4722129a44a996164f5166d393685784e41cdba81930714f781cbb9bd`.
+The separate typed report digests were not retained for this diagnostic run.
 
 Candidate selection must still
 pass the original development gates and the stronger confidence support check.
