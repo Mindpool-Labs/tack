@@ -1170,8 +1170,33 @@ hashes. Rust accepts it only in adapter exports. Full-weight CLI choices and
 existing objective defaults stay unchanged. Mixed step losses come from different
 objectives and must not be compared as a single quality trend. CPU and MPS checks
 compare mixed hard/soft examples with full-autograd loss, raw and clipped
-gradients, and AdamW updates. These checks do not accept model quality. A real
-public-prompt memory check is required before a full combined training trial.
+gradients, and AdamW updates. All 118 Rust and 168 Python tests passed, including
+actual MPS and native export checks. Independent review found no blocking issue.
+These checks do not accept model quality.
+
+The actual mixed-objective 4B memory check completed two MPS steps, one per source.
+Native preparation of all 2,360 training questions identified the largest public
+prompt at 1,210 tokens with 77 labels, and the largest synthetic prompt at 227
+tokens with three labels. The selected original records formed a two-case train
+split; all original non-training lines stayed byte-identical. No held-out request
+was tokenized or scored. Its dataset SHA-256 is
+`eb6ef9aacce889106593b7f6dab06d62e655db7c04406d4ca7778942eb30a138`.
+The worker completed in 13.836 seconds, including loading and saving. Maximum
+process RSS was 24,507,367,424 bytes; post-step MPS current and driver allocation
+snapshots were 16,247,945,728 and 18,968,821,760 bytes. These snapshots are not peak
+GPU measurements. Both source losses were finite; their different objectives
+make a first/last loss comparison unsuitable as a quality measure.
+
+The export at `data/training/qwen3-4b-public-synthetic-smoke-v1` passed native
+verification. All ten pinned base assets remained unchanged and all 144 adapter
+tensors were finite F32. Completion-record SHA-256 is
+`7422aadf7314d987576047272ee410fbc1dacc345f5801cbe04cdf4cc2778ba9`.
+Actual Python CPU, Rust CPU, and Metal parity then passed the seven-question,
+566-answer-token fixture, including 77 labels. Maximum probability, target-logit,
+and token-log-probability differences were `0.0000035477307884779208`,
+`0.0002972856445282446`, and `0.0003049390289184828`, within the unchanged limits.
+Top labels, repeated requests, cached reference scores, and the CPU baseline
+matched. This two-step export is a resource and parity check only.
 
 The new `tack-lora-training-v1` completion record binds the unchanged pinned base
 files, train-only records, tool and five helper-source hashes, settings, and
@@ -1298,6 +1323,21 @@ source records and raw and typed digests. This candidate is rejected for overall
 acceptance. No calibration fitting or final-test inference followed these results.
 The next training experiment must include licensed public training data while
 retaining the caller behavior. Development requirements remain unchanged.
+
+Before the next trial, a smaller public preflight set was frozen at
+`data/cases-development-public-preflight-v1.jsonl`. It keeps one public development
+case per intent: choose the smallest SHA-256 of `tack-public-preflight-v1`, a NUL
+separator, and the case ID within each intent. It also keeps all 168 original
+synthetic development records. All training, calibration, and final-test lines
+stay byte-identical. Native validation passed: 2,360 train, 245 development,
+783 calibration, and 784 test records. The file SHA-256 is
+`280101b7aa93be9ea4e4e4aa758bd26c51dfce488f72815d748ee041edb43ae2`.
+
+This preflight uses the existing metric and confidence-support gates after the
+frozen caller checks. It can reject a weak public candidate before the long
+original benchmark. Full 779-case development, the separate 804-case caller
+challenge, and joint source-separated confidence support remain required before
+calibration. Preflight selection used no predictions from the next trial.
 
 ## Local Rust compatibility checks
 
