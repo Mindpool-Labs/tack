@@ -59,7 +59,7 @@ def _validate_task(task):
             0 < task['learning_rate'] <= 0.1, 'invalid learning rate')
     require(type(task['seed']) is int and 0 <= task['seed'] <= 0xFFFFFFFF,
             'invalid training seed')
-    require(task['device'] in ('cpu', 'mps'), 'invalid training device')
+    require(task['device'] in ('cpu', 'mps', 'cuda'), 'invalid training device')
     train_local.validate_objective(task['objective'])
     require(type(task['gradient_checkpointing']) is bool,
             'gradient_checkpointing must be a boolean')
@@ -98,6 +98,14 @@ def _memory_measurements(torch, device):
         torch.mps.synchronize()
         result['mps_current_allocated_bytes'] = int(torch.mps.current_allocated_memory())
         result['mps_driver_allocated_bytes'] = int(torch.mps.driver_allocated_memory())
+    elif device == 'cuda':
+        torch.cuda.synchronize()
+        result.update({
+            'cuda_current_allocated_bytes': int(torch.cuda.memory_allocated()),
+            'cuda_peak_allocated_bytes': int(torch.cuda.max_memory_allocated()),
+            'cuda_current_reserved_bytes': int(torch.cuda.memory_reserved()),
+            'cuda_peak_reserved_bytes': int(torch.cuda.max_memory_reserved()),
+        })
     return result
 
 
@@ -122,10 +130,14 @@ def worker(task_path):
             'base model parameters must use f32')
     model.config.use_cache = False
     modules = lora.attach_lora(model, task['rank'], float(task['alpha']), task['seed'])
+    require(all(parameter.device.type == device for parameter in model.parameters()),
+            'model parameters are not on the requested training device')
     adapter_parameters = [parameter for module in modules.values()
                           for parameter in (module.lora_A, module.lora_B)]
     require(adapter_parameters and all(parameter.requires_grad for parameter in adapter_parameters),
             'adapter factors must be trainable')
+    require(all(parameter.device.type == device for parameter in adapter_parameters),
+            'adapter parameters are not on the requested training device')
     require({id(parameter) for parameter in model.parameters() if parameter.requires_grad} ==
             {id(parameter) for parameter in adapter_parameters},
             'only adapter factors may be trainable')
@@ -247,7 +259,7 @@ def _parser():
     parser.add_argument('--max-seconds', required=True, type=int)
     parser.add_argument('--learning-rate', type=float, default=0.0001)
     parser.add_argument('--seed', type=int, default=17)
-    parser.add_argument('--device', choices=('cpu', 'mps'), default='cpu')
+    parser.add_argument('--device', choices=('cpu', 'mps', 'cuda'), default='cpu')
     parser.add_argument('--objective', choices=tuple(ADAPTER_OBJECTIVE_CHOICES),
                         default='candidate-distribution')
     parser.add_argument('--rank', type=int, default=8)

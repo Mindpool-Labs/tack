@@ -147,6 +147,45 @@ class TrainingBoundaryTests(unittest.TestCase):
 
 
 class TrainingDeviceCliTests(unittest.TestCase):
+    def test_select_device_accepts_cuda_only_when_available(self):
+        from types import SimpleNamespace
+
+        available = Mock(return_value=True)
+        matmul = SimpleNamespace(fp32_precision='tf32')
+        torch_stub = SimpleNamespace(cuda=SimpleNamespace(is_available=available),
+                                     backends=SimpleNamespace(cuda=SimpleNamespace(matmul=matmul)))
+        with patch.dict(sys.modules, {'torch': torch_stub}):
+            self.assertEqual(train_local.select_device('cuda'), 'cuda')
+        available.assert_called_once_with()
+        self.assertEqual(matmul.fp32_precision, 'ieee')
+
+    def test_select_device_rejects_unavailable_cuda_without_fallback(self):
+        from types import SimpleNamespace
+
+        available = Mock(return_value=False)
+        matmul = SimpleNamespace(fp32_precision='tf32')
+        torch_stub = SimpleNamespace(cuda=SimpleNamespace(is_available=available),
+                                     backends=SimpleNamespace(cuda=SimpleNamespace(matmul=matmul)))
+        with patch.dict(sys.modules, {'torch': torch_stub}):
+            with self.assertRaisesRegex(ValueError, 'CUDA training device is unavailable'):
+                train_local.select_device('cuda')
+        available.assert_called_once_with()
+        self.assertEqual(matmul.fp32_precision, 'tf32')
+
+    def test_cpu_and_mps_selection_leave_cuda_precision_unchanged(self):
+        from types import SimpleNamespace
+
+        matmul = SimpleNamespace(fp32_precision='tf32')
+        torch_stub = SimpleNamespace(
+            cuda=SimpleNamespace(is_available=Mock(return_value=True)),
+            backends=SimpleNamespace(cuda=SimpleNamespace(matmul=matmul),
+                                     mps=SimpleNamespace(is_available=Mock(return_value=True))))
+        with patch.dict(sys.modules, {'torch': torch_stub}), \
+                patch.dict(os.environ, {'PYTORCH_ENABLE_MPS_FALLBACK': '0'}):
+            self.assertEqual(train_local.select_device('cpu'), 'cpu')
+            self.assertEqual(train_local.select_device('mps'), 'mps')
+        self.assertEqual(matmul.fp32_precision, 'tf32')
+
     def run_mps_request(self, available, fallback):
         from types import SimpleNamespace
 

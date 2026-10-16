@@ -141,9 +141,14 @@ def validate_mixed_examples(examples):
 
 
 def select_device(name):
-    require(name in ('cpu', 'mps'), 'unsupported training device')
+    require(name in ('cpu', 'mps', 'cuda'), 'unsupported training device')
     if name == 'cpu':
         return 'cpu'
+    if name == 'cuda':
+        import torch
+        require(torch.cuda.is_available(), 'CUDA training device is unavailable')
+        torch.backends.cuda.matmul.fp32_precision = 'ieee'
+        return 'cuda'
     require(os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK') != '1',
             'MPS training does not allow PyTorch CPU fallback')
     import torch
