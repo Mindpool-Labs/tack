@@ -90,6 +90,58 @@ class TrainingBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'at most 2500 questions'):
                 train_local.prepare_examples(*arguments, cases(2501), *options)
 
+    def test_preparation_explicit_cap_accepts_3500_and_rejects_3501(self):
+        from types import SimpleNamespace
+        import hashlib
+
+        pin = {'revision': 'v1', 'files': {'tokenizer.json': {'sha256': 'tokenizer'},
+                                         'tokenizer_config.json': {'sha256': 'template'}}}
+        tokenizer = SimpleNamespace(token_to_id=lambda _: 2,
+                                    get_added_tokens_decoder=lambda: {2: SimpleNamespace(special=True)},
+                                    encode=lambda text, **kwargs: SimpleNamespace(
+                                        ids=[3] if text == '"no"' else [1]))
+
+        def prepare(command, **kwargs):
+            request = json.loads(Path(command[-1]).read_text())
+            return subprocess.CompletedProcess(command, 0, json.dumps({
+                'model': 'fixture', 'revision': 'v1', 'format': 'tack-single-question-json-label-v1',
+                'tokenizer_version': '0.23.2', 'tokenizer_sha256': 'tokenizer', 'template_sha256': 'template',
+                'questions': [{'question_id': key, 'messages': [{}, {'content': json.dumps({
+                    'version': 1, 'state': request['state'], 'questions': {key: question}})}],
+                    'prompt': 'prompt', 'token_ids': [1], 'token_count': 1,
+                    'prompt_sha256': hashlib.sha256(b'prompt').hexdigest()}
+                    for key, question in sorted(request['questions'].items())]}), '')
+
+        def cases(count):
+            return [{'id': str(i), 'split': 'train',
+                     'request': {'version': 1, 'state': i, 'questions': {
+                         'decision': {'type': 'yes_no', 'instructions': 'Is it true?'}}},
+                     'targets': {'decision': {'yes': 1.0, 'no': 0.0}}}
+                    for i in range(count)]
+
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+                train_local.subprocess, 'run', side_effect=prepare):
+            root = Path(temporary)
+            arguments = (root / 'binary', root, 'fixture', pin)
+            options = (tokenizer, {'eos_token_id': 2, 'max_position_embeddings': 32}, root)
+            kwargs = {'max_training_questions': 3500}
+            self.assertEqual(len(train_local.prepare_examples(
+                *arguments, cases(3500), *options, **kwargs)), 3500)
+            with self.assertRaisesRegex(ValueError, 'at most 3500 questions'):
+                train_local.prepare_examples(*arguments, cases(3501), *options, **kwargs)
+
+    def test_preparation_rejects_invalid_explicit_cap_before_native_work(self):
+        from types import SimpleNamespace
+
+        tokenizer = SimpleNamespace()
+        with patch.object(train_local.subprocess, 'run') as native_prepare:
+            for invalid in (0, -1, 3501, True, 2.0):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    train_local.prepare_examples(
+                        'binary', Path('.'), 'fixture', {}, [], tokenizer, {}, Path('.'),
+                        max_training_questions=invalid)
+            native_prepare.assert_not_called()
+
     def test_only_train_cases_are_selected_with_original_content(self):
         records = build_dataset.synthetic_cases(1)
         selected = train_local.train_cases(records)

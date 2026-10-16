@@ -23,6 +23,7 @@ import train_local
 
 require = model_assets.require
 MODELS = ('qwen3-0.6b', 'qwen3-1.7b', 'qwen3-4b-instruct-2507')
+MAX_ADAPTER_TRAINING_QUESTIONS = 3500
 ADAPTER_OBJECTIVE_CHOICES = {
     **train_local.OBJECTIVE_CHOICES,
     'public-answer-synthetic-candidate':
@@ -81,6 +82,8 @@ def _validate_task(task):
             'worker export path already exists')
     require(isinstance(task['examples'], list) and bool(task['examples']),
             'worker requires prepared training examples')
+    require(len(task['examples']) <= MAX_ADAPTER_TRAINING_QUESTIONS,
+            f'adapter training supports at most {MAX_ADAPTER_TRAINING_QUESTIONS} training examples')
     if task['objective'] == train_local.CANDIDATE_DISTRIBUTION_OBJECTIVE:
         train_local.validate_candidate_examples(task['examples'])
     elif task['objective'] == train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE:
@@ -342,7 +345,8 @@ def main(argv=None):
             examples = train_local.prepare_examples(
                 args.binary, args.directory, args.model, pin, cases, tokenizer,
                 config, temporary,
-                objective=ADAPTER_OBJECTIVE_CHOICES[args.objective])
+                objective=ADAPTER_OBJECTIVE_CHOICES[args.objective],
+                max_training_questions=MAX_ADAPTER_TRAINING_QUESTIONS)
             require(bool(examples), 'dataset has no prepared training questions')
             export = temporary / 'export'
             task = {
