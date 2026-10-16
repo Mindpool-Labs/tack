@@ -8,9 +8,9 @@ and will retain its policy, placement, and execution authority checks.
 **Current status: offline runtime and local model trials.** Rust decisions, diagnostic
 scoring, calibration tools, confidence controls, and a draft loopback server are
 available. CPU is the default; Apple Metal inference and Python MPS training are
-explicit options. The latest caller-only Qwen GPU pilot passed Python/Rust/Metal
-parity, but failed its fixed question-following gate with six of twelve expected
-answers correct. Answers did not follow changed state or criteria.
+explicit options. The latest caller-only 4B adapter passed Python/Rust/Metal
+parity, all twelve fixed caller answers, and the 804-case caller challenge gates.
+It failed public intent log-loss and joint development confidence-support gates.
 There is no accepted model, feasible fit for all modes, production decision API,
 or Bowline adapter. Final test data remains reserved.
 The request and prediction formats remain draft internal contracts. Packages are
@@ -1244,9 +1244,41 @@ digest is `f45fa127b49f80cfcff71dc71d5ceb0b9b4c5ec34f26686bda838498ab08b6d2`;
 raw prediction JSONL SHA-256 is
 `70d0ce264a4f4a41b6ce3813ccc27256e5df9cb71bb540bb9a0bf7bce9d63a09`.
 The sample data remains the frozen file identified below. These are small,
-correlated diagnostics. The full original development set, separate caller
-challenge, source-separated confidence support, calibration, and reserved final
-test acceptance remain required. No model is accepted by these results.
+correlated diagnostics; they do not establish enterprise quality.
+
+The full original 779-case development run and separate 804-case caller challenge
+are now complete for this export. On the original set, all 168 synthetic answers
+were correct, including all changed-criteria pairs and option-order top labels.
+Public BANKING77 accuracy was 416/611 (68.09%), Brier score was
+0.6021953574974672, and log loss was 4.997728148704401. Log loss failed to beat
+uniform probabilities (4.343805421853642). Confidence support was infeasible at
+the unchanged 95% selective accuracy and 80% coverage requirements. Those goals
+would require at least 465 correct public answers; this model had 416.
+
+On the separate caller challenge, choice accuracy was 260/260, score 223/224,
+and yes/no 317/320. All choice and score changed-criteria pairs were correct;
+yes/no pair accuracy was 157/160. All 107 option-order pairs kept the same top
+label, with mean total variation 0.0000003239661363206367. This challenge passed
+its existing quality and confidence-support gates. It remains a correlated
+synthetic diagnostic, separate from the public intent measurement.
+
+Joint validation passed on the unchanged source records. The combined 1,583
+development requests exceed the runtime's 1,000-request per-call limit, so scoring
+used two separate calls with 779 and 804 requests. Both calls returned the same
+trained identity. Predictions were merged in the exact combined development-case
+order, then evaluated again with Rust. Metrics matched the component reports.
+The joint confidence search remained infeasible for choice across public and
+synthetic sources. Score and yes/no supported full coverage at the fixed goals.
+The merged typed data and prediction digests are
+`8c302efb7c24ce4e3cb250320d28146cdd6ea10841c79dd17e374790a4744b3d` and
+`a93ea9acdcadc4a2d48a0bf4270d5f117f75669fbfe82a27497bfcc918cd9713`.
+Merged prediction JSONL SHA-256 is
+`5c64a8f0f7fd6ff8135d398a561d00ff6b249600fd78798cc5ec143fb46e8f61`.
+Independent Root re-evaluation reproduced the full report and verified all 1,583
+source records and raw and typed digests. This candidate is rejected for overall
+acceptance. No calibration fitting or final-test inference followed these results.
+The next training experiment must include licensed public training data while
+retaining the caller behavior. Development requirements remain unchanged.
 
 ## Local Rust compatibility checks
 
