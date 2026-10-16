@@ -22,6 +22,7 @@ MAX_TRAINING_QUESTIONS = 2500
 TRAINING_PROGRESS_INTERVAL = 25
 ANSWER_TOKEN_OBJECTIVE = 'complete-answer-token-nll-sum-v1'
 CANDIDATE_DISTRIBUTION_OBJECTIVE = 'complete-candidate-distribution-nll-v1'
+PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE = 'public-answer-synthetic-candidate-nll-v1'
 OBJECTIVE_CHOICES = {
     'answer-token': ANSWER_TOKEN_OBJECTIVE,
     'candidate-distribution': CANDIDATE_DISTRIBUTION_OBJECTIVE,
@@ -29,7 +30,8 @@ OBJECTIVE_CHOICES = {
 
 
 def validate_objective(objective):
-    require(objective in (ANSWER_TOKEN_OBJECTIVE, CANDIDATE_DISTRIBUTION_OBJECTIVE),
+    require(objective in (ANSWER_TOKEN_OBJECTIVE, CANDIDATE_DISTRIBUTION_OBJECTIVE,
+                          PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE),
             'unsupported training objective')
     return objective
 
@@ -101,6 +103,43 @@ def validate_candidate_examples(examples):
         validate_candidate_answers(example.get('answers'))
 
 
+def validate_public_answers(answers):
+    require(isinstance(answers, list) and bool(answers),
+            'public answer-token example needs answers')
+    sequences = []
+    weights = []
+    for answer in answers:
+        require(isinstance(answer, dict) and set(answer) == {'ids', 'weight'},
+                'invalid public answer-token answer')
+        ids = answer['ids']
+        require(isinstance(ids, (list, tuple)) and bool(ids) and
+                all(type(token) is int and token >= 0 for token in ids),
+                'invalid public answer token IDs')
+        sequences.append(tuple(ids))
+        weight = answer['weight']
+        require(isinstance(weight, (int, float)) and not isinstance(weight, bool) and
+                math.isfinite(weight) and 0 < weight <= 1,
+                'public answer target weight must be finite and within (0, 1]')
+        weights.append(float(weight))
+    require(len(set(sequences)) == len(sequences),
+            'public answer token sequences must be unique')
+    require(abs(math.fsum(weights) - 1.0) <= 1e-8,
+            'public answer target weights must sum to 1 within 1e-8')
+
+
+def validate_mixed_examples(examples):
+    require(isinstance(examples, list) and bool(examples),
+            'mixed training needs examples')
+    for example in examples:
+        require(isinstance(example, dict) and
+                example.get('source_kind') in ('public', 'synthetic'),
+                'mixed training example has invalid source_kind')
+        if example['source_kind'] == 'synthetic':
+            validate_candidate_answers(example.get('answers'))
+        else:
+            validate_public_answers(example.get('answers'))
+
+
 def select_device(name):
     require(name in ('cpu', 'mps'), 'unsupported training device')
     if name == 'cpu':
@@ -139,8 +178,11 @@ def train_loop(model, examples, steps, learning_rate, seed,
     require(type(gradient_checkpointing) is bool,
             'gradient_checkpointing must be a boolean')
     candidate_distribution = objective == CANDIDATE_DISTRIBUTION_OBJECTIVE
+    mixed_objective = objective == PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE
     if candidate_distribution:
         validate_candidate_examples(examples)
+    elif mixed_objective:
+        validate_mixed_examples(examples)
     if gradient_checkpointing:
         config = getattr(model, 'config', None)
         attention_dropout = getattr(config, 'attention_dropout', 0.0)
@@ -159,7 +201,7 @@ def train_loop(model, examples, steps, learning_rate, seed,
     torch.manual_seed(seed)
     torch.use_deterministic_algorithms(True)
     model.train() if gradient_checkpointing else (
-        model.eval() if candidate_distribution else model.train())
+        model.eval() if candidate_distribution or mixed_objective else model.train())
     device = next(model.parameters()).device
     trainable_parameters = [parameter for parameter in model.parameters()
                             if parameter.requires_grad]
@@ -175,7 +217,9 @@ def train_loop(model, examples, steps, learning_rate, seed,
             randomizer.shuffle(order)
         example = examples[order[step % len(order)]]
         optimizer.zero_grad(set_to_none=True)
-        if candidate_distribution:
+        use_candidate_distribution = candidate_distribution or (
+            mixed_objective and example['source_kind'] == 'synthetic')
+        if use_candidate_distribution:
             answer_nlls = []
             with torch.no_grad():
                 for answer in example['answers']:
@@ -236,6 +280,12 @@ def prepare_examples(binary, directory, key, pin, cases, tokenizer, config, temp
     require(end in special and config['eos_token_id'] == end, 'invalid pinned end token')
     for case in cases:
         require(case['split'] == 'train', 'non-training case reached preparation')
+        source_kind = None
+        if objective == PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE:
+            require(isinstance(case.get('source'), dict) and
+                    case['source'].get('kind') in ('public', 'synthetic'),
+                    'mixed training requires public or synthetic source kind')
+            source_kind = case['source']['kind']
         path = temporary / 'request.json'
         path.write_text(json.dumps(case['request'], ensure_ascii=False), encoding='utf-8')
         result = subprocess.run([str(binary.resolve()), 'prepare', str(directory.resolve()), key, str(path)],
@@ -260,17 +310,26 @@ def prepare_examples(binary, directory, key, pin, cases, tokenizer, config, temp
             answers = []
             for label in admission.answer_ids(question):
                 weight = case['targets'][question_id][label]
-                if weight > 0 or objective == CANDIDATE_DISTRIBUTION_OBJECTIVE:
+                use_candidates = objective == CANDIDATE_DISTRIBUTION_OBJECTIVE or (
+                    objective == PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE and
+                    source_kind == 'synthetic')
+                if weight > 0 or use_candidates:
                     text = json.dumps(label, ensure_ascii=False, separators=(',', ':')).replace('<', '\\u003c').replace('>', '\\u003e')
                     answer = {'ids': tokenizer.encode(text, add_special_tokens=False).ids + [end],
                               'weight': weight}
-                    if objective == CANDIDATE_DISTRIBUTION_OBJECTIVE:
+                    if use_candidates:
                         answer['label_id'] = label
                     answers.append(answer)
             require(bool(answers), 'question has no positive target')
-            if objective == CANDIDATE_DISTRIBUTION_OBJECTIVE:
+            if objective == CANDIDATE_DISTRIBUTION_OBJECTIVE or (
+                    objective == PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE and
+                    source_kind == 'synthetic'):
                 validate_candidate_answers(answers)
-            examples.append({'case_id': case['id'], 'question_id': question_id, 'prompt_ids': prompt_ids, 'answers': answers})
+            example = {'case_id': case['id'], 'question_id': question_id,
+                       'prompt_ids': prompt_ids, 'answers': answers}
+            if source_kind is not None:
+                example['source_kind'] = source_kind
+            examples.append(example)
             require(len(examples) <= MAX_TRAINING_QUESTIONS,
                     f'pilot training supports at most {MAX_TRAINING_QUESTIONS} questions')
     return examples

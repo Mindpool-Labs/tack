@@ -27,6 +27,77 @@ TRAINING_AVAILABLE = TRAINING_IMPORT_ERROR is None
 
 
 class CheckpointedAdapterTrainingMixin:
+    def test_public_synthetic_objective_is_adapter_cli_only(self):
+        parser = train_adapter._parser()
+        choices = next(action.choices for action in parser._actions
+                       if action.dest == 'objective')
+        self.assertIn('public-answer-synthetic-candidate', choices)
+        self.assertNotIn('public-answer-synthetic-candidate', train_local.OBJECTIVE_CHOICES)
+        self.assertEqual(train_local.validate_objective(
+            train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE),
+            train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE)
+
+    def test_mixed_preparation_tags_public_and_synthetic_sources(self):
+        from types import SimpleNamespace
+        import hashlib
+
+        pin = {'revision': 'v1', 'files': {'tokenizer.json': {'sha256': 'tokenizer'},
+                                         'tokenizer_config.json': {'sha256': 'template'}}}
+
+        class TokenizerStub:
+            def token_to_id(self, _token): return 9
+            def get_added_tokens_decoder(self): return {9: SimpleNamespace(special=True)}
+            def encode(self, text, **_kwargs):
+                if text == 'prompt':
+                    return SimpleNamespace(ids=[1])
+                return SimpleNamespace(ids=[int(json.loads(text).split('-')[-1]) + 20])
+
+        def prepare(*args, **kwargs):
+            request = json.loads(Path(args[0][-1]).read_text())
+            return subprocess.CompletedProcess(args[0], 0, json.dumps({
+                'model': 'fixture', 'revision': 'v1', 'format': 'tack-single-question-json-label-v1',
+                'tokenizer_version': '0.23.2', 'tokenizer_sha256': 'tokenizer',
+                'template_sha256': 'template',
+                'questions': [{'question_id': key, 'messages': [{}, {'content': json.dumps({
+                    'version': 1, 'state': request['state'], 'questions': {key: question}})}],
+                    'prompt': 'prompt', 'token_ids': [1], 'token_count': 1,
+                    'prompt_sha256': hashlib.sha256(b'prompt').hexdigest()}
+                    for key, question in sorted(request['questions'].items())]}), '')
+
+        source_public = {'kind': 'public', 'dataset': 'one', 'revision': 'v1',
+                         'license': 'Apache-2.0', 'url': 'local://one'}
+        source_synthetic = {'kind': 'synthetic', 'dataset': 'two', 'revision': 'v1',
+                            'license': 'Apache-2.0', 'url': 'local://two'}
+        cases = []
+        for idx, source in enumerate((source_public, source_synthetic, source_public, source_synthetic)):
+            labels = [f'label-{number}' for number in range(77 if idx == 0 else 2)]
+            cases.append({'id': f'train-{idx}', 'split': 'train', 'source': source,
+                'request': {'version': 1, 'state': {}, 'questions': {
+                    'decision': {'type': 'choice', 'instructions': 'Choose.',
+                                 'options': [{'id': label, 'description': label}
+                                             for label in labels]}}},
+                'targets': {'decision': {label: ((1.0 if number == (38 if idx == 0 else 0) else 0.0)
+                                                  if idx < 2 else (0.25, 0.75)[number])
+                                         for number, label in enumerate(labels)}}})
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch.object(train_local.subprocess, 'run', side_effect=prepare):
+            root = Path(temporary)
+            examples = train_local.prepare_examples(
+                root / 'binary', root, 'fixture', pin, cases, TokenizerStub(),
+                {'eos_token_id': 9, 'max_position_embeddings': 32}, root,
+                objective='public-answer-synthetic-candidate-nll-v1')
+        self.assertEqual([item['source_kind'] for item in examples],
+                         ['public', 'synthetic', 'public', 'synthetic'])
+        self.assertEqual(len(examples[0]['answers']), 1)
+        self.assertEqual([answer['weight'] for answer in examples[0]['answers']], [1.0])
+        self.assertEqual([answer['weight'] for answer in examples[1]['answers']], [1.0, 0.0])
+        self.assertTrue(all('label_id' not in answer for answer in examples[0]['answers']))
+        self.assertTrue(all('label_id' in answer for answer in examples[1]['answers']))
+        self.assertEqual([answer['weight'] for answer in examples[2]['answers']], [0.25, 0.75])
+        self.assertEqual([answer['weight'] for answer in examples[3]['answers']], [0.25, 0.75])
+        self.assertTrue(all('label_id' not in answer for answer in examples[2]['answers']))
+        self.assertTrue(all('label_id' in answer for answer in examples[3]['answers']))
+
     @staticmethod
     def tiny_model(device='cpu'):
         from transformers import Qwen3Config, Qwen3ForCausalLM
@@ -47,6 +118,191 @@ class CheckpointedAdapterTrainingMixin:
                 {'label_id': 'high', 'ids': [4, 5, 2], 'weight': weights[1]},
             ],
         }]
+
+    def test_mixed_examples_validate_before_any_model_forward(self):
+        import torch
+
+        class CountingModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(4, 4))
+                self.calls = 0
+
+            def forward(self, input_ids, use_cache, logits_to_keep=0):
+                self.calls += 1
+                return SimpleNamespace(logits=self.weight[input_ids])
+
+        valid = {'source_kind': 'public', 'prompt_ids': [0],
+                 'answers': [{'ids': [1], 'weight': 1.0}]}
+        invalids = [
+            {**valid, 'source_kind': 'unknown'},
+            {**valid, 'source_kind': 'public',
+             'answers': [{'ids': [1], 'weight': 0.0}]},
+            {**valid, 'source_kind': 'synthetic',
+             'answers': [{'label_id': 'a', 'ids': [1], 'weight': 1.0}]},
+        ]
+        for bad in invalids:
+            model = CountingModel()
+            with self.subTest(kind=bad['source_kind']), self.assertRaises(ValueError):
+                train_local.train_loop(
+                    model, [valid, bad], steps=1, learning_rate=0.001, seed=1,
+                    objective=train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE)
+            self.assertEqual(model.calls, 0)
+
+    def test_public_answer_weight_cannot_exceed_one_within_sum_tolerance(self):
+        with self.assertRaises(ValueError):
+            train_local.validate_public_answers([{'ids': [1], 'weight': 1.0 + 1e-9}])
+
+    def test_public_onehot_77_label_example_uses_one_forward(self):
+        import torch
+
+        class CountingModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.randn(80, 80))
+                self.calls = 0
+
+            def forward(self, input_ids, use_cache, logits_to_keep=0):
+                self.calls += 1
+                logits = self.weight[input_ids]
+                return SimpleNamespace(logits=logits[:, -logits_to_keep:] if logits_to_keep else logits)
+
+        model = CountingModel()
+        # Preparation for a public one-hot 77-label row keeps one positive answer.
+        raw_answers = [{'ids': [index + 1, 2],
+                        'weight': 1.0 if index == 38 else 0.0}
+                       for index in range(77)]
+        answers = [answer for answer in raw_answers if answer['weight'] > 0.0]
+        self.assertEqual(len(raw_answers), 77)
+        self.assertEqual(len(answers), 1)
+        train_local.train_loop(
+            model, [{'source_kind': 'public', 'prompt_ids': [0],
+                     'answers': answers}],
+            steps=1, learning_rate=0.001, seed=1,
+            objective=train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE)
+        self.assertEqual(model.calls, 1)
+
+    def check_mixed_update_matches_full_graph(self, device='cpu', checkpointing=False):
+        import random
+        import torch
+
+        torch.manual_seed(101)
+        initial = {name: value.detach().cpu().clone()
+                   for name, value in self.tiny_model().state_dict().items()}
+        actual = self.tiny_model(device)
+        reference = self.tiny_model(device)
+        actual.load_state_dict(initial)
+        reference.load_state_dict(initial)
+        lora.attach_lora(actual, rank=2, alpha=4.0, seed=17)
+        lora.attach_lora(reference, rank=2, alpha=4.0, seed=17)
+        examples = [
+            {'source_kind': 'public', 'prompt_ids': [1, 2],
+             'answers': [{'ids': [3, 2], 'weight': 1.0}]},
+            {'source_kind': 'public', 'prompt_ids': [1, 2],
+             'answers': [{'ids': [4, 2], 'weight': 0.25},
+                         {'ids': [5, 6, 2], 'weight': 0.75}]},
+            {'source_kind': 'synthetic', 'prompt_ids': [1, 2],
+             'answers': [{'label_id': 'a', 'ids': [7, 2], 'weight': 0.2},
+                         {'label_id': 'b', 'ids': [8, 9, 2], 'weight': 0.8}]},
+            {'source_kind': 'synthetic', 'prompt_ids': [1, 2],
+             'answers': [{'label_id': 'a', 'ids': [10, 2], 'weight': 1.0},
+                         {'label_id': 'b', 'ids': [11, 2], 'weight': 0.0}]},
+        ]
+        seed = 23
+        order = list(range(len(examples)))
+        random.Random(seed).shuffle(order)
+
+        frozen_before = {name: parameter.detach().cpu().clone()
+                         for name, parameter in actual.named_parameters()
+                         if not parameter.requires_grad}
+        actual_grads = []
+        names = {id(parameter): name for name, parameter in actual.named_parameters()}
+        real_clip = torch.nn.utils.clip_grad_norm_
+
+        def capture_actual(parameters, *args, **kwargs):
+            parameters = list(parameters)
+            raw = {names[id(parameter)]: parameter.grad.detach().cpu().clone()
+                   for parameter in parameters if parameter.grad is not None}
+            result = real_clip(parameters, *args, **kwargs)
+            clipped = {names[id(parameter)]: parameter.grad.detach().cpu().clone()
+                       for parameter in parameters if parameter.grad is not None}
+            actual_grads.append((raw, clipped))
+            return result
+
+        actual_modes = []
+        actual.register_forward_pre_hook(lambda *_: actual_modes.append(actual.training))
+        with patch.object(torch.nn.utils, 'clip_grad_norm_', side_effect=capture_actual):
+            actual_result = train_local.train_loop(
+                actual, examples, steps=4, learning_rate=1e-3, seed=seed,
+                objective=train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE,
+                gradient_checkpointing=checkpointing)
+
+        if checkpointing:
+            reference.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={'use_reentrant': False})
+            reference.train()
+        else:
+            reference.eval()
+        optimizer = torch.optim.AdamW(
+            [parameter for parameter in reference.parameters() if parameter.requires_grad],
+            lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
+        reference_grads = []
+        losses = []
+        for index in order:
+            example = examples[index]
+            optimizer.zero_grad(set_to_none=True)
+            nlls = []
+            for answer in example['answers']:
+                ids = example['prompt_ids'] + answer['ids']
+                logits = reference(input_ids=torch.tensor([ids], device=device),
+                                   use_cache=False, logits_to_keep=len(answer['ids']) + 1).logits
+                nlls.append(train_local.sequence_nll(logits, 1, answer['ids']))
+            if example['source_kind'] == 'public':
+                loss = sum(answer['weight'] * nll
+                           for answer, nll in zip(example['answers'], nlls))
+            else:
+                target = torch.tensor([answer['weight'] for answer in example['answers']],
+                                      device=device)
+                scores = -torch.stack(nlls)
+                loss = -(target * torch.log_softmax(scores, dim=0)).sum()
+            losses.append(float(loss.detach().cpu()))
+            loss.backward()
+            raw = {name: parameter.grad.detach().cpu().clone()
+                for name, parameter in reference.named_parameters()
+                if parameter.requires_grad and parameter.grad is not None}
+            torch.nn.utils.clip_grad_norm_(
+                [parameter for parameter in reference.parameters() if parameter.requires_grad],
+                1.0, error_if_nonfinite=True)
+            clipped = {name: parameter.grad.detach().cpu().clone()
+                for name, parameter in reference.named_parameters()
+                if parameter.requires_grad and parameter.grad is not None}
+            reference_grads.append((raw, clipped))
+            optimizer.step()
+
+        self.assertEqual(actual_result['steps'], 4)
+        self.assertEqual(len(actual_grads), 4)
+        for step, (observed_pair, expected_pair) in enumerate(zip(actual_grads, reference_grads)):
+            for phase, observed, expected in zip(('raw', 'clipped'), observed_pair, expected_pair):
+                self.assertEqual(observed.keys(), expected.keys())
+                for name in expected:
+                    torch.testing.assert_close(observed[name], expected[name],
+                                               rtol=5e-4, atol=5e-6,
+                                               msg=f'{phase} step {step} {name}')
+        self.assertAlmostEqual(actual_result['first_step_nll'], losses[0], places=5)
+        self.assertAlmostEqual(actual_result['last_step_nll'], losses[-1], places=5)
+        for name, value in lora.adapter_state_dict(actual).items():
+            torch.testing.assert_close(value, lora.adapter_state_dict(reference)[name],
+                                       rtol=5e-4, atol=5e-6, msg=name)
+        for name, parameter in actual.named_parameters():
+            if not parameter.requires_grad:
+                torch.testing.assert_close(parameter.detach().cpu(), frozen_before[name],
+                                           rtol=0, atol=0, msg=name)
+        if not checkpointing:
+            self.assertTrue(actual_modes)
+            self.assertFalse(any(actual_modes), 'mixed replay must run with dropout disabled')
+
+    def test_mixed_public_synthetic_gradients_match_full_autograd_cpu(self):
+        self.check_mixed_update_matches_full_graph()
 
     def check_update_matches(self, weights, device='cpu'):
         import torch
@@ -233,7 +489,8 @@ class AdapterCliBoundaryTests(unittest.TestCase):
         pin = {'revision': revision, 'files': pins}
         return binary, dataset, directory, key, pin, cases
 
-    def run_mocked_cli(self, native_success, code_changed=False):
+    def run_mocked_cli(self, native_success, code_changed=False,
+                       objective='candidate-distribution'):
         import hashlib
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -295,6 +552,8 @@ class AdapterCliBoundaryTests(unittest.TestCase):
             argv = [str(binary), str(dataset), str(directory), '--model', key,
                     '--output', str(output), '--steps', '1', '--max-seconds', '30',
                     '--device', 'cpu', '--no-gradient-checkpointing']
+            if objective != 'candidate-distribution':
+                argv += ['--objective', objective]
             initial_code = train_adapter._training_code_hashes()
             changed_code = dict(initial_code, **{'lora.py': '0' * 64}) if code_changed else initial_code
             with patch.object(train_adapter, '_training_code_hashes', side_effect=[initial_code, changed_code]), \
@@ -333,6 +592,14 @@ class AdapterCliBoundaryTests(unittest.TestCase):
         self.assertEqual(set(record['files']),
                          {'config.json', 'tokenizer.json', 'tokenizer_config.json',
                           'model.safetensors', 'adapter.safetensors'})
+
+    def test_mixed_policy_is_recorded_by_adapter_cli(self):
+        result, published, _events, record = self.run_mocked_cli(
+            True, objective='public-answer-synthetic-candidate')
+        self.assertEqual(result, 0)
+        self.assertTrue(published)
+        self.assertEqual(record['objective'],
+                         train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE)
 
     def test_native_verification_failure_does_not_publish_output(self):
         result, published, events, record = self.run_mocked_cli(False)
@@ -394,20 +661,22 @@ class NativeAdapterExportTests(unittest.TestCase):
             cases = [{'id': 'train-case', 'split': 'train', 'source': source,
                       'request': {'version': 1, 'state': {}, 'questions': {}},
                       'targets': {}}]
-            args = SimpleNamespace(
-                model=key, objective='candidate-distribution',
-                gradient_checkpointing=True, learning_rate=0.0001,
-                seed=17, max_seconds=30)
-            record = train_adapter._training_record(
-                args, pin, b'fixture data', cases, [{'case_id': 'train-case'}],
-                {'steps': 1, 'first_step_nll': 0.5, 'last_step_nll': 0.4},
-                adapter, files, 'cpu')
-            (export / 'training.json').write_text(
-                json.dumps(record, sort_keys=True, allow_nan=False) + '\n')
-            identity = train_adapter._verify_native(binary, export, key, pin, adapter)
-            self.assertEqual(identity['base_model'], key)
-            self.assertEqual(identity['adapter'], adapter_config)
-            self.assertFalse(identity['quality_accepted'])
+            for objective in ('candidate-distribution', 'public-answer-synthetic-candidate'):
+                with self.subTest(objective=objective):
+                    args = SimpleNamespace(
+                        model=key, objective=objective,
+                        gradient_checkpointing=True, learning_rate=0.0001,
+                        seed=17, max_seconds=30)
+                    record = train_adapter._training_record(
+                        args, pin, b'fixture data', cases, [{'case_id': 'train-case'}],
+                        {'steps': 1, 'first_step_nll': 0.5, 'last_step_nll': 0.4},
+                        adapter, files, 'cpu')
+                    (export / 'training.json').write_text(
+                        json.dumps(record, sort_keys=True, allow_nan=False) + '\n')
+                    identity = train_adapter._verify_native(binary, export, key, pin, adapter)
+                    self.assertEqual(identity['base_model'], key)
+                    self.assertEqual(identity['adapter'], adapter_config)
+                    self.assertFalse(identity['quality_accepted'])
 
 
 @unittest.skipUnless(TRAINING_AVAILABLE and os.environ.get('TACK_MPS_TRAINING_TESTS'),
@@ -418,6 +687,8 @@ class MpsCheckpointedAdapterTrainingTests(CheckpointedAdapterTrainingMixin, unit
     test_checkpointed_candidate_update_matches_for_soft_target = None
     test_checkpointing_rejects_dropout_before_training = None
     test_worker_exports_adapter_only_and_keeps_base_file_unchanged = None
+    test_mixed_examples_validate_before_any_model_forward = None
+    test_public_onehot_77_label_example_uses_one_forward = None
 
     @classmethod
     def setUpClass(cls):
@@ -430,6 +701,9 @@ class MpsCheckpointedAdapterTrainingTests(CheckpointedAdapterTrainingMixin, unit
 
     def test_checkpointed_candidate_update_matches_for_soft_target_on_mps(self):
         self.check_update_matches([0.75, 0.25], 'mps')
+
+    def test_mixed_public_synthetic_gradients_match_full_autograd_mps(self):
+        self.check_mixed_update_matches_full_graph('mps', checkpointing=True)
 
 
 if __name__ == '__main__':
