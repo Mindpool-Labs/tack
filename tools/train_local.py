@@ -19,6 +19,7 @@ import model_assets
 
 require = model_assets.require
 MAX_TRAINING_QUESTIONS = 2500
+MAX_SUPPORTED_TRAINING_QUESTIONS = 3500
 TRAINING_PROGRESS_INTERVAL = 25
 ANSWER_TOKEN_OBJECTIVE = 'complete-answer-token-nll-sum-v1'
 CANDIDATE_DISTRIBUTION_OBJECTIVE = 'complete-candidate-distribution-nll-v1'
@@ -277,7 +278,11 @@ def train_loop(model, examples, steps, learning_rate, seed,
 
 
 def prepare_examples(binary, directory, key, pin, cases, tokenizer, config, temporary,
-                     objective=ANSWER_TOKEN_OBJECTIVE):
+                     objective=ANSWER_TOKEN_OBJECTIVE, *,
+                     max_training_questions=MAX_TRAINING_QUESTIONS):
+    require(type(max_training_questions) is int and
+            1 <= max_training_questions <= MAX_SUPPORTED_TRAINING_QUESTIONS,
+            f'max_training_questions must be an integer from 1 to {MAX_SUPPORTED_TRAINING_QUESTIONS}')
     validate_objective(objective)
     examples = []
     end = tokenizer.token_to_id('<|im_end|>')
@@ -335,8 +340,8 @@ def prepare_examples(binary, directory, key, pin, cases, tokenizer, config, temp
             if source_kind is not None:
                 example['source_kind'] = source_kind
             examples.append(example)
-            require(len(examples) <= MAX_TRAINING_QUESTIONS,
-                    f'pilot training supports at most {MAX_TRAINING_QUESTIONS} questions')
+            require(len(examples) <= max_training_questions,
+                    f'pilot training supports at most {max_training_questions} questions')
     return examples
 
 

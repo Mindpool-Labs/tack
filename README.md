@@ -8,9 +8,11 @@ and will retain its policy, placement, and execution authority checks.
 **Current status: offline runtime and local model trials.** Rust decisions, diagnostic
 scoring, calibration tools, confidence controls, and a draft loopback server are
 available. CPU is the default; Apple Metal inference and Python MPS training are
-explicit options. The latest caller-only 4B adapter passed Python/Rust/Metal
-parity, all twelve fixed caller answers, and the 804-case caller challenge gates.
-It failed public intent log-loss and joint development confidence-support gates.
+explicit options. The latest mixed-source 4B adapter passed Python/Rust/Metal
+parity, all twelve fixed caller answers, all 96 caller sample cases, and the metric
+and diagnostic gates in the 245-case preflight. Public accuracy was 66/77; public
+choice confidence support failed. The prior caller-only trial also failed public
+development requirements.
 There is no accepted model, feasible fit for all modes, production decision API,
 or Bowline adapter. Final test data remains reserved.
 The request and prediction formats remain draft internal contracts. Packages are
@@ -165,6 +167,40 @@ Rust validation and a byte-identical repeated build passed. This is licensed pub
 training data, not new held-out evidence. The fourth GPU trial used this file.
 The next trial will rebuild from the original training extension, add up to twenty
 public cases per category, and use development confidence support for selection.
+
+Adapter training permits at most 3,500 prepared questions and training cases.
+Full-weight training retains its 2,500-question limit. The internal preparation
+helper defaults to 2,500; only the adapter caller supplies the larger bounded
+limit. A separate adapter-data builder combines the public extension with caller
+cases under a 3,500-question limit. The original caller generator stays byte-for-byte
+unchanged, so its self-hashed source revision still matches frozen development
+records. The public-data builder retains its 2,500-question intermediate limit and
+its 20-per-category bound. Input-token, step, elapsed-time, and model-quality limits
+stay unchanged. This separates the data budget from acceptance requirements.
+
+```sh
+.venv/bin/python tools/build_adapter_training_dataset.py target/debug/tack \
+  data/cases-training-extension.jsonl --banking77-dir data/sources/banking77 \
+  --output data/cases-adapter-public20-v1.jsonl
+```
+
+The local output has 3,275 training cases: 2,147 public and 1,128 synthetic.
+It retains all 2,360 previous training records exactly and adds 915 licensed public
+training records. All 2,346 non-training lines, including order and bytes, match
+the previous dataset. Development, calibration, and test counts remain 779, 783,
+and 784. Both builders reproduced the same bytes. Joint Rust validation with the
+unchanged 804-case caller development file passed. Dataset SHA-256 is
+`c7f74a093e696250117ba012cf8da903c9e7d053db4f02c160bed43db3a52d16`.
+The joint validation input SHA-256 is
+`39d4e45cf965c1061ab9c6468983a02dbc1dfc4a29a296f1ff3ff9ddfe1e6c00`.
+The original caller generator revision remains
+`0641cb4824b332d6c6ac2e516b84df70ba41b583a93fbc5d995d99bf0d58f178`.
+
+Independent review found no blocking issue in the final change. All 118 Rust tests
+and 195 of 198 Python tests passed, including actual MPS and native checks. The
+three NVIDIA-only tests remain unrun. Formatting, Clippy, and the Metal release
+build passed. These checks accept the bounded data path; they do not establish
+model quality or authorize a cloud upload.
 
 ## Evaluate supplied predictions
 
@@ -1206,7 +1242,9 @@ The prepared nine-file local bundle passed its fixed CPU check with network and
 linked-worktree reads denied. Adapter and loss differences from the CPU reference
 were zero; the base stayed unchanged. Its `bundle.json` SHA-256 is
 `d148836893cbd9fc66fef3171e909e945e89d8298ba40e22bbf12d918a922c26`.
-The bundle secret scan passed. Hosted CUDA execution is still unverified.
+The bundle secret scan passed. This bundle preserves the reviewed source snapshot
+from commit `e69617c`; later training-budget changes do not alter its contents.
+Hosted CUDA execution is still unverified.
 
 The adapter-only option `--objective public-answer-synthetic-candidate` uses
 complete target-answer token loss for public training records and the existing
