@@ -23,6 +23,11 @@ import train_local
 
 require = model_assets.require
 MODELS = ('qwen3-0.6b', 'qwen3-1.7b', 'qwen3-4b-instruct-2507')
+ADAPTER_OBJECTIVE_CHOICES = {
+    **train_local.OBJECTIVE_CHOICES,
+    'public-answer-synthetic-candidate':
+        train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE,
+}
 INPUT_FORMAT = 'tack-single-question-json-label-v1'
 TRAINING_CODE_FILES = (
     'check_development_admission.py', 'check_forward_parity.py', 'lora.py',
@@ -78,6 +83,8 @@ def _validate_task(task):
             'worker requires prepared training examples')
     if task['objective'] == train_local.CANDIDATE_DISTRIBUTION_OBJECTIVE:
         train_local.validate_candidate_examples(task['examples'])
+    elif task['objective'] == train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE:
+        train_local.validate_mixed_examples(task['examples'])
 
 
 def _memory_measurements(torch, device):
@@ -167,7 +174,7 @@ def _training_record(args, pin, data, cases, examples, losses, adapter,
         'training_records_sha256': hashlib.sha256(_json_bytes(cases)).hexdigest(),
         'record_digest_encoding': 'python-json-sort-keys-array-v1',
         'objective': train_local.validate_objective(
-            train_local.OBJECTIVE_CHOICES[args.objective]),
+            ADAPTER_OBJECTIVE_CHOICES[args.objective]),
         'runtime_versions': dict(VERSIONS),
         'device': device,
         'precision': 'f32',
@@ -241,7 +248,7 @@ def _parser():
     parser.add_argument('--learning-rate', type=float, default=0.0001)
     parser.add_argument('--seed', type=int, default=17)
     parser.add_argument('--device', choices=('cpu', 'mps'), default='cpu')
-    parser.add_argument('--objective', choices=tuple(train_local.OBJECTIVE_CHOICES),
+    parser.add_argument('--objective', choices=tuple(ADAPTER_OBJECTIVE_CHOICES),
                         default='candidate-distribution')
     parser.add_argument('--rank', type=int, default=8)
     parser.add_argument('--alpha', type=float, default=16.0)
@@ -255,7 +262,7 @@ def _parser():
 
 
 def _validate_args(args):
-    train_local.validate_objective(train_local.OBJECTIVE_CHOICES[args.objective])
+    train_local.validate_objective(ADAPTER_OBJECTIVE_CHOICES[args.objective])
     train_local.select_device(args.device)
     require(1 <= args.steps <= 10_000 and 1 <= args.max_seconds <= 86_400,
             'invalid step or time limit')
@@ -323,7 +330,7 @@ def main(argv=None):
             examples = train_local.prepare_examples(
                 args.binary, args.directory, args.model, pin, cases, tokenizer,
                 config, temporary,
-                objective=train_local.OBJECTIVE_CHOICES[args.objective])
+                objective=ADAPTER_OBJECTIVE_CHOICES[args.objective])
             require(bool(examples), 'dataset has no prepared training questions')
             export = temporary / 'export'
             task = {
@@ -331,7 +338,7 @@ def main(argv=None):
                 'examples': examples, 'steps': args.steps,
                 'learning_rate': args.learning_rate, 'seed': args.seed,
                 'device': device,
-                'objective': train_local.OBJECTIVE_CHOICES[args.objective],
+                'objective': ADAPTER_OBJECTIVE_CHOICES[args.objective],
                 'rank': args.rank, 'alpha': args.alpha,
                 'gradient_checkpointing': args.gradient_checkpointing,
             }

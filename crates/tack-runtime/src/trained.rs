@@ -178,10 +178,10 @@ fn validate_record(record: &TrainingRecord, base: &ModelPin) -> Result<(), Valid
     require(
         record.input_format == INPUT_FORMAT
             && record.record_digest_encoding == "python-json-sort-keys-array-v1"
-            && matches!(
+            && (matches!(
                 record.objective.as_str(),
                 "complete-answer-token-nll-sum-v1" | "complete-candidate-distribution-nll-v1"
-            )
+            ) || (adapted && record.objective == "public-answer-synthetic-candidate-nll-v1"))
             && matches!(record.device.as_str(), "cpu" | "mps")
             && record.precision == "f32",
         "unsupported training format or objective",
@@ -536,6 +536,28 @@ mod tests {
         assert_ne!(identity["weights_sha256"], digest(base));
         assert_eq!(identity["quality_accepted"], false);
         let original = f.record.clone();
+        for objective in [
+            "complete-answer-token-nll-sum-v1",
+            "complete-candidate-distribution-nll-v1",
+            "public-answer-synthetic-candidate-nll-v1",
+        ] {
+            f.record["objective"] = json!(objective);
+            f.write();
+            let loaded = f.load().unwrap_or_else(|error| {
+                panic!("adapter objective {objective} rejected: {}", error.0)
+            });
+            let changed = serde_json::to_value(loaded.trained_identity().unwrap()).unwrap();
+            assert_eq!(changed["weights_sha256"], identity["weights_sha256"]);
+            if objective != "complete-answer-token-nll-sum-v1" {
+                assert_ne!(
+                    changed["training_manifest_sha256"],
+                    identity["training_manifest_sha256"]
+                );
+            }
+        }
+        f.record["objective"] = json!("unknown-objective");
+        f.write();
+        assert!(f.load().is_err());
         for (field, value) in [
             ("format", json!("tack-training-v1")),
             ("adapter", serde_json::Value::Null),
@@ -617,6 +639,11 @@ mod tests {
                 "rejected {objective}"
             );
         }
+        record.objective = "public-answer-synthetic-candidate-nll-v1".into();
+        assert!(
+            validate_record(&record, &f.pin).is_err(),
+            "mixed source objective must remain adapter-only"
+        );
         record.objective = "unknown-objective".into();
         assert!(validate_record(&record, &f.pin).is_err());
     }

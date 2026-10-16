@@ -1154,6 +1154,25 @@ checkpointing-disabled reference on tiny Qwen3 models on CPU and MPS. These are
 mechanical checks; the actual one-step 4B measurements are below. Model quality
 remains unaccepted.
 
+The adapter-only option `--objective public-answer-synthetic-candidate` uses
+complete target-answer token loss for public training records and the existing
+candidate-distribution loss for synthetic records. Selection uses the validated
+training record's `source.kind`; unknown kinds fail. Public preparation retains
+positive target answers, including soft-target weights, while synthetic
+preparation retains every candidate and its target weight. A one-hot public
+question with 77 labels needs one training forward pass. Synthetic replay and
+factor-only optimization keep their existing checks. Both paths include the
+complete JSON label and EOS; prompt tokens carry no loss.
+
+The completion record names this policy
+`public-answer-synthetic-candidate-nll-v1` and retains data and helper-source
+hashes. Rust accepts it only in adapter exports. Full-weight CLI choices and
+existing objective defaults stay unchanged. Mixed step losses come from different
+objectives and must not be compared as a single quality trend. CPU and MPS checks
+compare mixed hard/soft examples with full-autograd loss, raw and clipped
+gradients, and AdamW updates. These checks do not accept model quality. A real
+public-prompt memory check is required before a full combined training trial.
+
 The new `tack-lora-training-v1` completion record binds the unchanged pinned base
 files, train-only records, tool and five helper-source hashes, settings, and
 `adapter.safetensors`. Source hashes must remain unchanged across the job.
