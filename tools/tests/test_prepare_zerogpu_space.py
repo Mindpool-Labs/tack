@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import prepare_zerogpu_space
+import check_forward_parity
 
 
 class PrepareZeroGpuSpaceTests(unittest.TestCase):
@@ -38,11 +39,19 @@ class PrepareZeroGpuSpaceTests(unittest.TestCase):
             requirements = (output / 'requirements.txt').read_text().splitlines()
             self.assertEqual(requirements, [
                 *(f'{name}=={version}' for name, version in
-                  prepare_zerogpu_space.VERSIONS.items()),
+                  prepare_zerogpu_space.COMPARISON_VERSIONS.items()),
                 'gradio==6.30.0', 'spaces==0.51.3'])
+            self.assertEqual(prepare_zerogpu_space.COMPARISON_VERSIONS['torch'], '2.13.0')
+            self.assertEqual(check_forward_parity.VERSIONS['torch'], '2.14.1')
             self.assertIn('sdk: gradio', (output / 'README.md').read_text())
             self.assertIn('sdk_version: 6.30.0', (output / 'README.md').read_text())
             self.assertIn('python_version: 3.12', (output / 'README.md').read_text())
+            readme = (output / 'README.md').read_text()
+            self.assertIn('ZeroGPU-only', readme)
+            self.assertIn('2.13.0', readme)
+            self.assertIn('does not match the Mac training runtime', readme)
+            self.assertIn('inside the single 30-second ZeroGPU lease', readme)
+            self.assertIn('no production model acceptance claim', readme)
             self.assertEqual(result['file_count'], len(expected) - 1)
             self.assertFalse(any(name in manifest['files'] for name in
                                  ('models.json', 'cases-training.jsonl', '.git')))
