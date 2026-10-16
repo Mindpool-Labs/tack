@@ -1339,6 +1339,41 @@ original benchmark. Full 779-case development, the separate 804-case caller
 challenge, and joint source-separated confidence support remain required before
 calibration. Preflight selection used no predictions from the next trial.
 
+The mixed-source 4B trial completed 4,720 MPS steps on 2,360 training questions
+(1,232 public and 1,128 synthetic), with two epochs, rank 8, alpha 16, learning
+rate 0.0001, and seed 17. The worker took 22,498.24 seconds. Native export
+verification passed: all 144 adapter tensors were finite and all ten base files
+matched their pins. The export is
+`data/training/qwen3-4b-public-caller-mixed-v1-two-epochs`. Its manifest SHA-256 is
+`1d70c6a386bbf3fc6c5dcf4bf457ac186ced0b31c35ce5537007d1a41428b9c5`;
+effective weights SHA-256 is
+`b43022b6499281a86d2304e5fbeb07b557d78ce1821375dafa684893c19f502e`.
+Python/Rust CPU/Metal parity passed on seven questions and 566 answer tokens,
+including 77-label questions. Maximum probability difference was 5.31e-8 and
+maximum token log-probability difference was 0.000132, within the existing gates.
+Process maximum resident memory was 24,575,770,624 bytes; GPU allocation snapshots
+are not peak GPU memory measurements.
+
+This candidate passed all 12 authored caller answers and all 96 frozen sample
+cases, with 32 correct unique top labels in each mode and no ties. Authored choice
+option-order total variation was 0.0000360. On the frozen 245-case preflight,
+public accuracy was 66/77 (85.71%), Brier score was 0.2457669174, and log loss was
+0.9129099023. Both probability metrics beat uniform. All 168 synthetic cases
+were correct, and all metric and paired diagnostic gates passed.
+
+The preflight confidence gate failed. Public choice alone could not meet 95%
+selective accuracy at 80% coverage. Exhaustive threshold enumeration over the
+saved predictions confirmed the native result: the best accuracy at the required
+coverage was 59/63 (93.65%); the greatest coverage at 95% accuracy was 60/77
+(77.92%), with 57 correct. Wrong answers included high-confidence predictions.
+The typed development data and prediction digests are
+`4336efbcbb84afb7ae8b9d2d5cf51c7dd1e010a2c0a053a102c2abaeebfc441c` and
+`dac23cffb9a9e90e63d194e104915b617a889ef4a34824a62484f78d2b12b998`.
+Scoring exited 0; the development gate checker exited 2. This candidate is
+rejected for overall acceptance. The larger development runs, calibration
+fitting, and final-test inference did not follow this failed preflight. Acceptance
+requirements remain unchanged.
+
 ## Local Rust compatibility checks
 
 The runtime pins tokenizers 0.23.2 and optional Candle 0.11.0. `prepare` validates
