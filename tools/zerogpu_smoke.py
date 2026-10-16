@@ -12,12 +12,16 @@ import time
 from check_forward_parity import VERSIONS
 
 
+COMPARISON_VERSIONS = dict(VERSIONS)
+COMPARISON_VERSIONS['torch'] = '2.13.0'
+
+
 def check_runtime_versions():
-    for package, expected in VERSIONS.items():
+    for package, expected in COMPARISON_VERSIONS.items():
         actual = importlib.metadata.version(package)
         if actual != expected:
             raise RuntimeError(f'pinned runtime version mismatch for {package}: {actual}')
-    return dict(VERSIONS)
+    return dict(COMPARISON_VERSIONS)
 
 
 def select_device(name):
@@ -115,16 +119,29 @@ class SmokeEngine:
                    for model in (reference, actual) for parameter in model.parameters()):
             raise RuntimeError('smoke model and adapter parameters must use f32')
         self._base_state, self._initial_factors = _comparison_snapshot(actual)
-        self._reference = train_local.train_loop(
-            reference, self._examples, steps=2, learning_rate=1e-3, seed=17,
-            objective=train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE,
-            gradient_checkpointing=False)
-        self._reference_factors = {
-            name: value.detach().cpu().clone()
-            for name, value in _adapter_parameters(reference).items()}
+        if device == 'cpu':
+            self._reference, self._reference_factors = self._train_reference(
+                train_local, reference)
+            self._reference_model = None
+        else:
+            self._reference = None
+            self._reference_factors = None
+            self._reference_model = reference
         self._model = _place_model(actual, device)
         if not _model_is_on_device(self._model, device):
             raise RuntimeError('smoke model parameters are not on the requested device')
+
+    def _train_reference(self, train_local, reference):
+        if not _model_is_on_device(reference, 'cpu'):
+            raise RuntimeError('CPU reference model is not on CPU')
+        result = train_local.train_loop(
+            reference, self._examples, steps=2, learning_rate=1e-3, seed=17,
+            objective=train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE,
+            gradient_checkpointing=False)
+        factors = {
+            name: value.detach().cpu().clone()
+            for name, value in _adapter_parameters(reference).items()}
+        return result, factors
 
     def run(self):
         with self._lock:
@@ -141,6 +158,13 @@ class SmokeEngine:
 
         started = time.monotonic()
         if self.device == 'cuda':
+            reference = self._reference_model
+            if reference is None:
+                raise RuntimeError('CPU reference model is unavailable')
+            self._reference, self._reference_factors = self._train_reference(
+                train_local, reference)
+            self._reference_model = None
+            del reference
             torch.cuda.synchronize()
         measured = train_local.train_loop(
             self._model, self._examples, steps=2, learning_rate=1e-3, seed=17,
@@ -181,6 +205,8 @@ class SmokeEngine:
 
         report = {
             'compatibility_only': True,
+            'comparison_runtime': dict(COMPARISON_VERSIONS),
+            'mac_training_runtime_match': False,
             'quality_accepted': False,
             'device': self.device,
             'precision': 'f32',

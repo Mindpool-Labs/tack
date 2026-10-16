@@ -11,6 +11,8 @@ from unittest.mock import MagicMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import zerogpu_smoke
+import check_forward_parity
+import train_local
 
 TRAINING_DEPENDENCIES = all(importlib.util.find_spec(name)
                             for name in ('torch', 'transformers'))
@@ -20,8 +22,17 @@ RUN_TRAINING_TESTS = bool(os.environ.get('TACK_TRAINING_TESTS')) and TRAINING_DE
 class ZeroGpuSmokeTests(unittest.TestCase):
     @unittest.skipUnless(RUN_TRAINING_TESTS,
                          'set TACK_TRAINING_TESTS with pinned training dependencies')
-    def test_cpu_smoke_runs_tiny_mixed_training_and_checks_reference(self):
-        report = zerogpu_smoke.run_smoke('cpu')
+    def test_cpu_smoke_runs_with_installed_runtime_and_checks_reference(self):
+        # This CPU oracle uses installed package versions; it does not validate Torch 2.13.0.
+        installed_versions = {
+            name: zerogpu_smoke.importlib.metadata.version(name)
+            for name in zerogpu_smoke.COMPARISON_VERSIONS}
+        with patch.object(zerogpu_smoke, 'check_runtime_versions',
+                          return_value=installed_versions):
+            report = zerogpu_smoke.run_smoke('cpu')
+        self.assertEqual(report['versions'], installed_versions)
+        self.assertEqual(report['comparison_runtime'], zerogpu_smoke.COMPARISON_VERSIONS)
+        self.assertFalse(report['mac_training_runtime_match'])
         self.assertEqual(report['device'], 'cpu')
         self.assertEqual(report['steps'], 2)
         self.assertEqual(report['training_examples'], 2)
@@ -50,6 +61,102 @@ class ZeroGpuSmokeTests(unittest.TestCase):
         with patch.object(zerogpu_smoke.importlib.metadata, 'version', return_value='0'):
             with self.assertRaisesRegex(RuntimeError, 'pinned runtime'):
                 zerogpu_smoke.check_runtime_versions()
+
+    def test_comparison_runtime_is_separate_from_production_pins(self):
+        expected = dict(check_forward_parity.VERSIONS)
+        expected['torch'] = '2.13.0'
+        self.assertEqual(zerogpu_smoke.COMPARISON_VERSIONS, expected)
+        self.assertEqual(check_forward_parity.VERSIONS['torch'], '2.14.1')
+        with patch.object(zerogpu_smoke.importlib.metadata, 'version',
+                          side_effect=lambda name: expected[name]):
+            self.assertEqual(zerogpu_smoke.check_runtime_versions(), expected)
+        wrong_runtime = dict(expected, torch='2.14.1')
+        with patch.object(zerogpu_smoke.importlib.metadata, 'version',
+                          side_effect=lambda name: wrong_runtime[name]):
+            with self.assertRaisesRegex(RuntimeError, 'torch: 2.14.1'):
+                zerogpu_smoke.check_runtime_versions()
+
+    @unittest.skipUnless(TRAINING_DEPENDENCIES,
+                         'requires torch and transformers for the tiny model')
+    def test_cpu_constructor_keeps_immediate_reference_training(self):
+        result = {'steps': 2, 'first_step_nll': 1.0, 'last_step_nll': 0.9}
+        with patch.object(zerogpu_smoke, 'check_runtime_versions',
+                          return_value=dict(zerogpu_smoke.COMPARISON_VERSIONS)), \
+                patch.object(train_local, 'train_loop', return_value=result) as train:
+            engine = zerogpu_smoke.SmokeEngine('cpu')
+        train.assert_called_once()
+        self.assertEqual(train.call_args.kwargs['gradient_checkpointing'], False)
+        self.assertIsNone(engine._reference_model)
+        self.assertTrue(engine._reference_factors)
+
+    @unittest.skipUnless(TRAINING_DEPENDENCIES,
+                         'requires torch and transformers for the tiny model')
+    def test_cuda_constructor_defers_cpu_reference_optimizer(self):
+        result = {'steps': 2, 'first_step_nll': 1.0, 'last_step_nll': 0.9}
+        with patch.object(zerogpu_smoke, 'check_runtime_versions',
+                          return_value=dict(zerogpu_smoke.COMPARISON_VERSIONS)), \
+                patch.object(train_local, 'train_loop', return_value=result) as train, \
+                patch.object(zerogpu_smoke, '_place_model', side_effect=lambda model, _device: model), \
+                patch.object(zerogpu_smoke, '_model_is_on_device', return_value=True):
+            engine = zerogpu_smoke.SmokeEngine('cuda')
+        train.assert_not_called()
+        self.assertIsNotNone(engine._reference_model)
+        self.assertTrue(zerogpu_smoke._model_is_on_device(engine._reference_model, 'cpu'))
+        self.assertIsNone(engine._reference)
+
+    @unittest.skipUnless(TRAINING_DEPENDENCIES,
+                         'requires torch and transformers for the tiny model')
+    def test_reference_optimizer_requires_cpu_model_placement(self):
+        result = {'steps': 2, 'first_step_nll': 1.0, 'last_step_nll': 0.9}
+        with patch.object(zerogpu_smoke, 'check_runtime_versions',
+                          return_value=dict(zerogpu_smoke.COMPARISON_VERSIONS)), \
+                patch.object(train_local, 'train_loop', return_value=result), \
+                patch.object(zerogpu_smoke, '_place_model', side_effect=lambda model, _device: model), \
+                patch.object(zerogpu_smoke, '_model_is_on_device', return_value=True):
+            engine = zerogpu_smoke.SmokeEngine('cuda')
+        with patch.object(zerogpu_smoke, '_model_is_on_device', return_value=False), \
+                patch.object(train_local, 'train_loop') as train:
+            with self.assertRaisesRegex(RuntimeError, 'CPU reference model is not on CPU'):
+                engine._train_reference(train_local, engine._reference_model)
+        train.assert_not_called()
+
+    @unittest.skipUnless(TRAINING_DEPENDENCIES,
+                         'requires torch and transformers for the tiny model')
+    def test_cuda_run_trains_cpu_reference_before_checkpointed_model(self):
+        events = []
+
+        class StopAfterCudaTraining(Exception):
+            pass
+
+        result = {'steps': 2, 'first_step_nll': 1.0, 'last_step_nll': 0.9}
+
+        def train(model, _examples, **kwargs):
+            events.append(('train', model, kwargs['gradient_checkpointing']))
+            if kwargs['gradient_checkpointing']:
+                raise StopAfterCudaTraining
+            return result
+
+        def clock():
+            events.append(('clock',))
+            return 0.0
+
+        with patch.object(zerogpu_smoke, 'check_runtime_versions',
+                          return_value=dict(zerogpu_smoke.COMPARISON_VERSIONS)), \
+                patch.object(train_local, 'train_loop', side_effect=train), \
+                patch.object(zerogpu_smoke, '_place_model', side_effect=lambda model, _device: model), \
+                patch.object(zerogpu_smoke, '_model_is_on_device', return_value=True):
+            engine = zerogpu_smoke.SmokeEngine('cuda')
+        events.clear()
+        with patch.object(zerogpu_smoke, 'select_device'), \
+                patch.object(zerogpu_smoke.time, 'monotonic', side_effect=clock), \
+                patch.object(train_local, 'train_loop', side_effect=train), \
+                patch('torch.cuda.synchronize'):
+            with self.assertRaises(StopAfterCudaTraining):
+                engine.run()
+        self.assertEqual(events[0], ('clock',))
+        self.assertEqual([event[2] for event in events if event[0] == 'train'], [False, True])
+        self.assertEqual(events[1][1].parameters().__next__().device.type, 'cpu')
+        self.assertIsNone(engine._reference_model)
 
     def test_app_is_disabled_by_default(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -111,7 +218,13 @@ class ZeroGpuSmokeTests(unittest.TestCase):
             events.append(('place', device))
             return model
 
-        with patch.object(zerogpu_smoke, '_comparison_snapshot', side_effect=snapshot), \
+        # Use installed versions for this local ordering check; it does not validate Torch 2.13.0.
+        installed_versions = {
+            name: zerogpu_smoke.importlib.metadata.version(name)
+            for name in zerogpu_smoke.COMPARISON_VERSIONS}
+        with patch.object(zerogpu_smoke, 'check_runtime_versions',
+                          return_value=installed_versions), \
+                patch.object(zerogpu_smoke, '_comparison_snapshot', side_effect=snapshot), \
                 patch.object(zerogpu_smoke, '_place_model', side_effect=fake_place), \
                 patch.object(zerogpu_smoke, '_model_is_on_device', return_value=True):
             zerogpu_smoke.SmokeEngine('cuda')
