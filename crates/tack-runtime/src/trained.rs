@@ -167,9 +167,10 @@ fn validate_record(record: &TrainingRecord, base: &ModelPin) -> Result<(), Valid
         record.split == Split::Train && !record.calibrated && !record.quality_accepted,
         "only uncalibrated, unaccepted train-only pilot exports are supported",
     )?;
+    let training_limit = if adapted { 3500 } else { 2500 };
     require(
-        (1..=2500).contains(&record.training_cases)
-            && (record.training_cases..=2500).contains(&record.training_questions)
+        (1..=training_limit).contains(&record.training_cases)
+            && (record.training_cases..=training_limit).contains(&record.training_questions)
             && record.training_questions <= record.training_cases * 32
             && (1..=10000).contains(&record.steps)
             && (1..=86400).contains(&record.max_seconds),
@@ -537,6 +538,22 @@ mod tests {
         assert_ne!(identity["weights_sha256"], digest(base));
         assert_eq!(identity["quality_accepted"], false);
         let original = f.record.clone();
+        for count in [2500, 3500] {
+            f.record["training_cases"] = json!(count);
+            f.record["training_questions"] = json!(count);
+            f.write();
+            assert!(f.load().is_ok(), "rejected adapter training count {count}");
+        }
+        for (cases, questions) in [(3501, 3501), (3500, 3501), (3501, 3500)] {
+            f.record["training_cases"] = json!(cases);
+            f.record["training_questions"] = json!(questions);
+            f.write();
+            assert!(
+                f.load().is_err(),
+                "accepted adapter counts {cases}/{questions}"
+            );
+        }
+        f.record = original.clone();
         for device in ["cpu", "mps", "cuda"] {
             f.record["device"] = json!(device);
             f.write();

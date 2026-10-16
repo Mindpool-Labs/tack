@@ -648,13 +648,14 @@ class AdapterCliBoundaryTests(unittest.TestCase):
                      {'case_id': 'train-case', 'question_id': 'decision',
                       'prompt_ids': [1], 'answers': [
                           {'label_id': 'a', 'ids': [2], 'weight': 1.0},
-                          {'label_id': 'b', 'ids': [3], 'weight': 0.0}]}]), \
+                          {'label_id': 'b', 'ids': [3], 'weight': 0.0}]}]) as prepare_examples, \
                  patch.object(train_local, 'run_training_worker', side_effect=worker_runner), \
                  patch.object(train_adapter.subprocess, 'run', side_effect=native_runner), \
                  patch.object(train_local, 'publish_directory', side_effect=publish), \
                  contextlib.redirect_stdout(io.StringIO()), \
                  contextlib.redirect_stderr(io.StringIO()):
                 result = train_adapter.main(argv)
+                self.assertEqual(prepare_examples.call_args.kwargs.get('max_training_questions'), 3500)
             published = output.exists()
             record = json.loads((output / 'training.json').read_text()) if published else None
             return result, published, events, record
@@ -682,6 +683,28 @@ class AdapterCliBoundaryTests(unittest.TestCase):
         self.assertTrue(published)
         self.assertEqual(record['objective'],
                          train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE)
+
+    def test_worker_rejects_3501_examples_before_model_load(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            folder = root / 'base'
+            folder.mkdir()
+            task = {
+                'folder': str(folder), 'export': str(root / 'export'),
+                'examples': [{}] * 3501, 'steps': 1, 'learning_rate': 0.0001,
+                'seed': 17, 'device': 'cpu',
+                'objective': train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE,
+                'rank': 8, 'alpha': 16.0, 'gradient_checkpointing': True,
+            }
+            task_path = root / 'task.json'
+            task_path.write_text(json.dumps(task))
+            model_loader = Mock()
+            transformers_stub = SimpleNamespace(AutoModelForCausalLM=SimpleNamespace(
+                from_pretrained=model_loader))
+            with patch.dict(sys.modules, {'transformers': transformers_stub}):
+                with self.assertRaisesRegex(ValueError, 'at most 3500 training examples'):
+                    train_adapter.worker(task_path)
+            model_loader.assert_not_called()
 
     def test_native_verification_failure_does_not_publish_output(self):
         result, published, events, record = self.run_mocked_cli(False)
