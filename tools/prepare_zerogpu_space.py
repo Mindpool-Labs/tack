@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import stat
 
-from check_forward_parity import VERSIONS
+from zerogpu_smoke import COMPARISON_VERSIONS
 
 
 SOURCE_FILES = {
@@ -28,7 +28,7 @@ def _sha256(payload):
 
 
 def _requirements():
-    return ''.join(f'{name}=={version}\n' for name, version in VERSIONS.items()) + \
+    return ''.join(f'{name}=={version}\n' for name, version in COMPARISON_VERSIONS.items()) + \
         f'gradio=={GRADIO_VERSION}\nspaces=={SPACES_VERSION}\n'
 
 
@@ -41,9 +41,12 @@ def _readme():
         'python_version: 3.12\n'
         'app_file: app.py\n'
         '---\n\n'
-        '# Private CUDA compatibility smoke\n\n'
-        'This app runs one fixed tiny Qwen3 training check. It compares CUDA and CPU LoRA updates. '
-        'It accepts no user data and makes no quality, calibration, or model acceptance claim. '
+        '# Private ZeroGPU-only CUDA compatibility smoke (PyTorch 2.13.0)\n\n'
+        'This app checks ZeroGPU compatibility using PyTorch 2.13.0. It uses a separate comparison runtime; '
+        'Mac training remains pinned to PyTorch 2.14.1, so comparison does not match the Mac training runtime. '
+        'The CPU reference training runs inside the single 30-second ZeroGPU lease, on CPU. '
+        'It runs one fixed tiny Qwen3 training check and compares CUDA and CPU LoRA updates. '
+        'It accepts no user data and makes no production model acceptance claim. '
         'Keep this Space private. This local bundle tool does not create or upload a Space. '
         'The Space may use included ZeroGPU quota when run; this tool does not request or price quota. '
         'The bundle includes no paid provider or billing setup.\n'

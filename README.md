@@ -8,11 +8,11 @@ and will retain its policy, placement, and execution authority checks.
 **Current status: offline runtime and local model trials.** Rust decisions, diagnostic
 scoring, calibration tools, confidence controls, and a draft loopback server are
 available. CPU is the default; Apple Metal inference and Python MPS training are
-explicit options. The latest mixed-source 4B adapter passed Python/Rust/Metal
-parity, all twelve fixed caller answers, all 96 caller sample cases, and the metric
-and diagnostic gates in the 245-case preflight. Public accuracy was 66/77; public
-choice confidence support failed. The prior caller-only trial also failed public
-development requirements.
+explicit options. The expanded-public 4B adapter completed 6,550 training steps
+and passed export integrity, Python/Rust/Metal parity, all twelve fixed caller
+answers, all 96 caller sample cases, and the frozen 245-case public preflight,
+including confidence support. Full development checks remain. The previous mixed-source trial failed public choice confidence
+support, and the prior caller-only trial failed public development requirements.
 There is no accepted model, feasible fit for all modes, production decision API,
 or Bowline adapter. Final test data remains reserved.
 The request and prediction formats remain draft internal contracts. Packages are
@@ -1212,13 +1212,16 @@ including actual MPS and native export checks. The three NVIDIA-only tests were
 not enabled on this Mac. Formatting, Clippy, and the Metal release build passed.
 Independent review closed a missing-helper defect in the CUDA test harness; a
 CPU regression now exercises that harness. No blocking findings remain.
-This local preparation does not establish ZeroGPU compatibility. The
+These local tests do not establish the Mac runtime's NVIDIA compatibility. The
 [ZeroGPU documentation](https://huggingface.co/docs/hub/en/spaces-zerogpu)
 requires a Gradio GPU function and a supported Python/PyTorch environment. The
-current Mac library pins stay unchanged. The planned Space is private under
-`datavert`; no Space, upload, or cloud job has been created. Extra paid use remains
-limited to USD 0. Quota must be checked before any GPU call, since included quota
-can overflow into credits.
+Mac library pins stay on PyTorch 2.14.1. ZeroGPU rejected that version, so its
+separate comparison runtime explicitly pins PyTorch 2.13.0. All other library
+pins stay the same. The runner rejects version mismatches and reports both the
+comparison runtime and `mac_training_runtime_match: false`. This is not evidence
+that the Mac training runtime works on NVIDIA. Extra paid use remains limited
+to USD 0. Quota must be checked before any GPU call, since included quota can
+overflow into credits.
 
 `tools/prepare_zerogpu_space.py` prepares an offline Space bundle from an exact
 source-file allowlist. It copies no datasets, pretrained weights, tokens, tests,
@@ -1227,7 +1230,7 @@ each file's size and SHA-256. Existing outputs and symlinked or special source
 files are rejected. No API call or upload is part of preparation.
 
 ```sh
-.venv/bin/python tools/prepare_zerogpu_space.py --output data/zerogpu/tack-cuda-smoke-v1
+.venv/bin/python tools/prepare_zerogpu_space.py --output data/zerogpu/tack-cuda-smoke-next
 ```
 
 The bundled app stays disabled unless `TACK_ZEROGPU_ENABLED=1`. When enabled,
@@ -1235,16 +1238,25 @@ it places a tiny Qwen3 model on CUDA at startup and exposes one fixed, no-input
 compatibility check. A web-process guard permits one GPU call even if that call
 fails; the GPU lease has a 30-second limit. The check runs two mixed-source LoRA
 steps and compares all adapter factors and losses with a CPU reference. It also
-checks finite factors, a changed adapter, and an unchanged base. All CPU snapshots
-are taken before CUDA placement. This check does not train or accept the 4B model.
+checks finite factors, a changed adapter, and an unchanged base. Initial CPU
+snapshots are taken before CUDA placement. CPU reference training runs inside
+the GPU lease while its model parameters remain on CPU; this avoids an optimizer
+CUDA-stream query before ZeroGPU grants a real device. Reference work counts
+toward the same lease and elapsed time. This check does not train or accept the 4B model.
 Space privacy and available quota must be verified before enabling or invoking it.
-The prepared nine-file local bundle passed its fixed CPU check with network and
-linked-worktree reads denied. Adapter and loss differences from the CPU reference
-were zero; the base stayed unchanged. Its `bundle.json` SHA-256 is
-`d148836893cbd9fc66fef3171e909e945e89d8298ba40e22bbf12d918a922c26`.
-The bundle secret scan passed. This bundle preserves the reviewed source snapshot
-from commit `e69617c`; later training-budget changes do not alter its contents.
-Hosted CUDA execution is still unverified.
+
+One explicitly approved call completed in the private `datavert/tack-cuda-trial`
+Space on PyTorch 2.13.0. All fixed CPU/CUDA checks passed: maximum adapter-factor
+difference was `1.2689270079135895e-8`, loss difference was zero, all factors were
+finite, the adapter changed, and the base stayed unchanged. The two-step check
+took 0.848 seconds within the lease and used 2.85954 included GPU seconds. Quota
+changed from 2,400 to 2,397.14046 seconds; over-quota use was zero. The Space was
+then paused and verified to have zero running replicas. No second call was made.
+The deployed nine-file snapshot has `bundle.json` SHA-256
+`3377f492040690388e75a945779edc228552e2b238df231a2176d6eb3616a702`.
+It remains preserved locally; rebuilding from current tools records fresh source
+hashes. This tiny compatibility result establishes neither 4B training capacity
+nor model quality or production latency. The actual Mac runtime remains 2.14.1.
 
 The adapter-only option `--objective public-answer-synthetic-candidate` uses
 complete target-answer token loss for public training records and the existing
@@ -1465,6 +1477,51 @@ Scoring exited 0; the development gate checker exited 2. This candidate is
 rejected for overall acceptance. The larger development runs, calibration
 fitting, and final-test inference did not follow this failed preflight. Acceptance
 requirements remain unchanged.
+
+The expanded-public trial used the validated 3,275-question dataset, with 2,147
+public and 1,128 synthetic questions. Native/Python preparation agreed on every
+training input. The longest actual forward sequences were 1,234 public tokens
+and 244 synthetic tokens. A separate two-step MPS resource check passed before
+the full run; all 2,346 held-out lines stayed byte-identical.
+
+The full run completed 6,550 steps with the same mixed objective, rank 8, alpha
+16, learning rate 0.0001, seed 17, MPS f32, and gradient checkpointing. Worker
+elapsed time was 32,934.96 seconds; total parent elapsed time was 33,352.05 seconds.
+Native verification passed with 144 finite F32 adapter tensors and all ten base
+files unchanged. Process maximum resident memory was 24,635,179,008 bytes; MPS
+current and driver allocation snapshots were 16,247,945,728 and 21,125,840,896
+bytes, not peak GPU measurements. The export is
+`data/training/qwen3-4b-public20-mixed-v1-two-epochs`. Its manifest SHA-256 is
+`727f9332af2347506d9ed6c9b828426c2e2b8b6e3d67fc1b5f6cd37ab48a0270`;
+effective weights SHA-256 is
+`dd4bcdf94ccd788b84f2a27b14cc5ff0940d9cced5ed66c434de8ec9bde29736`.
+
+Python/Rust CPU/Metal parity passed the unchanged seven-question, 566-answer-token
+fixture, including 77 labels. Maximum probability difference was `8.180387e-9`;
+maximum token log-probability difference was `0.0001049042`. Cached scores,
+repeated requests, top labels, and the CPU baseline matched. All twelve authored
+caller answers passed; option-order total variation was `0.0001418700`, below
+0.02. The frozen sample passed 32/32 unique correct top answers per mode, with
+no ties and all changed-criteria pairs correct. Its typed prediction digest is
+`8c720c11b43efd087236663886cf0622ec41f15dac62434cafc82b66f6217413`.
+The frozen 245-case public preflight also passed. Public top-label accuracy was
+65/77 (84.42%); Brier score was 0.2520035091 and log loss was 1.1225400079, both
+better than uniform. All 168 synthetic answers and all paired diagnostic gates
+passed. Choice confidence support selected 63/77 public cases (81.82% coverage),
+with 60/63 correct (95.24% selective accuracy), using minimum margin
+`0.994399590962352` and minimum top probability zero. The same controls selected
+all 72 synthetic choice answers correctly. Score and yes/no supported full
+coverage. These are development feasibility results, not fitted calibration.
+
+The typed preflight data and prediction digests are
+`4336efbcbb84afb7ae8b9d2d5cf51c7dd1e010a2c0a053a102c2abaeebfc441c` and
+`9e6f800da0165827349eca302d057f9123e0e0cb8112901233bee02f24a3313d`.
+Scoring and the checker each exited zero. The temporary wrapper then failed on
+a missing `sys` import after recording both results; inference was not repeated.
+Root reran the checker on the saved predictions, exited zero, and reproduced the
+complete report exactly. Full original 779-case development, the separate
+804-case caller challenge, and joint confidence support remain required before
+calibration and final-test inference. The model is not accepted yet.
 
 ## Local Rust compatibility checks
 
