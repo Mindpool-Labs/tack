@@ -1154,6 +1154,60 @@ checkpointing-disabled reference on tiny Qwen3 models on CPU and MPS. These are
 mechanical checks; the actual one-step 4B measurements are below. Model quality
 remains unaccepted.
 
+Adapter training also accepts explicit `--device cuda`. CUDA must be available;
+there is no automatic CPU fallback. The worker uses f32 parameters, requests IEEE
+FP32 matrix multiplication, and checks model and adapter parameter placement.
+CUDA memory measurements distinguish current and peak allocated bytes from
+current and peak reserved bytes. CPU and MPS measurement fields stay unchanged.
+Rust accepts CUDA provenance only for adapter exports; full-weight training stays
+CPU/MPS-only. The runtime inference backends are unchanged.
+
+CUDA boundary tests run on CPU with mocks. Real NVIDIA gradient and update checks
+are opt-in and remain required before a CUDA execution claim:
+
+```sh
+TACK_TRAINING_TESTS=1 TACK_CUDA_TRAINING_TESTS=1 .venv/bin/python -m unittest \
+  tools.tests.test_train_adapter.CudaCheckpointedAdapterTrainingTests -v
+```
+
+With this gate enabled, unavailable CUDA fails instead of skipping the hardware
+check. The local suite passed all 118 Rust tests and 187 of 190 Python tests,
+including actual MPS and native export checks. The three NVIDIA-only tests were
+not enabled on this Mac. Formatting, Clippy, and the Metal release build passed.
+Independent review closed a missing-helper defect in the CUDA test harness; a
+CPU regression now exercises that harness. No blocking findings remain.
+This local preparation does not establish ZeroGPU compatibility. The
+[ZeroGPU documentation](https://huggingface.co/docs/hub/en/spaces-zerogpu)
+requires a Gradio GPU function and a supported Python/PyTorch environment. The
+current Mac library pins stay unchanged. The planned Space is private under
+`datavert`; no Space, upload, or cloud job has been created. Extra paid use remains
+limited to USD 0. Quota must be checked before any GPU call, since included quota
+can overflow into credits.
+
+`tools/prepare_zerogpu_space.py` prepares an offline Space bundle from an exact
+source-file allowlist. It copies no datasets, pretrained weights, tokens, tests,
+or Git history. It pins the runtime, Gradio 6.30.0, and Spaces 0.51.3, and records
+each file's size and SHA-256. Existing outputs and symlinked or special source
+files are rejected. No API call or upload is part of preparation.
+
+```sh
+.venv/bin/python tools/prepare_zerogpu_space.py --output data/zerogpu/tack-cuda-smoke-v1
+```
+
+The bundled app stays disabled unless `TACK_ZEROGPU_ENABLED=1`. When enabled,
+it places a tiny Qwen3 model on CUDA at startup and exposes one fixed, no-input
+compatibility check. A web-process guard permits one GPU call even if that call
+fails; the GPU lease has a 30-second limit. The check runs two mixed-source LoRA
+steps and compares all adapter factors and losses with a CPU reference. It also
+checks finite factors, a changed adapter, and an unchanged base. All CPU snapshots
+are taken before CUDA placement. This check does not train or accept the 4B model.
+Space privacy and available quota must be verified before enabling or invoking it.
+The prepared nine-file local bundle passed its fixed CPU check with network and
+linked-worktree reads denied. Adapter and loss differences from the CPU reference
+were zero; the base stayed unchanged. Its `bundle.json` SHA-256 is
+`d148836893cbd9fc66fef3171e909e945e89d8298ba40e22bbf12d918a922c26`.
+The bundle secret scan passed. Hosted CUDA execution is still unverified.
+
 The adapter-only option `--objective public-answer-synthetic-candidate` uses
 complete target-answer token loss for public training records and the existing
 candidate-distribution loss for synthetic records. Selection uses the validated
