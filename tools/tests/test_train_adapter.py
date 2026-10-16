@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import train_local
@@ -427,7 +427,12 @@ class CheckpointedAdapterTrainingMixin:
                      'set TACK_TRAINING_TESTS with pinned Python libraries')
 class CheckpointedAdapterTrainingTests(CheckpointedAdapterTrainingMixin,
                                       unittest.TestCase):
-    pass
+    def test_cuda_oracle_harness_runs_shared_checks_on_cpu(self):
+        # Exercise the opt-in class itself so missing helpers fail on Mac/CPU too.
+        harness = CudaCheckpointedAdapterTrainingTests()
+        harness.check_update_matches([1.0, 0.0], 'cpu')
+        harness.check_update_matches([0.75, 0.25], 'cpu')
+        harness.check_mixed_update_matches_full_graph('cpu', checkpointing=True)
 
 
 @unittest.skipUnless(TRAINING_AVAILABLE and os.environ.get('TACK_TRAINING_TESTS'),
@@ -448,6 +453,83 @@ class AdapterCliBoundaryTests(unittest.TestCase):
         choices = next(action.choices for action in parser._actions
                        if action.dest == 'model')
         self.assertEqual(tuple(choices), train_adapter.MODELS)
+        device_choices = next(action.choices for action in parser._actions
+                              if action.dest == 'device')
+        self.assertEqual(tuple(device_choices), ('cpu', 'mps', 'cuda'))
+        cuda_args = parser.parse_args(
+            ['binary', 'dataset', 'models', '--model', 'qwen3-4b-instruct-2507',
+             '--output', 'export', '--steps', '1', '--max-seconds', '30',
+             '--device', 'cuda'])
+        self.assertEqual(cuda_args.device, 'cuda')
+
+    def test_full_weight_cli_still_rejects_cuda(self):
+        argv = ['train_local.py', 'binary', 'dataset', 'models', '--model', 'qwen3-0.6b',
+                '--output', 'export', '--steps', '1', '--max-seconds', '30',
+                '--device', 'cuda']
+        with patch.object(sys, 'argv', argv), self.assertRaises(SystemExit) as error, \
+                contextlib.redirect_stderr(io.StringIO()):
+            train_local.main()
+        self.assertEqual(error.exception.code, 2)
+
+    def test_worker_task_routes_cuda_and_cuda_memory_is_measured(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary) / 'base'
+            folder.mkdir()
+            task = {
+                'folder': str(folder), 'export': str(Path(temporary) / 'export'),
+                'examples': [{'answers': [
+                    {'label_id': 'a', 'ids': [3], 'weight': 1.0},
+                    {'label_id': 'b', 'ids': [4], 'weight': 0.0}]}],
+                'steps': 1, 'learning_rate': 0.0001, 'seed': 17,
+                'device': 'cuda',
+                'objective': train_local.CANDIDATE_DISTRIBUTION_OBJECTIVE,
+                'rank': 8, 'alpha': 16.0, 'gradient_checkpointing': True,
+            }
+            train_adapter._validate_task(task)
+            task_path = Path(temporary) / 'task.json'
+            task_path.write_text(json.dumps(task))
+            model_loader = Mock()
+            cuda_unavailable = SimpleNamespace(
+                is_available=Mock(return_value=False))
+            torch_stub = SimpleNamespace(
+                cuda=cuda_unavailable,
+                backends=SimpleNamespace(cuda=SimpleNamespace(
+                    matmul=SimpleNamespace(fp32_precision='tf32'))))
+            transformers_stub = SimpleNamespace(AutoModelForCausalLM=SimpleNamespace(
+                from_pretrained=model_loader))
+            with patch.dict(sys.modules, {'torch': torch_stub,
+                                          'transformers': transformers_stub}):
+                with self.assertRaisesRegex(ValueError, 'CUDA training device is unavailable'):
+                    train_adapter.worker(task_path)
+            model_loader.assert_not_called()
+            cuda_unavailable.is_available.assert_called_once_with()
+
+        cuda = SimpleNamespace(
+            synchronize=Mock(),
+            memory_allocated=Mock(return_value=101),
+            max_memory_allocated=Mock(return_value=202),
+            memory_reserved=Mock(return_value=303),
+            max_memory_reserved=Mock(return_value=404),
+        )
+        measurements = train_adapter._memory_measurements(
+            SimpleNamespace(cuda=cuda), 'cuda')
+        self.assertEqual(measurements['cuda_current_allocated_bytes'], 101)
+        self.assertEqual(measurements['cuda_peak_allocated_bytes'], 202)
+        self.assertEqual(measurements['cuda_current_reserved_bytes'], 303)
+        self.assertEqual(measurements['cuda_peak_reserved_bytes'], 404)
+        cuda.synchronize.assert_called_once_with()
+        cpu_measurements = train_adapter._memory_measurements(SimpleNamespace(), 'cpu')
+        self.assertEqual(set(cpu_measurements), {
+            'ru_maxrss_bytes', 'mps_current_allocated_bytes',
+            'mps_driver_allocated_bytes'})
+        mps = SimpleNamespace(synchronize=Mock(), current_allocated_memory=Mock(return_value=5),
+                              driver_allocated_memory=Mock(return_value=6))
+        mps_measurements = train_adapter._memory_measurements(
+            SimpleNamespace(mps=mps), 'mps')
+        self.assertEqual(set(mps_measurements), set(cpu_measurements))
+        self.assertEqual(mps_measurements['mps_current_allocated_bytes'], 5)
+        self.assertEqual(mps_measurements['mps_driver_allocated_bytes'], 6)
+        mps.synchronize.assert_called_once_with()
 
     def create_cli_fixture(self, root):
         import hashlib
@@ -704,6 +786,30 @@ class MpsCheckpointedAdapterTrainingTests(CheckpointedAdapterTrainingMixin, unit
 
     def test_mixed_public_synthetic_gradients_match_full_autograd_mps(self):
         self.check_mixed_update_matches_full_graph('mps', checkpointing=True)
+
+
+@unittest.skipUnless(TRAINING_AVAILABLE and os.environ.get('TACK_CUDA_TRAINING_TESTS'),
+                     'set TACK_CUDA_TRAINING_TESTS on NVIDIA hardware')
+class CudaCheckpointedAdapterTrainingTests(unittest.TestCase):
+    tiny_model = staticmethod(CheckpointedAdapterTrainingMixin.tiny_model)
+    example = staticmethod(CheckpointedAdapterTrainingMixin.example)
+    check_update_matches = CheckpointedAdapterTrainingMixin.check_update_matches
+    check_mixed_update_matches_full_graph = (
+        CheckpointedAdapterTrainingMixin.check_mixed_update_matches_full_graph)
+
+    @classmethod
+    def setUpClass(cls):
+        # An explicitly requested CUDA gate must fail if the device is absent.
+        train_local.select_device('cuda')
+
+    def test_checkpointed_hard_target_on_cuda(self):
+        self.check_update_matches([1.0, 0.0], 'cuda')
+
+    def test_checkpointed_soft_target_on_cuda(self):
+        self.check_update_matches([0.75, 0.25], 'cuda')
+
+    def test_mixed_gradients_match_full_autograd_on_cuda(self):
+        self.check_mixed_update_matches_full_graph('cuda', checkpointing=True)
 
 
 if __name__ == '__main__':

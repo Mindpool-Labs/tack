@@ -182,7 +182,8 @@ fn validate_record(record: &TrainingRecord, base: &ModelPin) -> Result<(), Valid
                 record.objective.as_str(),
                 "complete-answer-token-nll-sum-v1" | "complete-candidate-distribution-nll-v1"
             ) || (adapted && record.objective == "public-answer-synthetic-candidate-nll-v1"))
-            && matches!(record.device.as_str(), "cpu" | "mps")
+            && (matches!(record.device.as_str(), "cpu" | "mps")
+                || (adapted && record.device == "cuda"))
             && record.precision == "f32",
         "unsupported training format or objective",
     )?;
@@ -536,6 +537,25 @@ mod tests {
         assert_ne!(identity["weights_sha256"], digest(base));
         assert_eq!(identity["quality_accepted"], false);
         let original = f.record.clone();
+        for device in ["cpu", "mps", "cuda"] {
+            f.record["device"] = json!(device);
+            f.write();
+            let loaded = f.load().unwrap_or_else(|error| {
+                panic!("adapter training device {device} rejected: {}", error.0)
+            });
+            let trained = loaded.trained_identity().unwrap();
+            assert_eq!(
+                trained.weights_sha256,
+                local.trained_identity().unwrap().weights_sha256
+            );
+        }
+        for (device, precision) in [("unknown", "f32"), ("cuda", "f16"), ("cuda:0", "f32")] {
+            f.record["device"] = json!(device);
+            f.record["precision"] = json!(precision);
+            f.write();
+            assert!(f.load().is_err(), "accepted adapter {device}/{precision}");
+        }
+        f.record = original.clone();
         for objective in [
             "complete-answer-token-nll-sum-v1",
             "complete-candidate-distribution-nll-v1",
@@ -602,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn training_device_admits_cpu_and_mps_f32_only() {
+    fn full_weight_training_device_admits_cpu_and_mps_f32_only() {
         let f = Fixture::new();
         let mut record: TrainingRecord = serde_json::from_value(f.record.clone()).unwrap();
         assert!(validate_record(&record, &f.pin).is_ok());
