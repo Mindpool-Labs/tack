@@ -472,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn adapter_export_keeps_pinned_base_and_binds_adapter_identity() {
+    fn adapter_export_keeps_pinned_base_identity_after_relocation() {
         let mut f = Fixture::new();
         f.pin.model_type = "qwen3".into();
         let config = br#"{"model_type":"qwen3","num_hidden_layers":1,"hidden_size":2,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":2}"#;
@@ -537,6 +537,24 @@ mod tests {
         assert_ne!(identity["weights_sha256"], digest(&bytes));
         assert_ne!(identity["weights_sha256"], digest(base));
         assert_eq!(identity["quality_accepted"], false);
+        let original_path = f.folder.clone();
+        let relocated_path = original_path.with_extension("relocated");
+        std::fs::rename(&original_path, &relocated_path).unwrap();
+        assert!(!original_path.exists());
+        f.folder = relocated_path;
+        let relocated = f.load().unwrap();
+        assert_eq!(
+            serde_json::to_value(relocated.trained_identity().unwrap()).unwrap(),
+            identity
+        );
+        assert_eq!(
+            relocated.pin.files["model.safetensors"].sha256,
+            digest(base)
+        );
+        assert_eq!(
+            relocated.pin.adapter.as_ref().unwrap().file.sha256,
+            digest(&bytes)
+        );
         let original = f.record.clone();
         for count in [2500, 3500] {
             f.record["training_cases"] = json!(count);
