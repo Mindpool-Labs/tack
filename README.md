@@ -1612,6 +1612,43 @@ and audit fresh held-out source rows and family ancestry against all historical
 training, development, calibration, test, and probe data. Native validation alone
 does not establish this historical independence.
 
+The approved known-history inventory is saved at
+`data/evaluation/fresh-v1/history-inventory.json`, SHA-256
+`bfeba08fe66b0c7d26c81a026f5fb10392a8b6ee3ffd7224cf9c217104519e7a`.
+It pins 121 local paths, including 34 case files, 22 physical training manifests
+with 14 distinct byte contents, and 24 probe or evaluation programs. It records
+all 784 consumed test IDs. Basic text normalization finds seven official
+train/test overlap groups; stronger Unicode and punctuation normalization finds
+25. Both counts are retained with their methods. All historical public states
+map back to the pinned source files.
+
+The fixed similarity screen leaves 2,232 clean public row representatives in
+2,182 components. Strong-text deduplication leaves 2,231 rows for future sampling.
+"Clean" means retained by these declared checks, not proven independent. Entire
+similarity components must stay in one split. The rejected inventory attempts
+are preserved and do not supply semantic eligibility results.
+
+`tools/inventory_evaluation_history.py` rebuilds this specific local snapshot from
+raw inputs, checks strict JSON and all file pins, and defaults to read-only.
+Publication requires the digest from a prior complete read-only run and uses
+exclusive atomic publication. Eleven focused tests and independent review cover
+normalization, overlap flags, transitive exclusions, consumed IDs, and publication.
+
+```sh
+python3 tools/inventory_evaluation_history.py --expect-sha256 bfeba08fe66b0c7d26c81a026f5fb10392a8b6ee3ffd7224cf9c217104519e7a
+```
+
+The governing rules are saved at
+`data/evaluation/fresh-v1/evaluation-rules.json`, SHA-256
+`02cec2a1879709d668e04c00a39c8874deec30bf512d88ee812fe97f508375d8`.
+They fix acceptance, exclusions, deterministic whole-component sampling, and
+stopping rules. They do not admit a data pool or authorize training. Complete
+public and synthetic pool hashes, generators, label oracles, seeds, runtime
+identity, and family ancestry still need validation and independent review.
+Known local history cannot rule out unsaved inputs or model pretraining exposure;
+similarity checks do not prove semantic independence. All audit files remain
+ignored by Git. Preserve their pinned input bytes before final worktree cleanup.
+
 ## Local Rust compatibility checks
 
 The runtime pins tokenizers 0.23.2 and optional Candle 0.11.0. `prepare` validates
