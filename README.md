@@ -464,6 +464,32 @@ Temporary inputs were removed. The fit was authored for interface verification;
 no reserved calibration or final test records were read. This check does not
 accept trained exports or establish model quality.
 
+A later operation check used the actual expanded-public 4B trained export and
+its saved Metal confidence fit, after that candidate failed final-test quality.
+A separate `server,metal` release binary returned all three modes through the
+fitted CLI. First and repeated HTTP decisions matched the complete parsed CLI
+result. Caller controls could not weaken the fitted thresholds; stricter choice
+controls returned `uncertain`. Missing authorization returned 401, wrong Host
+and Origin returned 403, and duplicate JSON keys returned 400. Health retained
+`quality_accepted: false`. Ctrl-C exited zero and the listener closed. The
+original scoring binary, model manifest, fit, and authored input stayed unchanged.
+
+The two CLI observations, including model loading, took 37.542 and 30.542
+seconds. Server readiness took 28.628 seconds. A separate measurement session
+became ready in 29.211 seconds. Three identical requests, each containing choice,
+score, and yes/no questions, took 1.768, 1.738, and 1.740 seconds. All returned
+identical responses. macOS reported child-process peak RSS of 9,302,065,152
+bytes. A snapshot near readiness showed 572,384 kB RSS. Neither measurement is
+GPU memory or total unified-memory use. These are small authored-request
+observations, not a general latency or memory bound.
+
+The CLI ran with network access denied. The server sandbox allowed loopback
+requests under a deny-all-network rule with localhost exceptions. A separate
+socket probe under the same profile allowed loopback binding and rejected a
+non-loopback connection with `EPERM`. No final-test requests were used for these
+operation checks. This verifies the interface with an unaccepted model, not model
+quality or a performance target.
+
 ### Apply a saved confidence fit offline
 
 ```sh
