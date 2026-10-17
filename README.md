@@ -1554,9 +1554,37 @@ The joint typed data and prediction digests are
 The frozen combined dataset is
 `data/cases-public20-development-joint-v1.jsonl`, SHA-256
 `39d4e45cf965c1061ab9c6468983a02dbc1dfc4a29a296f1ff3ff9ddfe1e6c00`.
-Calibration fitting uses its 783 calibration cases with the unchanged 95%/80%
-requirements. A feasible saved fit must pass verification before the reserved
-784-case final test. The model is not accepted yet.
+Calibration fitting completed on its 783 calibration cases with the unchanged
+95%/80% requirements. All three modes were feasible. The saved fit is
+`data/fits/qwen3-4b-public20-mixed-v1-confidence.json`, raw file SHA-256
+`a2e3a7868e3353a3b20071642d1fcf4d5a1274de13846bcdffdafe3e407fc954`.
+Choice temperature is `1.9892790178916253`; score and yes/no temperatures are
+both at the lower bound, `0.05`. Choice controls select 530/615 public
+calibration cases with 504 correct. All 168 synthetic calibration cases are
+selected and correct. Root verified the saved fit and frozen input hashes before
+the final-test run.
+
+The one reserved final-test run completed all 784 cases and exited 2: this
+candidate failed acceptance. Public choice selected 545/616 cases (88.47%
+coverage), with 513/545 correct (94.13% selective accuracy), below 95%.
+Synthetic choice selected 57/72 cases, all correct, but its 79.17% coverage was
+below 80%. Score and yes/no each selected all 48 cases correctly. Choice
+option-order top labels agreed in 17/24 pairs, with mean total variation
+0.21041942681185122. Both quality flags remain false. Family-level uncertainty
+was evaluated; each synthetic group has only one family, so its bounds are
+uninformative. These results do not support a reliability claim.
+
+Root independently recounted all 784 ordered test predictions and their source
+group counts. Model, binary, dataset, and fit-file hashes remained fixed. The
+typed test data and prediction digests are
+`10840f50197680987bc4f433e8e28136874d8bdda286f946328cff93fec19120` and
+`51c51d4bd0430c67ccec75cc83ce816ea40f48b8d3ce6f3ca0b7d399a8b7a227`.
+The old final test is now consumed and can serve only as disclosed regression
+data for later candidates. No refitting, threshold change, or repeated inference
+followed this result. Before another candidate, freeze a new evaluation protocol
+and audit fresh held-out source rows and family ancestry against all historical
+training, development, calibration, test, and probe data. Native validation alone
+does not establish this historical independence.
 
 ## Local Rust compatibility checks
 
@@ -2092,9 +2120,9 @@ and prediction bytes to SHA-256
 `8b4002f4722129a44a996164f5166d393685784e41cdba81930714f781cbb9bd`.
 The separate typed report digests were not retained for this diagnostic run.
 
-The expanded-public 4B candidate described above passed the original development
-gates and the stronger joint confidence support check.
-A usable fit, reserved final-test acceptance, actual offline CLI/server packaging,
+The expanded-public 4B candidate described above passed development and calibration
+but failed its reserved final test. Fresh independent evaluation data and a new
+candidate are required. Model acceptance, actual offline CLI/server packaging,
 Apple Silicon latency and memory measurements, and asset-preserving Git cleanup
 remain. Linux CPU and NVIDIA verification follow later. The cloud spending cap
 remains USD 0. No quality or speed claim is made.
