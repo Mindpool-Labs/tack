@@ -1519,9 +1519,44 @@ The typed preflight data and prediction digests are
 Scoring and the checker each exited zero. The temporary wrapper then failed on
 a missing `sys` import after recording both results; inference was not repeated.
 Root reran the checker on the saved predictions, exited zero, and reproduced the
-complete report exactly. Full original 779-case development, the separate
-804-case caller challenge, and joint confidence support remain required before
-calibration and final-test inference. The model is not accepted yet.
+complete report exactly.
+
+The expanded-public model then passed the full original 779-case development
+check. Public accuracy was 545/611 (89.20%), Brier score was 0.1916284585,
+and log loss was 0.6746492767. Both probability metrics beat uniform. All 168
+original synthetic answers and all paired diagnostic gates passed. On the
+separate 804-case caller challenge, choice accuracy was 257/260, score 223/224,
+and yes/no 320/320. All 23 choice and 160 yes/no changed-criteria pairs were
+fully correct; score passed with 39/40 fully correct pairs. Choice option-order
+top labels agreed in 105/107 pairs, with mean total variation
+0.017986111117753164, below the fixed 0.02 limit.
+
+The 804-case file contains only development cases. The general gate checker
+rejected its missing train, calibration, and test splits after scoring succeeded.
+The correction validated the full combined dataset and checked the saved
+predictions with native evaluation and the unchanged development gates.
+Independent review found no blocking issue. Inference was not repeated.
+
+Joint validation and evaluation passed for all 1,583 development cases. The
+merged predictions preserve the exact case order and match both component
+reports. One shared control pair per mode meets 95% selective accuracy and
+80% coverage in every source group. Choice minimum top probability is
+`0.9860164769267589` and minimum margin is `0.9766334656622373`.
+These controls select 515/611 public cases, with 490/515 correct, and 258/260
+caller choice cases, with 257/258 correct. Original synthetic choice, score,
+and yes/no retain full coverage. Caller score and yes/no also retain full
+coverage. These are development feasibility results, not fitted calibration
+or final-test acceptance.
+
+The joint typed data and prediction digests are
+`8c302efb7c24ce4e3cb250320d28146cdd6ea10841c79dd17e374790a4744b3d` and
+`e0211b73a9a169fb1be5e5c1f7f7aba88dfb8f51ab9feca1e6ca829eef81890b`.
+The frozen combined dataset is
+`data/cases-public20-development-joint-v1.jsonl`, SHA-256
+`39d4e45cf965c1061ab9c6468983a02dbc1dfc4a29a296f1ff3ff9ddfe1e6c00`.
+Calibration fitting uses its 783 calibration cases with the unchanged 95%/80%
+requirements. A feasible saved fit must pass verification before the reserved
+784-case final test. The model is not accepted yet.
 
 ## Local Rust compatibility checks
 
@@ -2057,8 +2092,8 @@ and prediction bytes to SHA-256
 `8b4002f4722129a44a996164f5166d393685784e41cdba81930714f781cbb9bd`.
 The separate typed report digests were not retained for this diagnostic run.
 
-Candidate selection must still
-pass the original development gates and the stronger confidence support check.
+The expanded-public 4B candidate described above passed the original development
+gates and the stronger joint confidence support check.
 A usable fit, reserved final-test acceptance, actual offline CLI/server packaging,
 Apple Silicon latency and memory measurements, and asset-preserving Git cleanup
 remain. Linux CPU and NVIDIA verification follow later. The cloud spending cap
