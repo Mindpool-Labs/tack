@@ -16,8 +16,9 @@ regression data and cannot support a fresh acceptance claim.
 
 The fitted Mac CLI and loopback server passed the three decision modes, confidence
 controls, authentication checks, and offline network checks. Fresh calibration and
-final-test pools are being prepared against the audited data history. Their full
-admission review must pass before further model selection or training. Production
+final-test pools passed admission review against the audited data history. They
+remain reserved under the frozen protocol. Development now includes a fixed public
+option-order check. Production
 packaging, Linux CPU and NVIDIA checks, and the Bowline adapter remain pending.
 The request and prediction formats remain draft internal contracts. Packages are
 not published.
@@ -2188,11 +2189,21 @@ and prediction bytes to SHA-256
 The separate typed report digests were not retained for this diagnostic run.
 
 The expanded-public 4B candidate described above passed development and calibration
-but failed its reserved final test. Fresh independent evaluation data and a new
-candidate are required. Model acceptance, actual offline CLI/server packaging,
-Apple Silicon latency and memory measurements, and asset-preserving Git cleanup
-remain. Linux CPU and NVIDIA verification follow later. The cloud spending cap
-remains USD 0. No quality or speed claim is made.
+but failed its reserved final test. Fresh evaluation pools have since passed
+admission review. Their calibration and final-test records remain reserved.
+
+A separate public development check selects one existing question per BANKING77
+category by a fixed hash rank, then adds reversed and rotated option lists. The
+231 records represent 77 correlated families and 154 option-order pairs. The
+existing 4B candidate answered 67/77 base questions, 60/77 reversed questions,
+and 62/77 rotated questions correctly. Top-label agreement was 83.12%, below 95%;
+mean total variation was 0.1577, above 0.02. These are development measurements,
+not acceptance evidence. The next trial varies public training option order while
+preserving question meaning, targets, example count, and the existing mixed loss.
+
+Model acceptance, accepted-model offline CLI/server packaging and measurements,
+and asset-preserving Git cleanup remain. Linux CPU and NVIDIA verification follow
+later. The cloud spending cap remains USD 0. No quality or speed claim is made.
 
 ## Release boundary
 
