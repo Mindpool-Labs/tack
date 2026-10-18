@@ -9,12 +9,16 @@ and will retain its policy, placement, and execution authority checks.
 scoring, calibration tools, confidence controls, and a draft loopback server are
 available. CPU is the default; Apple Metal inference and Python MPS training are
 explicit options. The expanded-public 4B adapter completed 6,550 training steps
-and passed export integrity, Python/Rust/Metal parity, all twelve fixed caller
-answers, all 96 caller sample cases, and the frozen 245-case public preflight,
-including confidence support. Full development checks remain. The previous mixed-source trial failed public choice confidence
-support, and the prior caller-only trial failed public development requirements.
-There is no accepted model, feasible fit for all modes, production decision API,
-or Bowline adapter. Final test data remains reserved.
+and passed export integrity, Python/Rust/Metal parity, caller probes, development
+checks, and calibration. Its single final test failed public selective accuracy
+and synthetic choice coverage. There is no accepted model. That test is now
+regression data and cannot support a fresh acceptance claim.
+
+The fitted Mac CLI and loopback server passed the three decision modes, confidence
+controls, authentication checks, and offline network checks. Fresh calibration and
+final-test pools are being prepared against the audited data history. Their full
+admission review must pass before further model selection or training. Production
+packaging, Linux CPU and NVIDIA checks, and the Bowline adapter remain pending.
 The request and prediction formats remain draft internal contracts. Packages are
 not published.
 
