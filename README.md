@@ -2198,8 +2198,24 @@ category by a fixed hash rank, then adds reversed and rotated option lists. The
 existing 4B candidate answered 67/77 base questions, 60/77 reversed questions,
 and 62/77 rotated questions correctly. Top-label agreement was 83.12%, below 95%;
 mean total variation was 0.1577, above 0.02. These are development measurements,
-not acceptance evidence. The next trial varies public training option order while
-preserving question meaning, targets, example count, and the existing mixed loss.
+not acceptance evidence. A second 4B trial used one fixed case-specific public
+option order for both epochs. It completed 6,550 updates and passed export integrity,
+CPU/Metal parity, the 12 authored answers, and the 96-case caller screen (32 choice,
+32 score, and 31 yes/no answers correct). On the same public cohort it answered
+66/77 base, 64/77 reversed, and 63/77 rotated questions correctly. Agreement improved
+to 89.61% and mean total variation to 0.1086; both order gates still fail.
+Calibration and final test remain reserved. No model is accepted.
+
+The adapter trainer now has an explicit `--public-order-epochs` option for the
+`public-answer-synthetic-candidate` objective. It preserves the input option order
+in epoch one and prepares a second deterministic public choice order for epoch two.
+It requires exactly two epochs and retains the original shuffled question visits,
+synthetic inputs, and update count. For 3,275 questions (2,147 public), this means
+5,422 prepared views and 6,550 updates. Each view receives the same token-budget
+and context checks. The worker and export metadata bind the prepared token content,
+view mapping, and ordered schedule with digests; the Rust verifier validates the
+schedule counts and helper-code pins. Existing exports remain supported. This
+option has fixture checks only; no new long training trial has run.
 
 Model acceptance, accepted-model offline CLI/server packaging and measurements,
 and asset-preserving Git cleanup remain. Linux CPU and NVIDIA verification follow

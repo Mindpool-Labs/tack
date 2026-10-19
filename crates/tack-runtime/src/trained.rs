@@ -40,6 +40,18 @@ struct Optimizer {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct TrainingSchedule {
+    version: String,
+    unique_question_count: usize,
+    public_count: usize,
+    prepared_view_count: usize,
+    updates: usize,
+    prepared_sha256: String,
+    schedule_sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TrainingRecord {
     format: String,
     #[serde(default)]
@@ -48,6 +60,8 @@ struct TrainingRecord {
     training_code_sha256: Option<BTreeMap<String, String>>,
     #[serde(default)]
     gradient_checkpointing: Option<bool>,
+    #[serde(default)]
+    training_schedule: Option<TrainingSchedule>,
     base_model: String,
     base_revision: String,
     base_weights_sha256: String,
@@ -124,7 +138,9 @@ fn validate_record(record: &TrainingRecord, base: &ModelPin) -> Result<(), Valid
     let adapted = match (record.format.as_str(), &record.adapter) {
         ("tack-training-v1", None) => {
             require(
-                record.training_code_sha256.is_none() && record.gradient_checkpointing.is_none(),
+                record.training_code_sha256.is_none()
+                    && record.gradient_checkpointing.is_none()
+                    && record.training_schedule.is_none(),
                 "adapter settings cannot appear in full-weight exports",
             )?;
             require(
@@ -139,14 +155,19 @@ fn validate_record(record: &TrainingRecord, base: &ModelPin) -> Result<(), Valid
                 .training_code_sha256
                 .as_ref()
                 .ok_or_else(|| error("missing adapter training code hashes"))?;
+            let mut expected_helpers = vec![
+                "check_development_admission.py",
+                "check_forward_parity.py",
+                "lora.py",
+                "model_assets.py",
+                "train_local.py",
+            ];
+            if record.training_schedule.is_some() {
+                expected_helpers.insert(4, "public_order_epochs.py");
+            }
             require(
-                helpers.keys().map(String::as_str).eq([
-                    "check_development_admission.py",
-                    "check_forward_parity.py",
-                    "lora.py",
-                    "model_assets.py",
-                    "train_local.py",
-                ]) && helpers.values().all(|value| sha(value))
+                helpers.keys().map(String::as_str).eq(expected_helpers)
+                    && helpers.values().all(|value| sha(value))
                     && record.gradient_checkpointing.is_some(),
                 "invalid adapter training code hashes or checkpoint setting",
             )?;
@@ -176,6 +197,26 @@ fn validate_record(record: &TrainingRecord, base: &ModelPin) -> Result<(), Valid
             && (1..=86400).contains(&record.max_seconds),
         "invalid training counts or limits",
     )?;
+    if let Some(schedule) = &record.training_schedule {
+        require(
+            adapted
+                && record.objective == "public-answer-synthetic-candidate-nll-v1"
+                && schedule.version == "tack-public-order-two-epoch-v1"
+                && schedule.unique_question_count == record.training_questions
+                && (1..=record.training_questions).contains(&schedule.public_count)
+                && schedule.prepared_view_count
+                    == record.training_questions + schedule.public_count
+                && schedule.updates == record.steps
+                && schedule.updates == 2 * record.training_questions
+                && sha(&schedule.prepared_sha256)
+                && sha(&schedule.schedule_sha256)
+                && record
+                    .training_sources
+                    .iter()
+                    .any(|source| source.kind == tack_core::SourceKind::Public),
+            "invalid public order training schedule",
+        )?;
+    }
     require(
         record.input_format == INPUT_FORMAT
             && record.record_digest_encoding == "python-json-sort-keys-array-v1"
@@ -469,6 +510,45 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.folder).unwrap();
         }
+    }
+
+    #[test]
+    fn public_order_schedule_metadata_is_strict_and_count_bound() {
+        let mut f = Fixture::new();
+        f.pin.model_type = "qwen3".into();
+        f.record["format"] = json!("tack-lora-training-v1");
+        f.record["adapter"] = json!({"format":"tack-qwen3-lora-v1","rank":1,"alpha":2.0,"targets":["q_proj","v_proj"]});
+        f.record["gradient_checkpointing"] = json!(true);
+        f.record["training_code_sha256"] = json!({"check_development_admission.py":"a".repeat(64),"check_forward_parity.py":"b".repeat(64),"lora.py":"c".repeat(64),"model_assets.py":"d".repeat(64),"public_order_epochs.py":"e".repeat(64),"train_local.py":"f".repeat(64)});
+        f.record["training_sources"][0]["kind"] = json!("public");
+        f.record["objective"] = json!("public-answer-synthetic-candidate-nll-v1");
+        f.record["steps"] = json!(2);
+        f.record["files"]["adapter.safetensors"] = json!({"size":1,"sha256":"c".repeat(64)});
+        f.record["files"]["model.safetensors"]["sha256"] =
+            json!(f.pin.files["model.safetensors"].sha256);
+        f.record["training_schedule"] = json!({"version":"tack-public-order-two-epoch-v1","unique_question_count":1,"public_count":1,"prepared_view_count":2,"updates":2,"prepared_sha256":"a".repeat(64),"schedule_sha256":"b".repeat(64)});
+        f.write();
+        let (record, _) = read_record(&f.folder).unwrap();
+        validate_record(&record, &f.pin).unwrap();
+        let original = f.record.clone();
+        for (key, value) in [
+            ("unique_question_count", json!(2)),
+            ("public_count", json!(0)),
+            ("prepared_view_count", json!(3)),
+            ("updates", json!(3)),
+            ("prepared_sha256", json!("invalid")),
+            ("version", json!("unknown")),
+        ] {
+            f.record = original.clone();
+            f.record["training_schedule"][key] = value;
+            f.write();
+            let (record, _) = read_record(&f.folder).unwrap();
+            assert!(validate_record(&record, &f.pin).is_err(), "accepted {key}");
+        }
+        f.record = original;
+        f.record["training_schedule"]["unknown"] = json!(true);
+        f.write();
+        assert!(read_record(&f.folder).is_err());
     }
 
     #[test]
