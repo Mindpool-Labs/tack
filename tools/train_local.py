@@ -176,7 +176,8 @@ def sequence_nll(logits, prompt_length, answer_ids):
 
 
 def train_loop(model, examples, steps, learning_rate, seed,
-               objective=ANSWER_TOKEN_OBJECTIVE, gradient_checkpointing=False):
+               objective=ANSWER_TOKEN_OBJECTIVE, gradient_checkpointing=False,
+               second_epoch_views=None):
     import torch
     validate_objective(objective)
     require(bool(examples) and 1 <= steps <= 10_000, 'training needs examples and 1..10000 steps')
@@ -189,6 +190,14 @@ def train_loop(model, examples, steps, learning_rate, seed,
         validate_candidate_examples(examples)
     elif mixed_objective:
         validate_mixed_examples(examples)
+    schedule = second_by_id = None
+    if second_epoch_views is not None:
+        import public_order_epochs
+        require(mixed_objective, 'public order epochs require the mixed objective')
+        validate_mixed_examples(second_epoch_views)
+        schedule = public_order_epochs.make_schedule(examples, second_epoch_views, steps, seed)
+        second_by_id = {(item['case_id'], item['question_id']): item
+                        for item in second_epoch_views}
     if gradient_checkpointing:
         config = getattr(model, 'config', None)
         attention_dropout = getattr(config, 'attention_dropout', 0.0)
@@ -219,9 +228,15 @@ def train_loop(model, examples, steps, learning_rate, seed,
     first = last = None
     started = time.monotonic()
     for step in range(steps):
-        if step % len(order) == 0:
-            randomizer.shuffle(order)
-        example = examples[order[step % len(order)]]
+        if schedule is None:
+            if step % len(order) == 0:
+                randomizer.shuffle(order)
+            example = examples[order[step % len(order)]]
+        else:
+            index, view = schedule[step]
+            original = examples[index]
+            example = (second_by_id[(original['case_id'], original['question_id'])]
+                       if view else original)
         optimizer.zero_grad(set_to_none=True)
         use_candidate_distribution = candidate_distribution or (
             mixed_objective and example['source_kind'] == 'synthetic')
