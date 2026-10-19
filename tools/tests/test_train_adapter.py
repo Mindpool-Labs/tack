@@ -572,12 +572,16 @@ class AdapterCliBoundaryTests(unittest.TestCase):
         return binary, dataset, directory, key, pin, cases
 
     def run_mocked_cli(self, native_success, code_changed=False,
-                       objective='candidate-distribution'):
+                       objective='candidate-distribution', public_order_epochs=False,
+                       corrupt_schedule=False):
         import hashlib
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             binary, dataset, directory, key, pin, _cases = self.create_cli_fixture(root)
+            if public_order_epochs:
+                _cases[0]['source']['kind'] = 'public'
+                dataset.write_text(''.join(json.dumps(case) + '\n' for case in _cases))
             output = root / 'published'
             events = []
             adapter_bytes = b'fake adapter safetensors bytes'
@@ -589,7 +593,7 @@ class AdapterCliBoundaryTests(unittest.TestCase):
                 export.mkdir()
                 (export / lora.ADAPTER_FILE_NAME).write_bytes(adapter_bytes)
                 events.append('worker')
-                result = {'losses': {'steps': 1, 'first_step_nll': 0.5,
+                result = {'losses': {'steps': task['steps'], 'first_step_nll': 0.5,
                                      'last_step_nll': 0.4},
                           'adapter': {'config': {'format': lora.ADAPTER_FORMAT,
                                                  'rank': task['rank'],
@@ -602,6 +606,10 @@ class AdapterCliBoundaryTests(unittest.TestCase):
                                            'ru_maxrss_bytes': 100,
                                            'mps_current_allocated_bytes': None,
                                            'mps_driver_allocated_bytes': None}}
+                if 'second_epoch_views' in task:
+                    result['training_schedule'] = train_adapter._schedule_binding(task)
+                    if corrupt_schedule:
+                        result['training_schedule']['prepared_sha256'] = '0' * 64
                 return subprocess.CompletedProcess(command, 0, json.dumps(result), '')
 
             def native_runner(command, **kwargs):
@@ -636,19 +644,30 @@ class AdapterCliBoundaryTests(unittest.TestCase):
                     '--device', 'cpu', '--no-gradient-checkpointing']
             if objective != 'candidate-distribution':
                 argv += ['--objective', objective]
-            initial_code = train_adapter._training_code_hashes()
+            if public_order_epochs:
+                argv[argv.index('--steps') + 1] = '2'
+                argv += ['--public-order-epochs']
+            initial_code = train_adapter._training_code_hashes(public_order_epochs)
             changed_code = dict(initial_code, **{'lora.py': '0' * 64}) if code_changed else initial_code
+            prepared_calls = []
+            def prepare(_binary, _directory, _model, _pin, cases, *_args, **_kwargs):
+                prepared_calls.append(cases)
+                if public_order_epochs:
+                    self.assertEqual([case['split'] for case in cases], ['train'])
+                    return [{'case_id': 'train-case', 'question_id': 'decision',
+                             'source_kind': 'public', 'prompt_ids': [len(prepared_calls)],
+                             'answers': [{'ids': [2], 'weight': 1.0}]}]
+                return [{'case_id': 'train-case', 'question_id': 'decision',
+                         'source_kind': 'synthetic', 'prompt_ids': [1], 'answers': [
+                             {'label_id': 'a', 'ids': [2], 'weight': 1.0},
+                             {'label_id': 'b', 'ids': [3], 'weight': 0.0}]}]
             with patch.object(train_adapter, '_training_code_hashes', side_effect=[initial_code, changed_code]), \
                  patch.object(train_adapter.model_assets, 'load_manifest',
                               return_value={'models': {key: pin}}), \
                  patch.object(train_adapter.model_assets, 'verify_model'), \
                  patch.object(importlib.metadata, 'version',
                               side_effect=lambda name: train_adapter.VERSIONS[name]), \
-                 patch.object(train_local, 'prepare_examples', return_value=[
-                     {'case_id': 'train-case', 'question_id': 'decision',
-                      'prompt_ids': [1], 'answers': [
-                          {'label_id': 'a', 'ids': [2], 'weight': 1.0},
-                          {'label_id': 'b', 'ids': [3], 'weight': 0.0}]}]) as prepare_examples, \
+                 patch.object(train_local, 'prepare_examples', side_effect=prepare) as prepare_examples, \
                  patch.object(train_local, 'run_training_worker', side_effect=worker_runner), \
                  patch.object(train_adapter.subprocess, 'run', side_effect=native_runner), \
                  patch.object(train_local, 'publish_directory', side_effect=publish), \
@@ -656,6 +675,13 @@ class AdapterCliBoundaryTests(unittest.TestCase):
                  contextlib.redirect_stderr(io.StringIO()):
                 result = train_adapter.main(argv)
                 self.assertEqual(prepare_examples.call_args.kwargs.get('max_training_questions'), 3500)
+            if public_order_epochs:
+                self.assertEqual(len(prepared_calls), 2)
+                first = prepared_calls[0][0]['request']['questions']['decision']['options']
+                second = prepared_calls[1][0]['request']['questions']['decision']['options']
+                self.assertNotEqual(first, second)
+                self.assertEqual(sorted(first, key=lambda item: item['id']),
+                                 sorted(second, key=lambda item: item['id']))
             published = output.exists()
             record = json.loads((output / 'training.json').read_text()) if published else None
             return result, published, events, record
@@ -705,6 +731,23 @@ class AdapterCliBoundaryTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'at most 3500 training examples'):
                     train_adapter.worker(task_path)
             model_loader.assert_not_called()
+
+    def test_public_order_schedule_is_bound_before_publication(self):
+        result, published, _events, record = self.run_mocked_cli(
+            True, objective='public-answer-synthetic-candidate', public_order_epochs=True)
+        self.assertEqual(result, 0)
+        self.assertTrue(published)
+        self.assertEqual(record['training_schedule']['updates'], 2)
+        self.assertEqual(record['training_schedule']['prepared_view_count'], 2)
+        self.assertIn('public_order_epochs.py', record['training_code_sha256'])
+
+    def test_mismatched_worker_schedule_prevents_publication(self):
+        result, published, events, _record = self.run_mocked_cli(
+            True, objective='public-answer-synthetic-candidate',
+            public_order_epochs=True, corrupt_schedule=True)
+        self.assertEqual(result, 1)
+        self.assertFalse(published)
+        self.assertNotIn('publish', events)
 
     def test_native_verification_failure_does_not_publish_output(self):
         result, published, events, record = self.run_mocked_cli(False)

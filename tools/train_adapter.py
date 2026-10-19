@@ -41,16 +41,19 @@ def _json_bytes(value):
                       separators=(',', ':'), allow_nan=False).encode('utf-8')
 
 
-def _training_code_hashes():
+def _training_code_hashes(public_order_epochs=False):
     root = Path(__file__).resolve().parent
-    return {name: train_local.hash_file(root / name)['sha256']
-            for name in TRAINING_CODE_FILES}
+    names = TRAINING_CODE_FILES + (('public_order_epochs.py',) if public_order_epochs else ())
+    return {name: train_local.hash_file(root / name)['sha256'] for name in names}
 
 
 def _validate_task(task):
     expected = {'folder', 'export', 'examples', 'steps', 'learning_rate', 'seed',
                 'device', 'objective', 'rank', 'alpha', 'gradient_checkpointing'}
-    require(isinstance(task, dict) and set(task) == expected,
+    require(isinstance(task, dict), 'adapter worker task must be an object')
+    if 'second_epoch_views' in task:
+        expected.add('second_epoch_views')
+    require(set(task) == expected,
             'adapter worker task has invalid fields')
     require(type(task['steps']) is int and 1 <= task['steps'] <= 10_000,
             'invalid training steps')
@@ -88,6 +91,21 @@ def _validate_task(task):
         train_local.validate_candidate_examples(task['examples'])
     elif task['objective'] == train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE:
         train_local.validate_mixed_examples(task['examples'])
+    if 'second_epoch_views' in task:
+        require(task['objective'] == train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE,
+                'public order epochs require the mixed objective')
+        train_local.validate_mixed_examples(task['second_epoch_views'])
+        _schedule_binding(task)
+
+
+def _schedule_binding(task):
+    if 'second_epoch_views' not in task:
+        return None
+    import public_order_epochs
+    schedule = public_order_epochs.make_schedule(
+        task['examples'], task['second_epoch_views'], task['steps'], task['seed'])
+    return public_order_epochs.schedule_manifest(
+        task['examples'], task['second_epoch_views'], schedule)
 
 
 def _memory_measurements(torch, device):
@@ -118,6 +136,7 @@ def worker(task_path):
     task = json.loads(Path(task_path).read_text(encoding='utf-8'),
                       object_pairs_hook=model_assets.unique_object)
     _validate_task(task)
+    schedule_binding = _schedule_binding(task)
     device = train_local.select_device(task['device'])
     import torch
     from transformers import AutoModelForCausalLM
@@ -150,7 +169,11 @@ def worker(task_path):
     result = train_local.train_loop(
         model, task['examples'], task['steps'], task['learning_rate'], task['seed'],
         objective=task['objective'],
-        gradient_checkpointing=task['gradient_checkpointing'])
+        gradient_checkpointing=task['gradient_checkpointing'],
+        **({'second_epoch_views': task['second_epoch_views']}
+           if schedule_binding is not None else {}))
+    require(_schedule_binding(task) == schedule_binding,
+            'prepared training views or schedule changed during training')
     model.eval()
     export = Path(task['export'])
     require(not export.exists() and not export.is_symlink(),
@@ -164,14 +187,18 @@ def worker(task_path):
         **_memory_measurements(torch, device),
     }
     print(json.dumps({'losses': result, 'adapter': adapter,
-                      'measurements': measurements}, allow_nan=False,
+                      'measurements': measurements,
+                      **({'training_schedule': schedule_binding}
+                         if schedule_binding is not None else {})}, allow_nan=False,
                      sort_keys=True))
 
 
 def _training_record(args, pin, data, cases, examples, losses, adapter,
-                     files, device, *, code_hashes=None, tool_hash=None):
-    code_hashes = _training_code_hashes() if code_hashes is None else code_hashes
-    return {
+                     files, device, *, code_hashes=None, tool_hash=None,
+                     training_schedule=None):
+    code_hashes = (_training_code_hashes(training_schedule is not None)
+                   if code_hashes is None else code_hashes)
+    record = {
         'format': 'tack-lora-training-v1',
         'adapter': adapter['config'],
         'training_code_sha256': code_hashes,
@@ -211,6 +238,9 @@ def _training_record(args, pin, data, cases, examples, losses, adapter,
         'last_step_nll': losses['last_step_nll'],
         'files': files,
     }
+    if training_schedule is not None:
+        record['training_schedule'] = training_schedule
+    return record
 
 
 def _link_base_files(folder, pin, export):
@@ -267,6 +297,8 @@ def _parser():
                         default='candidate-distribution')
     parser.add_argument('--rank', type=int, default=8)
     parser.add_argument('--alpha', type=float, default=16.0)
+    parser.add_argument('--public-order-epochs', action='store_true',
+                        help='use distinct public option views across exactly two mixed-objective epochs')
     checkpointing = parser.add_mutually_exclusive_group()
     checkpointing.add_argument('--gradient-checkpointing', dest='gradient_checkpointing',
                                action='store_true')
@@ -289,6 +321,9 @@ def _validate_args(args):
                                   'alpha': args.alpha, 'targets': list(lora.TARGETS)})
     require(type(args.gradient_checkpointing) is bool,
             'gradient_checkpointing must be a boolean')
+    require(not args.public_order_epochs or
+            args.objective == 'public-answer-synthetic-candidate',
+            'public order epochs require the mixed objective')
     require(args.binary.is_file(), 'native binary is missing')
     require(args.dataset.is_file(), 'dataset is missing')
     require(not args.output.exists() and not args.output.is_symlink(),
@@ -310,7 +345,7 @@ def main(argv=None):
         for package, version in VERSIONS.items():
             require(importlib.metadata.version(package) == version,
                     f'{package} must be {version}')
-        code_hashes = _training_code_hashes()
+        code_hashes = _training_code_hashes(args.public_order_epochs)
         tool_hash = train_local.hash_file(Path(__file__))['sha256']
         from tokenizers import Tokenizer
 
@@ -358,6 +393,16 @@ def main(argv=None):
                 'rank': args.rank, 'alpha': args.alpha,
                 'gradient_checkpointing': args.gradient_checkpointing,
             }
+            if args.public_order_epochs:
+                import public_order_epochs
+                public_cases = public_order_epochs.public_epoch_two_cases(cases, args.seed)
+                task['second_epoch_views'] = train_local.prepare_examples(
+                    args.binary, args.directory, args.model, pin, public_cases, tokenizer,
+                    config, temporary,
+                    objective=ADAPTER_OBJECTIVE_CHOICES[args.objective],
+                    max_training_questions=MAX_ADAPTER_TRAINING_QUESTIONS)
+            _validate_task(task)
+            schedule_binding = _schedule_binding(task)
             task_path = temporary / 'task.json'
             task_path.write_text(json.dumps(task, allow_nan=False), encoding='utf-8')
             result = train_local.run_training_worker(
@@ -367,8 +412,14 @@ def main(argv=None):
                     f'adapter worker failed with exit code {result.returncode}; see worker stderr above')
             worker_result = json.loads(result.stdout,
                                        object_pairs_hook=model_assets.unique_object)
-            require(set(worker_result) == {'losses', 'adapter', 'measurements'},
+            expected_fields = {'losses', 'adapter', 'measurements'}
+            if schedule_binding is not None:
+                expected_fields.add('training_schedule')
+            require(set(worker_result) == expected_fields,
                     'adapter worker result has invalid fields')
+            require(worker_result.get('training_schedule') == schedule_binding and
+                    _schedule_binding(task) == schedule_binding,
+                    'adapter worker training schedule differs')
             losses = worker_result['losses']
             require(set(losses) == {'steps', 'first_step_nll', 'last_step_nll'} and
                     losses['steps'] == args.steps and
@@ -390,7 +441,7 @@ def main(argv=None):
             model_assets.verify_model(current_manifest, args.model, args.directory,
                                       require_weights=True)
             files = _link_base_files(folder, pin, export)
-            require(_training_code_hashes() == code_hashes and
+            require(_training_code_hashes(args.public_order_epochs) == code_hashes and
                     train_local.hash_file(Path(__file__))['sha256'] == tool_hash,
                     'training code changed during the job')
             files[lora.ADAPTER_FILE_NAME] = adapter['file_pin']
@@ -398,7 +449,7 @@ def main(argv=None):
                     'worker export contains unexpected files')
             record = _training_record(args, pin, data, cases, examples, losses,
                                       adapter, files, device, code_hashes=code_hashes,
-                                      tool_hash=tool_hash)
+                                      tool_hash=tool_hash, training_schedule=schedule_binding)
             (export / 'training.json').write_text(
                 json.dumps(record, sort_keys=True, allow_nan=False) + '\n',
                 encoding='utf-8')
