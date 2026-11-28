@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{contract::validate_distribution, require, Answer, Question, Request, ValidationError};
 
 /// Caller thresholds on the supplied distribution. They do not establish calibration.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfidenceControls {
     pub minimum_top_probability: f64,

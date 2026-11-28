@@ -24,3 +24,7 @@ accelerate = ["checkpoint", "tack-runtime/accelerate"]
 metal = ["checkpoint", "tack-runtime/metal"]
 
 server = ["checkpoint", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tokio", "dep:subtle"]
+
+[[bin]]
+name = "tack-mcp"
+path = "src/bin/tack-mcp.rs"

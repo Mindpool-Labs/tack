@@ -31,6 +31,55 @@ impl ThresholdRequirements {
     }
 }
 
+/// Minimum selective accuracy at which acting on a confident decision breaks even under
+/// Bowline economics. With `R = switch_error_cost / efficient_saving`, a correct switch
+/// saves `efficient_saving` and a wrong one costs `switch_error_cost`, so the expected value
+/// `p * saving - (1 - p) * cost` is positive exactly when `p > p* = R / (1 + R)`.
+///
+/// Both inputs must be finite and strictly positive, in the same cost unit. The result is
+/// strictly inside `(0, 1)`; a ratio so extreme that `p*` rounds to 0 or 1 is rejected.
+pub fn break_even_selective_accuracy(
+    switch_error_cost: f64,
+    efficient_saving: f64,
+) -> Result<f64, ValidationError> {
+    for value in [switch_error_cost, efficient_saving] {
+        require(
+            value.is_finite() && value > 0.0,
+            "switch error cost and efficient saving must be finite and positive",
+        )?;
+    }
+    let ratio = switch_error_cost / efficient_saving;
+    require(
+        ratio.is_finite() && ratio > 0.0,
+        "cost ratio must be finite and positive",
+    )?;
+    let accuracy = ratio / (1.0 + ratio);
+    require(
+        accuracy > 0.0 && accuracy < 1.0,
+        "break-even selective accuracy must be strictly between 0 and 1",
+    )?;
+    Ok(accuracy)
+}
+
+impl ThresholdRequirements {
+    /// Requirements whose `minimum_selective_accuracy` is the Bowline break-even `p*`.
+    pub fn from_bowline_economics(
+        switch_error_cost: f64,
+        efficient_saving: f64,
+        minimum_coverage: f64,
+    ) -> Result<Self, ValidationError> {
+        let requirements = Self {
+            minimum_selective_accuracy: break_even_selective_accuracy(
+                switch_error_cost,
+                efficient_saving,
+            )?,
+            minimum_coverage,
+        };
+        requirements.validate()?;
+        Ok(requirements)
+    }
+}
+
 impl Default for ThresholdRequirements {
     fn default() -> Self {
         Self {
@@ -645,6 +694,58 @@ pub fn select_confidence_thresholds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn break_even_accuracy_is_the_closed_form_cost_ratio() {
+        // R = 19 gives the default 0.95 gate; R = 1 gives a coin flip.
+        assert!((break_even_selective_accuracy(19.0, 1.0).unwrap() - 0.95).abs() < 1e-15);
+        assert_eq!(break_even_selective_accuracy(1.0, 1.0).unwrap(), 0.5);
+        assert_eq!(break_even_selective_accuracy(3.0, 1.0).unwrap(), 0.75);
+        assert_eq!(break_even_selective_accuracy(1.0, 3.0).unwrap(), 0.25);
+        // Only the ratio matters, not the cost unit.
+        assert_eq!(
+            break_even_selective_accuracy(0.0375, 0.0125).unwrap(),
+            break_even_selective_accuracy(3.0, 1.0).unwrap()
+        );
+        let mut last = 0.0;
+        for ratio in [1e-6, 0.01, 0.5, 1.0, 2.0, 99.0, 1e6] {
+            let p = break_even_selective_accuracy(ratio, 1.0).unwrap();
+            assert!(p > last && p < 1.0);
+            // At p*, expected saving and expected error cost are equal.
+            assert!((p * 1.0 - (1.0 - p) * ratio).abs() <= 1e-9 * ratio.max(1.0));
+            last = p;
+        }
+    }
+
+    #[test]
+    fn break_even_accuracy_rejects_invalid_or_degenerate_inputs() {
+        for (cost, saving) in [
+            (0.0, 1.0),
+            (1.0, 0.0),
+            (-1.0, 1.0),
+            (1.0, -1.0),
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+            (f64::INFINITY, 1.0),
+            (1.0, f64::INFINITY),
+            (-0.0, 1.0),
+            // The ratio overflows or underflows, or p* rounds to exactly 0 or 1.
+            (f64::MAX, f64::MIN_POSITIVE),
+            (f64::MIN_POSITIVE, f64::MAX),
+            (1e17, 1.0),
+        ] {
+            assert!(
+                break_even_selective_accuracy(cost, saving).is_err(),
+                "{cost} / {saving}"
+            );
+        }
+        let requirements = ThresholdRequirements::from_bowline_economics(19.0, 1.0, 0.8).unwrap();
+        assert!((requirements.minimum_selective_accuracy - 0.95).abs() < 1e-15);
+        assert_eq!(requirements.minimum_coverage, 0.8);
+        assert!(ThresholdRequirements::from_bowline_economics(19.0, 1.0, 1.5).is_err());
+        assert!(ThresholdRequirements::from_bowline_economics(0.0, 1.0, 0.8).is_err());
+    }
+
     #[test]
     fn dense_search_refuses_excess_work_without_rounding_or_dropping_observations() {
         let group = Group {

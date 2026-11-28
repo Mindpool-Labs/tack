@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "pack_id": "triage-ci-v1",
+  "description": "Classify one failed coding or CI check into a root-cause category and fail-closed Bowline stage signals.",
+  "allow_uncalibrated": true,
+  "default_controls": {
+    "cause": {
+      "minimum_top_probability": 0.75,
+      "minimum_margin": 0.15
+    }
+  },
+  "questions": {
+    "cause": {
+      "type": "choice",
+      "instructions": "Select the single root cause of the failed coding or CI check. Return unclear when evidence is insufficient or contradictory.",
+      "options": [
+        {
+          "id": "build",
+          "description": "Source code needs correction because its syntax, types, linking, or lints are wrong while required build prerequisites are present."
+        },
+        {
+          "id": "test",
+          "description": "Observed test or verification output differs from expected data, including snapshot drift, assertion failures, stale generated ledgers, or test timeouts."
+        },
+        {
+          "id": "environment",
+          "description": "CI setup or missing build prerequisite, including missing generated declarations/types, missing toolchains or binaries, disk exhaustion, or conflicting tool setup."
+        },
+        {
+          "id": "dependency-policy",
+          "description": "An enforced dependency or workflow policy gate rejects an unapproved action, action pin, package, security advisory, license, source, version, or lockfile."
+        },
+        {
+          "id": "unclear",
+          "description": "The evidence is insufficient or contradictory."
+        }
+      ]
+    }
+  },
+  "bowline_signal_map": {
+    "schema_version": 1,
+    "question_id": "cause",
+    "on_selected": {
+      "build": ["test-failed"],
+      "test": ["test-failed"],
+      "environment": ["tool-error"],
+      "dependency-policy": ["critical-error"],
+      "unclear": ["no-progress"]
+    },
+    "on_uncertain": ["no-progress"]
+  }
+}

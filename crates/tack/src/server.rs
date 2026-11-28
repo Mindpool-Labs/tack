@@ -12,10 +12,10 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
-const MAX_BODY: usize = 131_072;
-const IO_TIMEOUT: Duration = Duration::from_secs(5);
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
-type Reply = Response<Full<Bytes>>;
+pub(crate) const MAX_BODY: usize = 131_072;
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) type Reply = Response<Full<Bytes>>;
 
 pub struct Config {
     address: SocketAddr,
@@ -23,7 +23,7 @@ pub struct Config {
 }
 
 impl Config {
-    fn new(address: &str, token: &str) -> Result<Self, &'static str> {
+    pub fn new(address: &str, token: &str) -> Result<Self, &'static str> {
         let address: SocketAddr = address.parse().map_err(|_| "invalid server address")?;
         if !address.ip().is_loopback() {
             return Err("server requires a loopback address");
@@ -42,6 +42,14 @@ impl Config {
             std::env::var("TACK_SERVER_TOKEN").map_err(|_| "TACK_SERVER_TOKEN is required")?;
         Self::new(address, &token)
     }
+
+    pub(crate) fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    pub(crate) fn token_hash(&self) -> [u8; 32] {
+        self.token_hash
+    }
 }
 
 struct Work {
@@ -58,7 +66,7 @@ struct State {
     slots: Arc<Semaphore>,
 }
 
-fn response(status: StatusCode, body: Vec<u8>) -> Reply {
+pub(crate) fn response(status: StatusCode, body: Vec<u8>) -> Reply {
     let mut response = Response::new(Full::new(Bytes::from(body)));
     *response.status_mut() = status;
     response
@@ -73,14 +81,14 @@ fn response(status: StatusCode, body: Vec<u8>) -> Reply {
     response
 }
 
-fn failure(status: StatusCode, code: &'static str) -> Reply {
+pub(crate) fn failure(status: StatusCode, code: &'static str) -> Reply {
     response(
         status,
         serde_json::to_vec(&serde_json::json!({"error":code})).unwrap(),
     )
 }
 
-fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut values = headers.get_all(name).iter();
     let value = values.next()?.to_str().ok()?;
     if values.next().is_some() {
@@ -90,10 +98,19 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 fn authorize(headers: &HeaderMap, state: &State) -> Result<(), StatusCode> {
+    check_access(headers, &state.host, &state.token_hash)
+}
+
+/// Reject browser-originated requests, require the exact `Host`, then check the bearer token.
+pub(crate) fn check_access(
+    headers: &HeaderMap,
+    host: &str,
+    token_hash: &[u8; 32],
+) -> Result<(), StatusCode> {
     if headers.contains_key(header::ORIGIN) || headers.contains_key("sec-fetch-site") {
         return Err(StatusCode::FORBIDDEN);
     }
-    if single_header(headers, "host") != Some(state.host.as_str()) {
+    if single_header(headers, "host") != Some(host) {
         return Err(StatusCode::FORBIDDEN);
     }
     let token = single_header(headers, "authorization")
@@ -101,7 +118,7 @@ fn authorize(headers: &HeaderMap, state: &State) -> Result<(), StatusCode> {
         .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-    if !bool::from(hash.ct_eq(&state.token_hash)) {
+    if !bool::from(hash.ct_eq(token_hash)) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(())
