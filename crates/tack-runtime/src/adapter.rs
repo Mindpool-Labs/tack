@@ -230,6 +230,14 @@ pub(crate) mod tests {
                 .unwrap(),
             "cd0565b2ea248470590de6c1214ce1f94ff1320c3a4e7249b9cfd35986c232ff"
         );
+        // Shared with tools/tests/test_merge_adapter.py GOLDEN_IDENTITY.
+        cfg.rank = 2;
+        cfg.alpha = 4.0;
+        assert_eq!(
+            cfg.weights_identity(&"1".repeat(64), &"2".repeat(64))
+                .unwrap(),
+            "baddfaa5a61ab60de85ce607ff00e92f38531b58ff3a480051e45ec64af40917"
+        );
         assert!(cfg.weights_identity("bad", &"b".repeat(64)).is_err());
         for rank in [0, 33] {
             cfg.rank = rank;

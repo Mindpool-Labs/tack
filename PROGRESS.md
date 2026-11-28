@@ -8,15 +8,15 @@
 - [x] Archived Oct 2026 lab notebook (`docs/archive/experiment-log-2026-10.md`) & cleaned `README.md`
 
 ## Pending Branch & Worktree Hygiene (Pre-Wave 1)
-- [ ] Review `codex/development-confidence-support` (`d8ef815`) — obsolete pre-4B branch; confirm deletion
-- [ ] Review `.worktrees/decision-evaluation` (`codex/caller-state-training`, 92 dirty files) — cherry-pick aligned code (or archive valuable benchmarks/model artifacts in `data/`), then remove dirty worktree & stale branch
+- [x] Deleted obsolete `codex/development-confidence-support` (`d8ef815`) and `codex/caller-state-training`
+- [x] Salvaged `developer-offline-768` + Nov 26–27 CI triage benchmarks to `data/salvaged-2026-11/` and removed `.worktrees/decision-evaluation`
 
 ## Planned Parallel Development Waves (v0.2)
-- **Wave 0 (Serial — Lead):** Land `specs/`, `AGENTS.md`, `PROGRESS.md`, cleaned `README.md`, and `DecisionPackV1` / `bowline-tack-signals-v1` core contract types in `tack-core`.
+- **Wave 0 (Serial — Lead):** [x] Landed `specs/`, `AGENTS.md`, `PROGRESS.md`, cleaned `README.md`, and `DecisionPackV1` + `bowline-tack-signals-v1` in `tack-core`.
 - **Wave 1 (Parallel Worktrees):**
-  - `wt-tack-quantized-runtime`: Spec 01 (`tools/merge_adapter.py`, quantized GGUF + Metal backend, prefix KV cache in `tack-runtime`)
-  - `wt-tack-daemon-packs`: Spec 02 (`tackd` Unix-socket/loopback daemon, `DecisionPackV1` loader/validator, calibrated thin `tack-mcp` + CLI)
-  - `wt-tack-markers-cal`: Spec 03 Track A (canonical single-token option markers + developer CI/stage-signal calibration harness)
+  - [x] `wt-tack-quantized-runtime`: Spec 01 (`tools/merge_adapter.py`, quantized GGUF + Metal backend, prefix KV cache in `tack-runtime`) — audited by Codex Astra 6.2, remediated, and integrated.
+  - [ ] `wt-tack-daemon-packs`: Spec 02 (`tackd` Unix-socket/loopback daemon, `DecisionPackV1` loader/validator, calibrated thin `tack-mcp` + CLI)
+  - [ ] `wt-tack-markers-cal`: Spec 03 Track A (canonical single-token option markers + developer CI/stage-signal calibration harness)
 - **Wave 2:**
   - End-to-end integration test: `tackd` + `tack-mcp` emitting `bowline-tack-signals-v1` → Bowline `advisory_observe` (`tack-v1`) & offline `bowline canary` pre-judge.
   - Spec 03 Track B: 4B→0.6B/1.7B student distillation & order-invariant encoder spike.

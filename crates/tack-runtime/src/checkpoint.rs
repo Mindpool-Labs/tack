@@ -1,10 +1,11 @@
 use super::{
-    answer_text, checked_file, error, normalize_scores, token_log_probability,
-    validate_sequence_budget, DeviceSelection, LocalTokenizer, PreparedInput, SCORE_FORMAT,
+    answer_text, checked_file, error, normalize_scores, prefix_token_ids_sha256,
+    token_log_probability, validate_sequence_budget, DeviceSelection, LocalTokenizer, PrefixCache,
+    PrefixCacheLimits, PrefixCacheStats, PrefixKey, PreparedInput, PreparedQuestion, SCORE_FORMAT,
 };
 use candle_core::{safetensors::BufferedSafetensors, DType, Device, Shape, Tensor};
 use candle_nn::{var_builder::SimpleBackend, Init, VarBuilder};
-use candle_transformers::models::{llama, qwen3};
+use candle_transformers::models::{llama, quantized_qwen3, qwen3};
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -243,12 +244,16 @@ pub struct CheckpointSummary {
     pub revision: String,
     pub runtime: &'static str,
     pub device: &'static str,
-    pub precision: &'static str,
+    pub precision: String,
     pub cpu_backend: &'static str,
+    /// How the device was chosen, including any reported fallback from a Metal default.
+    pub device_report: super::DeviceReport,
     pub checkpoint_loaded: bool,
     pub forward_tested: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trained: Option<super::TrainedIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<super::ReleaseIdentity>,
 }
 
 #[derive(Debug, Serialize)]
@@ -256,7 +261,7 @@ pub struct ScoredBatch {
     pub format: &'static str,
     pub runtime: &'static str,
     pub device: &'static str,
-    pub precision: &'static str,
+    pub precision: String,
     pub cpu_backend: &'static str,
     pub weights_sha256: String,
     pub calibrated: bool,
@@ -293,7 +298,7 @@ pub struct OfflineDecision {
     pub score_format: &'static str,
     pub runtime: &'static str,
     pub device: &'static str,
-    pub precision: &'static str,
+    pub precision: String,
     pub cpu_backend: &'static str,
     pub weights_sha256: String,
     pub calibrated: bool,
@@ -547,11 +552,42 @@ impl ConfidenceFit {
     }
 }
 
-// Pinned Qwen ConcatKvCache and Llama Cache append by allocating new tensors.
-// Clones share immutable weights/prefix tensors; each branch replaces its own cache.
+/// Bytes retained by one model snapshot that holds `tokens` cached positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KvLayout {
+    pub(crate) bytes_per_token: u64,
+    /// Per-snapshot buffers that a clone copies whatever the cached length.
+    pub(crate) fixed_bytes: u64,
+}
+
+impl KvLayout {
+    /// F32 key and value bytes per cached position, in u64 so 32-bit targets cannot wrap.
+    pub(crate) fn per_token(layers: usize, kv_heads: usize, head_dim: usize) -> u64 {
+        [layers, kv_heads, 2, head_dim, 4]
+            .into_iter()
+            .fold(1u64, |total, factor| total.saturating_mul(factor as u64))
+    }
+
+    fn f32_concat(layers: usize, kv_heads: usize, head_dim: usize) -> Self {
+        Self {
+            bytes_per_token: Self::per_token(layers, kv_heads, head_dim),
+            fixed_bytes: 0,
+        }
+    }
+
+    fn snapshot_bytes(self, tokens: usize) -> u64 {
+        self.fixed_bytes
+            .saturating_add(self.bytes_per_token.saturating_mul(tokens as u64))
+    }
+}
+
+// Pinned Qwen ConcatKvCache, quantized Interleaved caches, and Llama Cache append by
+// allocating new tensors. Clones share immutable weights and prefix tensors; each branch
+// replaces its own cache. The quantized CPU raw cache is a Vec that a clone copies.
 #[derive(Clone)]
 enum Model {
-    Qwen(Box<qwen3::ModelForCausalLM>, Device),
+    Qwen(Box<qwen3::ModelForCausalLM>, Device, KvLayout),
+    Quantized(Box<quantized_qwen3::ModelWeights>, Device, KvLayout),
     Llama(
         Box<llama::Llama>,
         Box<llama::Cache>,
@@ -562,54 +598,90 @@ enum Model {
 impl Model {
     fn reset(&mut self) {
         match self {
-            Self::Qwen(model, _) => model.clear_kv_cache(),
+            Self::Qwen(model, _, _) => model.clear_kv_cache(),
+            Self::Quantized(model, _, _) => model.clear_kv_cache(),
             Self::Llama(_, cache, empty, _) => *cache = empty.clone(),
+        }
+    }
+    /// Only models whose attention masks honor an offset can prefill in two segments.
+    fn kv_layout(&self) -> Option<KvLayout> {
+        match self {
+            Self::Qwen(_, _, layout) | Self::Quantized(_, _, layout) => Some(*layout),
+            Self::Llama(..) => None,
         }
     }
     fn forward(&mut self, ids: &[u32], offset: usize) -> Result<Vec<f32>, ValidationError> {
         let device = match self {
-            Self::Qwen(_, device) | Self::Llama(_, _, _, device) => device.clone(),
+            Self::Qwen(_, device, _)
+            | Self::Quantized(_, device, _)
+            | Self::Llama(_, _, _, device) => device.clone(),
         };
         let input = Tensor::from_slice(ids, (1, ids.len()), &device)
             .map_err(|_| error("cannot create model input"))?;
         let logits = match self {
-            Self::Qwen(model, _) => model.forward(&input, offset),
+            Self::Qwen(model, _, _) => model.forward(&input, offset),
+            Self::Quantized(model, _, _) => model.forward(&input, offset),
             Self::Llama(model, cache, _, _) => model.forward(&input, offset, cache),
         }
         .map_err(|_| error("model forward failed"))?;
         logits
             .flatten_all()
+            .and_then(|x| x.to_dtype(DType::F32))
             .and_then(|x| x.to_vec1::<f32>())
             .map_err(|_| error("cannot read model logits"))
     }
 }
 
 /// A sequential offline session with one loaded checkpoint and a fixed confidence fit.
-/// Each decision uses an independent cache. Exclusive access prevents overlapping requests.
+/// Each decision uses an independent working cache. Exclusive access prevents overlapping
+/// requests. V2 inputs also reuse bounded immutable snapshots of prefilled static prefixes.
 pub struct LocalSession<'a> {
     local: &'a LocalTokenizer,
     fit: ConfidenceFit,
     model: Model,
+    prefix_cache: PrefixCache<Model>,
 }
 
 impl LocalSession<'_> {
     pub fn decide(&mut self, input: &DecisionInput) -> Result<OfflineDecision, ValidationError> {
-        self.local
-            .decide_fitted_using_model(input, &self.fit, Some(&mut self.model))
+        self.local.decide_fitted_using_model(
+            input,
+            &self.fit,
+            Some((&mut self.model, &mut self.prefix_cache)),
+        )
+    }
+
+    pub fn prefix_cache_stats(&self) -> PrefixCacheStats {
+        self.prefix_cache.stats()
+    }
+
+    pub fn prefix_cache_limits(&self) -> PrefixCacheLimits {
+        self.prefix_cache.limits()
     }
 }
 
 impl LocalTokenizer {
     /// Validate a feasible fit before loading weights once for repeated decisions.
     pub fn session(&self, fit: &ConfidenceFit) -> Result<LocalSession<'_>, ValidationError> {
+        self.session_with_prefix_cache(fit, PrefixCacheLimits::default())
+    }
+
+    /// As `session`, with explicit static-prefix cache limits.
+    pub fn session_with_prefix_cache(
+        &self,
+        fit: &ConfidenceFit,
+        limits: PrefixCacheLimits,
+    ) -> Result<LocalSession<'_>, ValidationError> {
         fit.validate(&self.calibration_model()?)?;
         if !fit.selection.feasible {
             return Err(error("confidence fit is infeasible"));
         }
+        let prefix_cache = PrefixCache::new(limits)?;
         Ok(LocalSession {
             local: self,
             fit: fit.clone(),
             model: self.load_checkpoint()?,
+            prefix_cache,
         })
     }
 
@@ -628,6 +700,10 @@ impl LocalTokenizer {
                 }
             }
         };
+        if let Some(release) = &self.release {
+            let (model, layout) = super::quantized::backend::load(self, release, &device)?;
+            return Ok(Model::Quantized(Box::new(model), device, layout));
+        }
         let builder =
             if self.pin.files.contains_key("model.safetensors") && self.pin.adapter.is_none() {
                 let weights = checked_file(
@@ -650,6 +726,11 @@ impl LocalTokenizer {
                             .map_err(|_| error("Qwen3 checkpoint tensor loading failed"))?,
                     ),
                     device,
+                    KvLayout::f32_concat(
+                        cfg.num_hidden_layers,
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                    ),
                 ))
             }
             "llama" => {
@@ -680,11 +761,13 @@ impl LocalTokenizer {
             revision: self.pin.revision.clone(),
             runtime: "candle-0.11.0",
             device: self.device.name(),
-            precision: "f32",
+            precision: self.precision().to_owned(),
             checkpoint_loaded: true,
             cpu_backend: self.device.backend(),
+            device_report: self.device_report.clone(),
             forward_tested: false,
             trained: self.trained.clone(),
+            release: self.release.clone(),
         })
     }
 
@@ -812,20 +895,25 @@ impl LocalTokenizer {
         let identity = tack_core::CalibrationModel {
             model: self.key.clone(),
             revision: self.pin.revision.clone(),
-            weights_sha256: self.pin.weights_sha256()?,
+            weights_sha256: self.weights_identity()?,
             tokenizer_sha256: self.pin.files["tokenizer.json"].sha256.clone(),
             template_sha256: self.template_sha256.clone(),
             system_sha256: super::digest(super::SYSTEM.as_bytes()),
             training_manifest_sha256: self
                 .trained
                 .as_ref()
-                .map(|trained| trained.training_manifest_sha256.clone()),
-            input_format: super::INPUT_FORMAT.into(),
+                .map(|trained| trained.training_manifest_sha256.clone())
+                .or_else(|| {
+                    self.release
+                        .as_ref()
+                        .and_then(|release| release.training_manifest_sha256.clone())
+                }),
+            input_format: self.input_format.name().into(),
             score_format: SCORE_FORMAT.into(),
             tokenizer_version: super::TOKENIZER_VERSION.into(),
             runtime: "candle-0.11.0".into(),
             device: self.device.name().into(),
-            precision: "f32".into(),
+            precision: self.precision().into(),
             cpu_backend: self.device.backend().into(),
         };
         identity.validate()?;
@@ -1080,7 +1168,7 @@ impl LocalTokenizer {
         &self,
         input: &DecisionInput,
         fit: &ConfidenceFit,
-        model: Option<&mut Model>,
+        model: Option<(&mut Model, &mut PrefixCache<Model>)>,
     ) -> Result<OfflineDecision, ValidationError> {
         input.validate()?;
         let effective = fit.effective_input(input, &self.calibration_model()?)?;
@@ -1107,7 +1195,7 @@ impl LocalTokenizer {
         &self,
         input: &DecisionInput,
         calibration: Option<&CalibrationArtifact>,
-        loaded: Option<&mut Model>,
+        loaded: Option<(&mut Model, &mut PrefixCache<Model>)>,
     ) -> Result<OfflineDecision, ValidationError> {
         input.validate()?;
         let model = calibration.map(|_| self.calibration_model()).transpose()?;
@@ -1128,7 +1216,9 @@ impl LocalTokenizer {
         };
         let admitted = self.admit_decision(input)?;
         let mut scores = match loaded {
-            Some(model) => self.score_inputs_with_model(model, admitted, true, None)?,
+            Some((model, cache)) => {
+                self.score_inputs_with_model(model, admitted, true, None, Some(cache))?
+            }
             None => self.score_inputs(admitted, true, None)?,
         };
         if scores.inputs.len() != 1 {
@@ -1217,7 +1307,59 @@ impl LocalTokenizer {
             );
         }
         let mut model = self.load_checkpoint()?;
-        self.score_inputs_with_model(&mut model, inputs, reuse_prefix, progress)
+        self.score_inputs_with_model(&mut model, inputs, reuse_prefix, progress, None)
+    }
+
+    fn model_identity(&self) -> Result<String, ValidationError> {
+        Ok(super::digest(
+            &serde_json::to_vec(&self.calibration_model()?)
+                .map_err(|_| error("cannot serialize model identity"))?,
+        ))
+    }
+
+    /// Prefill one prompt and return the logits after its last token. V2 prompts always
+    /// prefill the static prefix and the dynamic suffix as two segments, so a cache hit
+    /// replays exactly the tensors a miss computes.
+    fn prefill(
+        &self,
+        model: &mut Model,
+        prepared: &PreparedQuestion,
+        cache: Option<(&mut PrefixCache<Model>, &str)>,
+    ) -> Result<Vec<f32>, ValidationError> {
+        let Some(count) = prepared.prefix_token_count else {
+            model.reset();
+            return model.forward(&prepared.token_ids, 0);
+        };
+        let layout = model
+            .kv_layout()
+            .ok_or_else(|| error("this model cannot prefill a v2 prompt in segments"))?;
+        if count == 0 || count >= prepared.token_ids.len() {
+            return Err(error("v2 prefix must leave a nonempty suffix"));
+        }
+        let (prefix, suffix) = prepared.token_ids.split_at(count);
+        match cache {
+            Some((cache, identity)) => {
+                let key = PrefixKey {
+                    model_identity: identity.to_owned(),
+                    input_format: self.input_format.name().to_owned(),
+                    prefix_token_ids_sha256: prefix_token_ids_sha256(prefix),
+                };
+                if let Some(snapshot) = cache.get(&key) {
+                    *model = snapshot.clone();
+                } else {
+                    model.reset();
+                    model.forward(prefix, 0)?;
+                    // Admission and eviction run before the snapshot clone allocates.
+                    let snapshot = &*model;
+                    cache.insert_with(key, layout.snapshot_bytes(count), || snapshot.clone());
+                }
+            }
+            None => {
+                model.reset();
+                model.forward(prefix, 0)?;
+            }
+        }
+        model.forward(suffix, count)
     }
 
     fn score_inputs_with_model(
@@ -1226,7 +1368,12 @@ impl LocalTokenizer {
         mut inputs: Vec<ScoredRequest>,
         reuse_prefix: bool,
         progress: Option<Split>,
+        mut cache: Option<&mut PrefixCache<Model>>,
     ) -> Result<ScoredBatch, ValidationError> {
+        let identity = match cache {
+            Some(_) => self.model_identity()?,
+            None => String::new(),
+        };
         let total = inputs.len();
         let role = match progress {
             Some(Split::Calibration) => "calibration",
@@ -1240,8 +1387,8 @@ impl LocalTokenizer {
                     input.prepared.questions.iter().zip(&mut input.questions)
                 {
                     let prefix = if reuse_prefix {
-                        model.reset();
-                        let logits = model.forward(&prepared.token_ids, 0)?;
+                        let shared = cache.as_deref_mut().map(|cache| (cache, identity.as_str()));
+                        let logits = self.prefill(model, prepared, shared)?;
                         Some((model.clone(), logits))
                     } else {
                         None
@@ -1294,8 +1441,8 @@ impl LocalTokenizer {
                 format: SCORE_FORMAT,
                 runtime: "candle-0.11.0",
                 device: self.device.name(),
-                precision: "f32",
-                weights_sha256: self.pin.weights_sha256()?,
+                precision: self.precision().to_owned(),
+                weights_sha256: self.weights_identity()?,
                 calibrated: false,
                 cpu_backend: self.device.backend(),
                 prefix_cache_reused: reuse_prefix,
@@ -1306,6 +1453,9 @@ impl LocalTokenizer {
         result
     }
 }
+
+#[cfg(test)]
+mod prefix_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1733,7 +1883,7 @@ mod tests {
         assert!(soft[key].uncertainty.ratio_of_expected_totals.is_none());
     }
 
-    fn authored_fit(artifact: &CalibrationArtifact) -> ConfidenceFit {
+    pub(super) fn authored_fit(artifact: &CalibrationArtifact) -> ConfidenceFit {
         let selection = tack_core::parse_json(&serde_json::json!({
             "format":"tack-confidence-selection-v1", "split":"calibration",
             "model":artifact.model,
@@ -1840,7 +1990,7 @@ mod tests {
             let mut admitted = local.admit_decision(&input).unwrap();
             admitted[0].questions[0].labels[0].token_ids[0] = u32::MAX;
             assert!(local
-                .score_inputs_with_model(&mut session.model, admitted, true, None)
+                .score_inputs_with_model(&mut session.model, admitted, true, None, None)
                 .is_err());
             assert_eq!(
                 serde_json::to_value(session.decide(&input).unwrap()).unwrap(),
@@ -2042,7 +2192,10 @@ mod tests {
                 tokenizer,
                 template_sha256: "3".repeat(64),
                 trained: None,
+                release: None,
+                input_format: crate::InputFormat::V1,
                 device: DeviceSelection::Cpu,
+                device_report: DeviceSelection::Cpu.explicit_report(),
             }
         };
         let request: Request = tack_core::parse_json(r#"{"version":1,"state":"state","questions":{"q":{"type":"yes_no","instructions":"Is this eligible?"}}}"#).unwrap();

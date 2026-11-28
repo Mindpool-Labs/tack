@@ -10,7 +10,7 @@ Target budgets on baseline Apple Silicon (M-series, 16+ GB unified memory) for a
 
 | Metric | Current Baseline (f32 CPU / Metal) | v0.2 Target (4B Quantized + Metal + Prefix Cache) | v0.3 Target (0.6B–1.7B Student) |
 | --- | --- | --- | --- |
-| Disk artifact size | ~8.06 GB (bf16 base + f32 adapter) | `<= 2.8 GB` (`Q4_K_M` / `Q8_0` GGUF) | `<= 1.0 GB` |
+| Disk artifact size | ~8.06 GB (bf16 base + f32 adapter) | `<= 2.8 GB` (`Q4_K_M`) / `<= 4.5 GB` (`Q8_0`) | `<= 1.0 GB` |
 | Cold load to ready | ~36–37.5 s | `<= 3.0 s` | `<= 1.0 s` |
 | Peak process RSS | ~9.3 GB | `<= 3.2 GB` (`Q4_K_M`) / `<= 5.0 GB` (`Q8_0`) | `<= 1.2 GB` |
 | Warm single-question decision (p50) | 2,800–4,600 ms (CPU) / 1,740 ms (Metal) | `<= 300 ms` (Metal) / `<= 900 ms` (CPU) | `<= 80 ms` (Metal) / `<= 250 ms` (CPU) |
