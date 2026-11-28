@@ -7,6 +7,7 @@ mod dataset;
 mod decision;
 mod evaluation;
 mod json;
+mod pack;
 mod thresholds;
 mod uncertainty;
 
@@ -30,6 +31,10 @@ pub use evaluation::{
     Prediction,
 };
 pub use json::parse_json;
+pub use pack::{
+    BowlineSignal, BowlineSignalMapV1, DecisionPackV1, MAX_PACK_BYTES, MAX_SIGNALS_PER_PROJECTION,
+    PACK_SCHEMA_VERSION, SIGNAL_MAP_SCHEMA_VERSION,
+};
 pub use thresholds::{
     development_confidence_support, load_threshold_selection, select_confidence_thresholds,
     DevelopmentConfidenceSupport, ModeThresholds, ThresholdGroup, ThresholdRequirements,
