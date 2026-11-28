@@ -1,0 +1,243 @@
+mod common;
+
+use std::process::Command;
+
+use common::*;
+
+fn tack(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_tack"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn pack_validate_accepts_the_reference_pack() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packs/triage-ci-v1.json");
+    let output = tack(&["pack", "validate", path]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["valid"], true);
+    assert_eq!(report["pack_id"], "triage-ci-v1");
+    assert_eq!(report["allow_uncalibrated"], true);
+    assert_eq!(report["bowline_signal_map"], true);
+    assert_eq!(report["pack_sha256"].as_str().unwrap().len(), 64);
+}
+
+#[test]
+fn pack_validate_rejects_an_unsafe_uncertain_projection_without_output() {
+    let scratch = Scratch::new();
+    let mut pack: serde_json::Value = serde_json::from_str(TRIAGE_PACK_JSON).unwrap();
+    pack["bowline_signal_map"]["on_uncertain"] = serde_json::json!(["write"]);
+    let path = scratch.path("unsafe.json");
+    write(&path, &pack.to_string());
+    let output = tack(&["pack", "validate", path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("progress signals"));
+}
+
+#[test]
+fn daemon_status_and_stop_report_a_missing_daemon() {
+    let scratch = Scratch::new();
+    let socket = scratch.socket();
+    for sub in ["status", "stop"] {
+        let output = tack(&["daemon", sub, "--socket", socket.to_str().unwrap()]);
+        assert_eq!(output.status.code(), Some(1));
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["running"], false);
+    }
+    let output = tack(&["daemon", "restart"]);
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn triage_and_decide_pack_reject_bad_usage_without_a_daemon() {
+    let scratch = Scratch::new();
+    let socket = scratch.socket();
+    let socket = socket.to_str().unwrap();
+    for args in [
+        vec!["triage"],
+        vec!["triage", "--diagnostic", " "],
+        vec!["triage", "--diagnostic", "x", "extra"],
+        vec!["decide", "--pack"],
+        vec!["decide", "--pack", "triage-ci-v1"],
+        vec!["decide", "--pack", "triage-ci-v1", "a", "b"],
+    ] {
+        let mut full = args.clone();
+        full.extend(["--socket", socket]);
+        let output = tack(&full);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    let output = tack(&["triage", "--diagnostic", "error", "--socket", socket]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not running"));
+}
+
+#[cfg(not(feature = "server"))]
+#[test]
+fn daemon_start_requires_the_server_feature() {
+    let output = tack(&["daemon", "start"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--features server"));
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn daemon_start_rejects_bad_options_before_loading_assets() {
+    let scratch = Scratch::new();
+    let socket = scratch.socket();
+    for args in [
+        vec!["--queue-depth", "0"],
+        vec!["--queue-depth", "33"],
+        vec!["--bogus"],
+        vec!["--fit", "missing-fit.json"],
+    ] {
+        let mut full = vec!["daemon", "start", "--socket", socket.to_str().unwrap()];
+        full.extend(args.iter().copied());
+        let output = tack(&full);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty());
+    }
+    assert!(!socket.exists());
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn cli_status_decide_pack_and_stop_against_a_shared_daemon() {
+    use std::sync::Arc;
+    let scratch = Scratch::new();
+    let handle = tack::daemon::spawn(
+        tack::daemon::DaemonConfig::new(scratch.socket()),
+        MockBackend::uncalibrated(Arc::new(MockStats::default())).factory(),
+        vec![triage_pack()],
+    )
+    .unwrap();
+    let socket = handle.socket_path().to_str().unwrap().to_owned();
+
+    let output = tack(&["daemon", "status", "--socket", &socket]);
+    assert!(output.status.success());
+    let health: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(health["ready"], true);
+    assert_eq!(health["loaded_packs"], serde_json::json!(["triage-ci-v1"]));
+
+    let state = scratch.path("diagnostic.txt");
+    write(&state, "pick:dependency-policy@0.92");
+    let controls = scratch.path("controls.json");
+    write(
+        &controls,
+        r#"{"cause":{"minimum_top_probability":0.9,"minimum_margin":0.2}}"#,
+    );
+    let output = tack(&[
+        "decide-pack",
+        "triage-ci-v1",
+        state.to_str().unwrap(),
+        "--text",
+        "--controls",
+        controls.to_str().unwrap(),
+        "--socket",
+        &socket,
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let outcome: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        outcome["decisions"]["cause"]["status"]["label"],
+        "dependency-policy"
+    );
+    assert_eq!(
+        outcome["bowline_signals"],
+        serde_json::json!(["critical-error"])
+    );
+    assert_eq!(outcome["controls"]["cause"]["minimum_top_probability"], 0.9);
+
+    let json_state = scratch.path("state.json");
+    write(&json_state, "\"ambiguous\"");
+    let output = tack(&[
+        "decide-pack",
+        "triage-ci-v1",
+        json_state.to_str().unwrap(),
+        "--socket",
+        &socket,
+    ]);
+    let outcome: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        outcome["bowline_signals"],
+        serde_json::json!(["no-progress"])
+    );
+
+    // `tack decide --pack` is the same run as `decide-pack`.
+    let output = tack(&[
+        "decide",
+        "--pack",
+        "triage-ci-v1",
+        state.to_str().unwrap(),
+        "--text",
+        "--socket",
+        &socket,
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let outcome: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(outcome["pack_id"], "triage-ci-v1");
+    assert_eq!(
+        outcome["decisions"]["cause"]["status"]["label"],
+        "dependency-policy"
+    );
+
+    let output = tack(&[
+        "triage",
+        "--diagnostic",
+        "pick:environment@0.9",
+        "--socket",
+        &socket,
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let outcome: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(outcome["pack_id"], "triage-ci-v1");
+    assert_eq!(
+        outcome["decisions"]["cause"]["status"]["label"],
+        "environment"
+    );
+    assert_eq!(
+        outcome["bowline_signals"],
+        serde_json::json!(["tool-error"])
+    );
+
+    // `stop` always uses the private socket, even when the HTTP transport is configured.
+    let output = Command::new(env!("CARGO_BIN_EXE_tack"))
+        .args(["daemon", "stop"])
+        .env("TACK_DAEMON_SOCKET", &socket)
+        .env("TACK_DAEMON_HTTP", "127.0.0.1:9")
+        .env("TACK_SERVER_TOKEN", "a".repeat(64))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report, serde_json::json!({"stopped": true}));
+    // `stop` returns only after the daemon released its single-instance lock.
+    let lock = tack::client::lock_path(std::path::Path::new(&socket)).unwrap();
+    std::fs::File::open(&lock).unwrap().try_lock().unwrap();
+    handle.join().unwrap();
+    let output = tack(&["daemon", "status", "--socket", &socket]);
+    assert_eq!(output.status.code(), Some(1));
+}

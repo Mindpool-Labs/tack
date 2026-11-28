@@ -15,7 +15,7 @@
 - **Wave 0 (Serial — Lead):** [x] Landed `specs/`, `AGENTS.md`, `PROGRESS.md`, cleaned `README.md`, and `DecisionPackV1` + `bowline-tack-signals-v1` in `tack-core`.
 - **Wave 1 (Parallel Worktrees):**
   - [x] `wt-tack-quantized-runtime`: Spec 01 (`tools/merge_adapter.py`, quantized GGUF + Metal backend, prefix KV cache in `tack-runtime`) — audited by Codex Astra 6.2, remediated, and integrated.
-  - [ ] `wt-tack-daemon-packs`: Spec 02 (`tackd` Unix-socket/loopback daemon, `DecisionPackV1` loader/validator, calibrated thin `tack-mcp` + CLI)
+  - [x] `wt-tack-daemon-packs`: Spec 02 (`tackd` Unix-socket/loopback daemon, `DecisionPackV1` loader/validator, calibrated thin `tack-mcp` + CLI) — audited by Codex Astra 6.2, remediated, and integrated.
   - [ ] `wt-tack-markers-cal`: Spec 03 Track A (canonical single-token option markers + developer CI/stage-signal calibration harness)
 - **Wave 2:**
   - End-to-end integration test: `tackd` + `tack-mcp` emitting `bowline-tack-signals-v1` → Bowline `advisory_observe` (`tack-v1`) & offline `bowline canary` pre-judge.

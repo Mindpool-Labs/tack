@@ -1,7 +1,7 @@
 #[cfg(feature = "server")]
-mod server;
+use tack::server;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 
@@ -42,6 +42,15 @@ fn read_jsonl<T: serde::de::DeserializeOwned>(
 fn run() -> Result<u8, Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [command, sub, file] if command == "pack" && sub == "validate" => {
+            return pack_validate(file);
+        }
+        [command, sub, rest @ ..] if command == "daemon" => return daemon_command(sub, rest),
+        [command, rest @ ..] if command == "decide-pack" => return decide_pack(rest),
+        [command, rest @ ..] if command == "decide" && rest.first().is_some_and(|a| a == "--pack") => {
+            return decide_with_pack(rest)
+        }
+        [command, rest @ ..] if command == "triage" => return triage(rest),
         #[cfg(feature = "server")]
         [command, root, model, fit, address] if command == "serve" => {
             let config = server::Config::from_environment(address)?;
@@ -253,8 +262,318 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             report.input_sha256 = Some(InputDigests { data: data_digest, predictions: Some(prediction_digest) });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        _ => return Err("usage: tack verify-trained EXPORT | tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS | tack confidence-support-development DATASET PREDICTIONS\nWith --features checkpoint: tack score-test-fitted MODEL_ROOT MODEL DATASET FIT | tack score-test-fitted-trained EXPORT DATASET FIT | tack decide-fitted MODEL_ROOT MODEL INPUT FIT | tack decide-fitted-trained EXPORT INPUT FIT | tack fit-confidence MODEL_ROOT MODEL DATASET REQUIREMENTS | tack fit-confidence-trained EXPORT DATASET REQUIREMENTS | tack fit-calibration MODEL_ROOT MODEL DATASET | tack fit-calibration-trained EXPORT DATASET | tack decide-calibrated MODEL_ROOT MODEL INPUT CALIBRATION | tack decide-calibrated-trained EXPORT INPUT CALIBRATION | tack score-development-trained EXPORT DATASET | tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET\nWith --features server: tack serve MODEL_ROOT MODEL FIT ADDRESS | tack serve-trained EXPORT FIT ADDRESS".into()),
+        _ => return Err("usage: tack pack validate PACK | tack daemon status|stop [--socket PATH] | tack decide-pack PACK_ID STATE_FILE [--text] [--controls FILE] [--socket PATH] | tack decide --pack PACK_ID STATE_FILE [--text] [--controls FILE] [--socket PATH] | tack triage --diagnostic TEXT [--socket PATH] | tack verify-trained EXPORT | tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS | tack confidence-support-development DATASET PREDICTIONS\nWith --features checkpoint: tack score-test-fitted MODEL_ROOT MODEL DATASET FIT | tack score-test-fitted-trained EXPORT DATASET FIT | tack decide-fitted MODEL_ROOT MODEL INPUT FIT | tack decide-fitted-trained EXPORT INPUT FIT | tack fit-confidence MODEL_ROOT MODEL DATASET REQUIREMENTS | tack fit-confidence-trained EXPORT DATASET REQUIREMENTS | tack fit-calibration MODEL_ROOT MODEL DATASET | tack fit-calibration-trained EXPORT DATASET | tack decide-calibrated MODEL_ROOT MODEL INPUT CALIBRATION | tack decide-calibrated-trained EXPORT INPUT CALIBRATION | tack score-development-trained EXPORT DATASET | tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET\nWith --features server: tack serve MODEL_ROOT MODEL FIT ADDRESS | tack serve-trained EXPORT FIT ADDRESS | tack daemon start (--export EXPORT | --model-root ROOT --model MODEL) --fit FIT [--pack PACK]... [--pack-dir DIR] [--socket PATH] [--queue-depth 1..32] [--idle-timeout-secs N] [--http ADDRESS]".into()),
     }
+    Ok(0)
+}
+
+type CliResult = Result<u8, Box<dyn std::error::Error>>;
+
+/// Parsed `--name value` options, `--switch` flags, and positional arguments.
+#[derive(Default)]
+struct Options {
+    values: BTreeMap<String, Vec<String>>,
+    switches: BTreeSet<String>,
+    positional: Vec<String>,
+}
+
+impl Options {
+    fn parse(
+        args: &[String],
+        valued: &[&str],
+        switches: &[&str],
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut options = Self::default();
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            if valued.contains(&arg.as_str()) {
+                let value = iter.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                options
+                    .values
+                    .entry(arg.clone())
+                    .or_default()
+                    .push(value.clone());
+            } else if switches.contains(&arg.as_str()) {
+                options.switches.insert(arg.clone());
+            } else if arg.starts_with("--") {
+                return Err(format!("unknown option {arg}").into());
+            } else {
+                options.positional.push(arg.clone());
+            }
+        }
+        Ok(options)
+    }
+
+    fn one(&self, name: &str) -> Result<Option<&str>, Box<dyn std::error::Error>> {
+        match self.values.get(name).map(Vec::as_slice) {
+            None => Ok(None),
+            Some([value]) => Ok(Some(value)),
+            Some(_) => Err(format!("{name} may appear only once").into()),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn all(&self, name: &str) -> &[String] {
+        self.values.get(name).map(Vec::as_slice).unwrap_or_default()
+    }
+}
+
+fn read_bounded(
+    path: &str,
+    limit: usize,
+    what: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut text = String::new();
+    File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_string(&mut text)?;
+    if text.len() > limit {
+        return Err(format!("{what} exceeds {} KiB", limit / 1024).into());
+    }
+    Ok(text)
+}
+
+fn pack_validate(path: &str) -> CliResult {
+    let pack = tack::pack_runner::read_pack_file(std::path::Path::new(path))?;
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({
+            "valid": true,
+            "pack_id": pack.pack_id,
+            "pack_sha256": pack.digest()?,
+            "model_identity_sha256": pack.model_identity_sha256,
+            "calibration_fit_sha256": pack.calibration_fit_sha256,
+            "allow_uncalibrated": pack.allow_uncalibrated,
+            "questions": pack.questions.keys().collect::<Vec<_>>(),
+            "bowline_signal_map": pack.bowline_signal_map.is_some(),
+        }))?
+    );
+    Ok(0)
+}
+
+fn daemon_client(options: &Options) -> Result<tack::client::Client, Box<dyn std::error::Error>> {
+    Ok(match options.one("--socket")? {
+        Some(path) => tack::client::Client::unix(path),
+        None => tack::client::Client::from_environment()?,
+    })
+}
+
+fn daemon_command(sub: &str, rest: &[String]) -> CliResult {
+    match sub {
+        "start" => daemon_start(rest),
+        "status" | "stop" => {
+            let options = Options::parse(rest, &["--socket"], &[])?;
+            if !options.positional.is_empty() {
+                return Err(format!("usage: tack daemon {sub} [--socket PATH]").into());
+            }
+            let unavailable = |error: &tack::client::ClientError| {
+                error.kind == tack::client::ClientErrorKind::Unavailable
+            };
+            if sub == "status" {
+                return match daemon_client(&options)?.health() {
+                    Ok(health) => {
+                        println!("{}", serde_json::to_string(&health)?);
+                        Ok(if health["ready"] == true { 0 } else { 1 })
+                    }
+                    Err(error) if unavailable(&error) => {
+                        println!("{}", serde_json::json!({"running": false}));
+                        Ok(1)
+                    }
+                    Err(error) => Err(error.into()),
+                };
+            }
+            // Only the private socket accepts shutdown; ignore TACK_DAEMON_HTTP here.
+            let socket = match options.one("--socket")? {
+                Some(path) => std::path::PathBuf::from(path),
+                None => tack::client::socket_path_from_environment()?,
+            };
+            let lock = tack::client::lock_path(&socket).ok_or("socket path needs a file name")?;
+            match tack::client::Client::unix(&socket).shutdown() {
+                Ok(_) => {}
+                Err(error) if unavailable(&error) => {
+                    println!("{}", serde_json::json!({"running": false}));
+                    return Ok(1);
+                }
+                Err(error) => return Err(error.into()),
+            }
+            wait_for_lock_release(&lock, std::time::Duration::from_secs(30))?;
+            println!("{}", serde_json::json!({"stopped": true}));
+            Ok(0)
+        }
+        _ => Err("usage: tack daemon start|status|stop".into()),
+    }
+}
+
+/// The daemon holds an exclusive `flock` on `<socket>.lock` until its worker has exited and
+/// its socket is removed. Closing the socket alone does not prove that.
+fn wait_for_lock_release(
+    lock: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let file = match File::open(lock) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("cannot open {}: {error}", lock.display()).into()),
+        };
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(format!("cannot lock {}: {error}", lock.display()).into())
+            }
+        }
+        drop(file);
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "tackd did not release {} within {} seconds",
+                lock.display(),
+                timeout.as_secs()
+            )
+            .into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(not(feature = "server"))]
+fn daemon_start(_: &[String]) -> CliResult {
+    Err("tack daemon start requires a build with --features server".into())
+}
+
+#[cfg(feature = "server")]
+fn daemon_start(rest: &[String]) -> CliResult {
+    use tack::daemon::{BackendFactory, DaemonConfig};
+    use tack::pack_runner::{read_pack_dir, read_pack_file, DecisionBackend, RuntimeBackend};
+    let options = Options::parse(
+        rest,
+        &[
+            "--export",
+            "--model-root",
+            "--model",
+            "--fit",
+            "--pack",
+            "--pack-dir",
+            "--socket",
+            "--queue-depth",
+            "--idle-timeout-secs",
+            "--http",
+        ],
+        &[],
+    )?;
+    if !options.positional.is_empty() {
+        return Err("tack daemon start takes only options".into());
+    }
+    let socket = match options.one("--socket")? {
+        Some(path) => std::path::PathBuf::from(path),
+        None => tack::client::socket_path_from_environment()?,
+    };
+    let mut config = DaemonConfig::new(socket);
+    if let Some(depth) = options.one("--queue-depth")? {
+        config.queue_depth = depth.parse().map_err(|_| "invalid --queue-depth")?;
+    }
+    if let Some(secs) = options.one("--idle-timeout-secs")? {
+        config =
+            config.with_idle_timeout_secs(secs.parse().map_err(|_| "invalid --idle-timeout-secs")?);
+    }
+    if let Some(address) = options.one("--http")? {
+        config.http = Some(server::Config::from_environment(address)?);
+    }
+    config.validate().map_err(|error| error.to_string())?;
+    let mut packs = Vec::new();
+    for path in options.all("--pack") {
+        packs.push(read_pack_file(std::path::Path::new(path))?);
+    }
+    if let Some(dir) = options.one("--pack-dir")? {
+        packs.extend(read_pack_dir(std::path::Path::new(dir))?);
+    }
+    let fit = read_confidence_fit(options.one("--fit")?.ok_or("--fit is required")?)?;
+    let local = match (
+        options.one("--export")?,
+        options.one("--model-root")?,
+        options.one("--model")?,
+    ) {
+        (Some(export), None, None) => {
+            tack_runtime::LocalTokenizer::load_trained(std::path::Path::new(export))?
+        }
+        (None, Some(root), Some(model)) => {
+            tack_runtime::LocalTokenizer::load(std::path::Path::new(root), model)?
+        }
+        _ => {
+            return Err(
+                "use exactly one of --export EXPORT or --model-root ROOT --model MODEL".into(),
+            )
+        }
+    };
+    let factory: BackendFactory =
+        Box::new(
+            move || Ok(Box::new(RuntimeBackend::new(local, fit)?) as Box<dyn DecisionBackend>),
+        );
+    tack::daemon::run(config, factory, packs).map_err(|error| error.to_string())?;
+    Ok(0)
+}
+
+const PACK_USAGE: &str =
+    "tack decide-pack PACK_ID STATE_FILE [--text] [--controls FILE] [--socket PATH]";
+const DECIDE_USAGE: &str =
+    "tack decide --pack PACK_ID STATE_FILE [--text] [--controls FILE] [--socket PATH]";
+const TRIAGE_USAGE: &str = "tack triage --diagnostic TEXT [--socket PATH]";
+const MAX_DIAGNOSTIC_BYTES: usize = 65_536;
+
+fn decide_pack(rest: &[String]) -> CliResult {
+    let options = Options::parse(rest, &["--controls", "--socket"], &["--text"])?;
+    let [pack_id, state_file] = options.positional.as_slice() else {
+        return Err(format!("usage: {PACK_USAGE}").into());
+    };
+    run_pack_from_file(&options, pack_id, state_file)
+}
+
+/// `tack decide --pack PACK_ID STATE_FILE`: the Spec 02 spelling of `decide-pack`.
+fn decide_with_pack(rest: &[String]) -> CliResult {
+    let options = Options::parse(rest, &["--pack", "--controls", "--socket"], &["--text"])?;
+    let (Some(pack_id), [state_file]) = (options.one("--pack")?, options.positional.as_slice())
+    else {
+        return Err(format!("usage: {DECIDE_USAGE}").into());
+    };
+    run_pack_from_file(&options, pack_id, state_file)
+}
+
+fn run_pack_from_file(options: &Options, pack_id: &str, state_file: &str) -> CliResult {
+    let text = read_bounded(state_file, 131_072, "state")?;
+    let state = if options.switches.contains("--text") {
+        serde_json::Value::String(text)
+    } else {
+        parse_json::<serde_json::Value>(&text).map_err(|_| "invalid state JSON")?
+    };
+    let mut body = serde_json::json!({"state": state});
+    if let Some(path) = options.one("--controls")? {
+        let controls: BTreeMap<String, tack_core::ConfidenceControls> =
+            parse_json(&read_bounded(path, 16_384, "controls")?)
+                .map_err(|_| "invalid controls JSON")?;
+        body["controls"] = serde_json::to_value(controls)?;
+    }
+    let result = daemon_client(options)?.run_pack(pack_id, &body)?;
+    println!("{}", serde_json::to_string(&result)?);
+    Ok(0)
+}
+
+/// `tack triage --diagnostic TEXT`: run the reference `triage-ci-v1` pack on one diagnostic.
+fn triage(rest: &[String]) -> CliResult {
+    let options = Options::parse(rest, &["--diagnostic", "--socket"], &[])?;
+    let (Some(diagnostic), []) = (options.one("--diagnostic")?, options.positional.as_slice())
+    else {
+        return Err(format!("usage: {TRIAGE_USAGE}").into());
+    };
+    if diagnostic.trim().is_empty() {
+        return Err("--diagnostic must be non-empty".into());
+    }
+    if diagnostic.len() > MAX_DIAGNOSTIC_BYTES {
+        return Err("--diagnostic exceeds 64 KiB".into());
+    }
+    let body = serde_json::json!({"state": diagnostic});
+    let result = daemon_client(&options)?.run_pack(tack::pack_runner::TRIAGE_PACK_ID, &body)?;
+    println!("{}", serde_json::to_string(&result)?);
     Ok(0)
 }
 
