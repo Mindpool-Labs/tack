@@ -6,7 +6,13 @@ use super::{
     ModelPin,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io::Read, path::Path};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
 use tack_core::ValidationError;
 
 pub const RELEASE_FORMAT: &str = "tack-release-v1";
@@ -16,6 +22,7 @@ pub const QUANTIZATION_FORMATS: [&str; 2] = ["gguf-q4_k_m-v1", "gguf-q8_0-v1"];
 const MAX_RELEASE_WEIGHTS_BYTES: u64 = 6_000_000_000;
 const MAX_RELEASE_MANIFEST_BYTES: u64 = 1_048_576;
 const INDEX_FILE: &str = "model.safetensors.index.json";
+pub(crate) const HASH_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -299,95 +306,116 @@ impl LocalTokenizer {
     }
 }
 
+/// Identity of one open file: any write or replacement through another path changes it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FileState {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64, i64, i64),
+}
+
+pub(crate) fn file_state(file: &File) -> Result<FileState, ValidationError> {
+    let metadata = file
+        .metadata()
+        .map_err(|_| error("cannot inspect model.gguf"))?;
+    if !metadata.is_file() {
+        return Err(error("model.gguf must be a regular file"));
+    }
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Ok(FileState {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        inode: (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ),
+    })
+}
+
+/// Stream the open file once in fixed chunks. Only the exact pinned bytes pass, and
+/// the file is rewound for parsing through the same descriptor.
+pub(crate) fn verify_open_file(
+    file: &mut File,
+    size: u64,
+    sha256: &str,
+) -> Result<FileState, ValidationError> {
+    let state = file_state(file)?;
+    if state.len != size {
+        return Err(error("model file size mismatch: model.gguf"));
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; HASH_CHUNK_BYTES];
+    let mut total = 0u64;
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|_| error("cannot read model file"))?;
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        if total > size {
+            return Err(error("model file size mismatch: model.gguf"));
+        }
+        hasher.update(&buffer[..count]);
+    }
+    if total != size || format!("{:x}", hasher.finalize()) != sha256 {
+        return Err(error("model file checksum mismatch: model.gguf"));
+    }
+    if file_state(file)? != state {
+        return Err(error("model.gguf changed while it was verified"));
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| error("cannot rewind model.gguf"))?;
+    Ok(state)
+}
+
+impl LocalTokenizer {
+    /// Stream `model.gguf` once and check the pinned size and SHA-256 from the release
+    /// manifest. The GGUF is not parsed; checkpoint loading still verifies it again.
+    pub fn verify_release_weights(&self) -> Result<&ReleaseIdentity, ValidationError> {
+        let release = self
+            .release
+            .as_ref()
+            .ok_or_else(|| error("not a quantized release"))?;
+        let path = self.folder.join(RELEASE_WEIGHTS_FILE);
+        if path.is_symlink() || !path.is_file() {
+            return Err(error("missing or symlink model file: model.gguf"));
+        }
+        let mut file = open_regular_file(&path)?;
+        verify_open_file(
+            &mut file,
+            release.weights_file_size,
+            &release.weights_file_sha256,
+        )?;
+        Ok(release)
+    }
+}
+
 #[cfg(feature = "checkpoint")]
 pub(crate) mod backend {
-    use super::{ReleaseIdentity, RELEASE_WEIGHTS_FILE};
+    use super::{
+        file_state, verify_open_file, ReleaseIdentity, HASH_CHUNK_BYTES, RELEASE_WEIGHTS_FILE,
+    };
     use crate::{checked_file, checkpoint::KvLayout, error, open_regular_file, LocalTokenizer};
     use candle_core::{
         quantized::{gguf_file, GgmlDType},
         Device,
     };
     use candle_transformers::models::quantized_qwen3::ModelWeights;
-    use sha2::{Digest, Sha256};
     use std::{
         collections::BTreeMap,
-        fs::File,
-        io::{BufReader, Read, Seek, SeekFrom},
+        io::{BufReader, Read, Seek},
     };
     use tack_core::ValidationError;
 
     // RawInterleavedKvCache preallocates this many positions per layer on CPU.
     const CPU_RAW_CACHE_POSITIONS: u64 = 4096;
-    const HASH_CHUNK_BYTES: usize = 64 * 1024;
-
-    /// Identity of one open file: any write or replacement through another path changes it.
-    #[derive(Debug, PartialEq, Eq)]
-    struct FileState {
-        len: u64,
-        modified: Option<std::time::SystemTime>,
-        #[cfg(unix)]
-        inode: (u64, u64, i64, i64),
-    }
-
-    fn file_state(file: &File) -> Result<FileState, ValidationError> {
-        let metadata = file
-            .metadata()
-            .map_err(|_| error("cannot inspect model.gguf"))?;
-        if !metadata.is_file() {
-            return Err(error("model.gguf must be a regular file"));
-        }
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Ok(FileState {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            #[cfg(unix)]
-            inode: (
-                metadata.dev(),
-                metadata.ino(),
-                metadata.ctime(),
-                metadata.ctime_nsec(),
-            ),
-        })
-    }
-
-    /// Stream the open file once in fixed chunks. Only the exact pinned bytes pass, and
-    /// the file is rewound for parsing through the same descriptor.
-    fn verify_open_file(
-        file: &mut File,
-        size: u64,
-        sha256: &str,
-    ) -> Result<FileState, ValidationError> {
-        let state = file_state(file)?;
-        if state.len != size {
-            return Err(error("model file size mismatch: model.gguf"));
-        }
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0u8; HASH_CHUNK_BYTES];
-        let mut total = 0u64;
-        loop {
-            let count = file
-                .read(&mut buffer)
-                .map_err(|_| error("cannot read model file"))?;
-            if count == 0 {
-                break;
-            }
-            total += count as u64;
-            if total > size {
-                return Err(error("model file size mismatch: model.gguf"));
-            }
-            hasher.update(&buffer[..count]);
-        }
-        if total != size || format!("{:x}", hasher.finalize()) != sha256 {
-            return Err(error("model file checksum mismatch: model.gguf"));
-        }
-        if file_state(file)? != state {
-            return Err(error("model.gguf changed while it was verified"));
-        }
-        file.seek(SeekFrom::Start(0))
-            .map_err(|_| error("cannot rewind model.gguf"))?;
-        Ok(state)
-    }
 
     pub(crate) fn load(
         local: &LocalTokenizer,
@@ -819,6 +847,106 @@ mod tests {
             );
             assert_ne!(changed.weights_sha256, adapted_identity.weights_sha256);
         }
+    }
+
+    /// A fixture release whose `model.gguf` holds arbitrary bytes. Byte verification never
+    /// parses the GGUF, so this works without the `checkpoint` feature.
+    fn byte_release(weights: &[u8]) -> (LocalTokenizer, crate::test_support::Folder) {
+        use crate::test_support;
+        let folder = test_support::folder("verify-release");
+        let tokenizer = test_support::tokenizer().to_string(false).unwrap();
+        let mut metadata = BTreeMap::new();
+        let mut files = BTreeMap::new();
+        for (name, bytes) in [
+            ("config.json", test_support::CONFIG.as_bytes()),
+            ("tokenizer.json", tokenizer.as_bytes()),
+            ("tokenizer_config.json", b"{}".as_slice()),
+        ] {
+            std::fs::write(folder.0.join(name), bytes).unwrap();
+            let pin = test_support::pin(bytes, "metadata");
+            metadata.insert(
+                name.to_string(),
+                ReleaseFile {
+                    size: pin.size,
+                    sha256: pin.sha256.clone(),
+                },
+            );
+            files.insert(name.to_string(), pin);
+        }
+        files.insert(
+            "model.safetensors".into(),
+            test_support::pin(b"f32 weights", "weights"),
+        );
+        std::fs::write(folder.0.join(RELEASE_WEIGHTS_FILE), weights).unwrap();
+        let base = ModelPin {
+            revision: "fixture".into(),
+            model_type: "qwen3".into(),
+            chat_profile: None,
+            shard_payload: None,
+            adapter: None,
+            files,
+        };
+        let manifest = ReleaseManifestV1 {
+            format: RELEASE_FORMAT.into(),
+            base_model: "fixture".into(),
+            base_revision: "fixture".into(),
+            base_weights_sha256: base.base_weights_sha256().unwrap(),
+            adapter: None,
+            quantization_format: "gguf-q8_0-v1".into(),
+            weights: ReleaseFile {
+                size: weights.len() as u64,
+                sha256: digest(weights),
+            },
+            metadata,
+            quality_accepted: false,
+        };
+        let local =
+            LocalTokenizer::from_release(&manifest, &base, &folder.0, "8".repeat(64)).unwrap();
+        (local, folder)
+    }
+
+    #[test]
+    fn release_weight_bytes_are_verified_without_parsing() {
+        let weights = vec![7u8; 3 * HASH_CHUNK_BYTES + 5];
+        let (local, folder) = byte_release(&weights);
+        let identity = local.verify_release_weights().unwrap();
+        assert_eq!(identity.weights_file_sha256, digest(&weights));
+        assert_eq!(identity.weights_file_size, weights.len() as u64);
+        assert!(!identity.quality_accepted);
+        let path = folder.0.join(RELEASE_WEIGHTS_FILE);
+        let mut changed = weights.clone();
+        changed[HASH_CHUNK_BYTES] ^= 1;
+        std::fs::write(&path, &changed).unwrap();
+        assert!(local
+            .verify_release_weights()
+            .unwrap_err()
+            .0
+            .contains("checksum mismatch"));
+        std::fs::write(&path, &weights[1..]).unwrap();
+        assert!(local
+            .verify_release_weights()
+            .unwrap_err()
+            .0
+            .contains("size mismatch"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(local.verify_release_weights().is_err());
+        #[cfg(unix)]
+        {
+            let other = folder.0.join("elsewhere");
+            std::fs::write(&other, &weights).unwrap();
+            std::os::unix::fs::symlink(&other, &path).unwrap();
+            assert!(local
+                .verify_release_weights()
+                .unwrap_err()
+                .0
+                .contains("symlink"));
+        }
+        let (plain, _guard) = crate::test_support::local("qwen3");
+        assert!(plain
+            .verify_release_weights()
+            .unwrap_err()
+            .0
+            .contains("not a quantized release"));
     }
 
     #[test]

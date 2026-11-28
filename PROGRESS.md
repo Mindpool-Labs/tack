@@ -16,7 +16,7 @@
 - **Wave 1 (Parallel Worktrees):**
   - [x] `wt-tack-quantized-runtime`: Spec 01 (`tools/merge_adapter.py`, quantized GGUF + Metal backend, prefix KV cache in `tack-runtime`) — audited by Codex Astra 6.2, remediated, and integrated.
   - [x] `wt-tack-daemon-packs`: Spec 02 (`tackd` Unix-socket/loopback daemon, `DecisionPackV1` loader/validator, calibrated thin `tack-mcp` + CLI) — audited by Codex Astra 6.2, remediated, and integrated.
-  - [ ] `wt-tack-markers-cal`: Spec 03 Track A (canonical single-token option markers + developer CI/stage-signal calibration harness)
+  - [x] `wt-tack-markers-cal`: Spec 03 Track A (`tack-marker-choice-v1` single-token markers, Bowline break-even precision helper, `tack verify [--manifest-sha256]` + `tack fit-confidence-release` + `tack daemon start --release`, `packs/agent-stage-signals-v1.json`) — audited, remediated, and integrated.
 - **Wave 2:**
   - End-to-end integration test: `tackd` + `tack-mcp` emitting `bowline-tack-signals-v1` → Bowline `advisory_observe` (`tack-v1`) & offline `bowline canary` pre-judge.
   - Spec 03 Track B: 4B→0.6B/1.7B student distillation & order-invariant encoder spike.

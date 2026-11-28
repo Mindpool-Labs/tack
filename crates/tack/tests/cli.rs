@@ -432,6 +432,71 @@ fn confidence_fitting_admits_requirements_before_data_and_assets() {
     }
 }
 
+#[cfg(feature = "checkpoint")]
+#[test]
+fn release_confidence_fitting_validates_usage_requirements_and_data_before_the_release() {
+    use std::ffi::OsString;
+    let fixture = Fixture::new();
+    let fail = |args: Vec<OsString>, expected: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_tack"))
+            .arg("fit-confidence-release")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{args:?}");
+        assert!(result.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    };
+    let words = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+    let usage = "tack fit-confidence-release RELEASE_DIR DATASET REQUIREMENTS [--marker-choice]";
+    fail(words(&["release", "dataset"]), usage);
+    fail(
+        words(&["release", "dataset", "requirements", "extra"]),
+        usage,
+    );
+    fail(
+        words(&["release", "dataset", "requirements", "--markers"]),
+        "unknown option --markers",
+    );
+
+    let release = fixture.0.join("release");
+    let requirements = fixture.0.join("requirements.json");
+    let invalid = fixture.0.join("invalid.jsonl");
+    std::fs::write(&invalid, "{\"id\":1,\"id\":2}\n").unwrap();
+    let dataset = fixture.dataset();
+    for marker in [false, true] {
+        let args = |data: &Path| {
+            let mut args = vec![
+                release.clone().into(),
+                data.into(),
+                requirements.clone().into(),
+            ];
+            if marker {
+                args.push(OsString::from("--marker-choice"));
+            }
+            args
+        };
+        std::fs::write(
+            &requirements,
+            r#"{"minimum_selective_accuracy":1.1,"minimum_coverage":0.8}"#,
+        )
+        .unwrap();
+        fail(args(Path::new("missing-dataset")), "threshold requirements");
+        std::fs::write(
+            &requirements,
+            r#"{"minimum_selective_accuracy":0.95,"minimum_coverage":0.8}"#,
+        )
+        .unwrap();
+        fail(args(&invalid), "invalid JSON record");
+        let _ = std::fs::remove_dir_all(&release);
+        fail(args(&dataset), "regular directory");
+        std::fs::create_dir(&release).unwrap();
+        std::fs::write(release.join("release.json"), "{}").unwrap();
+        fail(args(&dataset), "invalid release manifest");
+    }
+}
+
 #[test]
 fn development_confidence_cli_distinguishes_support_failure_and_invalid_input() {
     let fixture = Fixture::new();

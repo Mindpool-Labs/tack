@@ -35,6 +35,101 @@ fn reference_pack_file_validates_and_binds_as_uncalibrated() {
     assert!(!loaded.calibrated());
     let packs = read_pack_dir(&root).unwrap();
     assert!(packs.iter().any(|pack| pack.pack_id == "triage-ci-v1"));
+    let stage = packs
+        .into_iter()
+        .find(|pack| pack.pack_id == "agent-stage-signals-v1")
+        .unwrap();
+    assert!(!bind_pack(stage, &identity(MODEL, None))
+        .unwrap()
+        .calibrated());
+}
+
+fn fit_model(input_format: &str, score_format: &str) -> tack_core::CalibrationModel {
+    tack_core::CalibrationModel {
+        model: "qwen3-4b-instruct-2507".into(),
+        revision: "r".into(),
+        weights_sha256: "1".repeat(64),
+        tokenizer_sha256: "2".repeat(64),
+        template_sha256: "3".repeat(64),
+        system_sha256: "4".repeat(64),
+        training_manifest_sha256: None,
+        input_format: input_format.into(),
+        score_format: score_format.into(),
+        tokenizer_version: "0.23.2".into(),
+        runtime: "candle-0.11.0".into(),
+        device: "cpu".into(),
+        precision: "gguf-q4_k_m-v1".into(),
+        cpu_backend: "candle-gemm".into(),
+    }
+}
+
+#[test]
+fn release_daemons_take_the_score_protocol_from_a_v2_fit_only() {
+    use tack::pack_runner::release_score_format;
+    use tack_runtime::{
+        ScoreFormat, INPUT_FORMAT, INPUT_FORMAT_V2, MARKER_SCORE_FORMAT, SCORE_FORMAT,
+    };
+    assert_eq!(
+        release_score_format(&fit_model(INPUT_FORMAT_V2, MARKER_SCORE_FORMAT)).unwrap(),
+        ScoreFormat::MarkerChoice
+    );
+    assert_eq!(
+        release_score_format(&fit_model(INPUT_FORMAT_V2, SCORE_FORMAT)).unwrap(),
+        ScoreFormat::SequenceLogsum
+    );
+    assert!(
+        release_score_format(&fit_model(INPUT_FORMAT, MARKER_SCORE_FORMAT))
+            .unwrap_err()
+            .0
+            .contains(INPUT_FORMAT_V2)
+    );
+    assert!(release_score_format(&fit_model(INPUT_FORMAT_V2, "tack-marker-choice-v0")).is_err());
+}
+
+#[test]
+fn release_verification_fails_closed_without_a_verified_release() {
+    use tack::pack_runner::verify_release;
+    let scratch = Scratch::new();
+    let missing = scratch.path("missing");
+    assert!(verify_release(&missing, None)
+        .unwrap_err()
+        .0
+        .contains("regular directory"));
+    let empty = scratch.path("empty");
+    std::fs::create_dir(&empty).unwrap();
+    assert!(verify_release(&empty, None)
+        .unwrap_err()
+        .0
+        .contains("release manifest"));
+    std::fs::write(empty.join("release.json"), "{}").unwrap();
+    assert!(verify_release(&empty, None)
+        .unwrap_err()
+        .0
+        .contains("invalid release manifest"));
+}
+
+#[test]
+fn release_verification_checks_an_external_manifest_pin_before_parsing() {
+    use sha2::{Digest, Sha256};
+    use tack::pack_runner::verify_release;
+    let scratch = Scratch::new();
+    let dir = scratch.path("release");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("release.json"), "{}").unwrap();
+    let pin = format!("{:x}", Sha256::digest(b"{}"));
+    // A matching pin admits the bytes; parsing then rejects the manifest itself.
+    let matching = verify_release(&dir, Some(&pin)).unwrap_err().0;
+    assert!(matching.contains("invalid release manifest"), "{matching}");
+    assert!(verify_release(&dir, Some(&"0".repeat(64)))
+        .unwrap_err()
+        .0
+        .contains("external pin"));
+    for malformed in [pin.to_uppercase(), pin[..63].to_string(), "z".repeat(64)] {
+        assert!(verify_release(&dir, Some(&malformed))
+            .unwrap_err()
+            .0
+            .contains("lowercase SHA-256"));
+    }
 }
 
 #[test]

@@ -89,7 +89,7 @@ fn weights() -> Vec<(String, String, Vec<usize>, Vec<f32>)> {
     out
 }
 
-fn f32_model() -> Model {
+pub(super) fn f32_model() -> Model {
     let cfg: qwen3::Config = serde_json::from_str(CONFIG).unwrap();
     let tensors: HashMap<_, _> = weights()
         .into_iter()
@@ -142,7 +142,7 @@ fn q8_gguf() -> Vec<u8> {
     cursor.into_inner()
 }
 
-fn q8_model() -> Model {
+pub(super) fn q8_model() -> Model {
     let (model, layout) = crate::quantized::backend::load_bytes(
         q8_gguf(),
         CONFIG.as_bytes(),
@@ -546,13 +546,13 @@ fn gguf_tensor_byte_spans_must_lie_inside_the_file_and_apart() {
     assert!(failure.contains("outside the file"), "{failure}");
 }
 
-struct Release {
-    folder: test_support::Folder,
-    base: ModelPin,
-    manifest: ReleaseManifestV1,
+pub(super) struct Release {
+    pub(super) folder: test_support::Folder,
+    pub(super) base: ModelPin,
+    pub(super) manifest: ReleaseManifestV1,
 }
 
-fn release() -> Release {
+pub(super) fn release() -> Release {
     let folder = test_support::folder("release");
     let tokenizer = test_support::tokenizer().to_string(false).unwrap();
     let gguf = q8_gguf();
@@ -611,7 +611,7 @@ fn release() -> Release {
     }
 }
 
-fn artifact(model: CalibrationModel) -> CalibrationArtifact {
+pub(super) fn artifact(model: CalibrationModel) -> CalibrationArtifact {
     CalibrationArtifact {
         format: "tack-calibration-v1".into(),
         split: Split::Calibration,

@@ -79,6 +79,83 @@ fn triage_and_decide_pack_reject_bad_usage_without_a_daemon() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("not running"));
 }
 
+#[test]
+fn verify_rejects_a_missing_or_invalid_release_without_output() {
+    let scratch = Scratch::new();
+    let missing = scratch.path("missing");
+    let empty = scratch.path("empty");
+    std::fs::create_dir(&empty).unwrap();
+    std::fs::write(
+        empty.join("release.json"),
+        r#"{"format":"tack-release-v1"}"#,
+    )
+    .unwrap();
+    for dir in [&missing, &empty] {
+        let output = tack(&["verify", dir.to_str().unwrap()]);
+        assert_eq!(output.status.code(), Some(1), "{dir:?}");
+        assert!(output.stdout.is_empty());
+    }
+    let output = tack(&["verify"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("tack verify RELEASE_DIR"));
+}
+
+#[test]
+fn verify_enforces_an_external_manifest_pin_without_output() {
+    use sha2::{Digest, Sha256};
+    let scratch = Scratch::new();
+    let dir = scratch.path("release");
+    std::fs::create_dir(&dir).unwrap();
+    let manifest = br#"{"format":"tack-release-v1"}"#;
+    std::fs::write(dir.join("release.json"), manifest).unwrap();
+    let dir = dir.to_str().unwrap();
+    let pin = format!("{:x}", Sha256::digest(manifest));
+    let other = "0".repeat(64);
+    let failure = |args: &[&str], expected: &str| {
+        let output = tack(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        stderr.into_owned()
+    };
+    // The matching pin passes; the unverified manifest then fails on its own content.
+    let matching = failure(
+        &["verify", dir, "--manifest-sha256", &pin],
+        "invalid release manifest",
+    );
+    assert!(!matching.contains("external pin"));
+    failure(
+        &["verify", "--manifest-sha256", &pin, dir],
+        "invalid release manifest",
+    );
+    failure(
+        &["verify", dir, "--manifest-sha256", &other],
+        "external pin",
+    );
+    failure(
+        &["verify", dir, "--manifest-sha256", &pin.to_uppercase()],
+        "lowercase SHA-256",
+    );
+    failure(&["verify", dir, "--manifest-sha256"], "needs a value");
+    failure(
+        &[
+            "verify",
+            dir,
+            "--manifest-sha256",
+            &pin,
+            "--manifest-sha256",
+            &pin,
+        ],
+        "only once",
+    );
+    failure(&["verify", dir, "--pin", &pin], "unknown option");
+    failure(
+        &["verify", dir, dir],
+        "tack verify RELEASE_DIR [--manifest-sha256 SHA256]",
+    );
+}
+
 #[cfg(not(feature = "server"))]
 #[test]
 fn daemon_start_requires_the_server_feature() {
@@ -97,6 +174,8 @@ fn daemon_start_rejects_bad_options_before_loading_assets() {
         vec!["--queue-depth", "33"],
         vec!["--bogus"],
         vec!["--fit", "missing-fit.json"],
+        vec!["--release", "missing-release", "--fit", "missing-fit.json"],
+        vec!["--release", "a", "--release", "b"],
     ] {
         let mut full = vec!["daemon", "start", "--socket", socket.to_str().unwrap()];
         full.extend(args.iter().copied());

@@ -84,7 +84,7 @@ Replace compile-time `include_str!("triage_request.json")` with external, schema
 
 ### 1.4 Clean Developer CLI vs Research Lab Separation
 - **Shippable developer commands (`tack`)**:
-  - `tack verify <release-dir>`
+  - `tack verify <release-dir> [--manifest-sha256 <sha256>]`
   - `tack daemon start|stop|status`
   - `tack decide --pack <id>|--input <file>`
   - `tack triage --diagnostic <text|file>`

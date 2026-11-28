@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "pack_id": "agent-stage-signals-v1",
+  "description": "Classify the observable outcome of one coding-agent step into a stage and fail-closed Bowline stage signals.",
+  "allow_uncalibrated": true,
+  "default_controls": {
+    "stage": {
+      "minimum_top_probability": 0.8,
+      "minimum_margin": 0.2
+    }
+  },
+  "questions": {
+    "stage": {
+      "type": "choice",
+      "instructions": "Select the single stage that describes the observable outcome of the most recent agent step. Use only the step's actions and results. Select the insufficient or contradictory evidence label when no other label clearly fits.",
+      "options": [
+        {
+          "id": "exploration",
+          "description": "The step read, searched, listed, or inspected files, documentation, or state without changing them."
+        },
+        {
+          "id": "write",
+          "description": "The step created or edited source, test, or configuration files, and no verification of the edit has run yet."
+        },
+        {
+          "id": "test-passed",
+          "description": "The step ran a test, build, lint, or other verification command, and every check passed."
+        },
+        {
+          "id": "test-failed",
+          "description": "The step ran a test, build, lint, or other verification command, and at least one check failed."
+        },
+        {
+          "id": "tool-error",
+          "description": "A tool or command could not run for a runtime or environment reason, such as invalid arguments, a missing binary, a network failure or timeout, or a missing build prerequisite."
+        },
+        {
+          "id": "no-progress",
+          "description": "The step repeated an earlier action or result without new information, or the agent is stalled or looping."
+        },
+        {
+          "id": "critical-error",
+          "description": "The step met a destructive or data-loss risk, or any security, policy, permission, or sandbox refusal or risk, that needs a more capable model or a human."
+        },
+        {
+          "id": "context-pressure",
+          "description": "The step reports that the context window is near its limit, or that large output was truncated."
+        },
+        {
+          "id": "unclear",
+          "description": "The evidence is insufficient or contradictory."
+        }
+      ]
+    }
+  },
+  "bowline_signal_map": {
+    "schema_version": 1,
+    "question_id": "stage",
+    "on_selected": {
+      "exploration": ["exploration"],
+      "write": ["write"],
+      "test-passed": ["test-passed"],
+      "test-failed": ["test-failed"],
+      "tool-error": ["tool-error"],
+      "no-progress": ["no-progress"],
+      "critical-error": ["critical-error"],
+      "context-pressure": ["context-pressure"],
+      "unclear": ["no-progress"]
+    },
+    "on_uncertain": ["no-progress"]
+  }
+}

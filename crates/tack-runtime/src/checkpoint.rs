@@ -1,7 +1,8 @@
 use super::{
     answer_text, checked_file, error, normalize_scores, prefix_token_ids_sha256,
-    token_log_probability, validate_sequence_budget, DeviceSelection, LocalTokenizer, PrefixCache,
-    PrefixCacheLimits, PrefixCacheStats, PrefixKey, PreparedInput, PreparedQuestion, SCORE_FORMAT,
+    token_log_probabilities, token_log_probability, validate_sequence_budget, DeviceSelection,
+    LocalTokenizer, PrefixCache, PrefixCacheLimits, PrefixCacheStats, PrefixKey, PreparedInput,
+    PreparedQuestion, ScoreFormat,
 };
 use candle_core::{safetensors::BufferedSafetensors, DType, Device, Shape, Tensor};
 use candle_nn::{var_builder::SimpleBackend, Init, VarBuilder};
@@ -581,6 +582,12 @@ impl KvLayout {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Model forward passes on this thread, so tests can count scoring work.
+    pub(crate) static FORWARD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Pinned Qwen ConcatKvCache, quantized Interleaved caches, and Llama Cache append by
 // allocating new tensors. Clones share immutable weights and prefix tensors; each branch
 // replaces its own cache. The quantized CPU raw cache is a Vec that a clone copies.
@@ -611,6 +618,8 @@ impl Model {
         }
     }
     fn forward(&mut self, ids: &[u32], offset: usize) -> Result<Vec<f32>, ValidationError> {
+        #[cfg(test)]
+        FORWARD_CALLS.with(|calls| calls.set(calls.get() + 1));
         let device = match self {
             Self::Qwen(_, device, _)
             | Self::Quantized(_, device, _)
@@ -817,6 +826,56 @@ impl LocalTokenizer {
             let prepared = self.prepare(request)?;
             let mut questions = Vec::new();
             for input in &prepared.questions {
+                if self.score_format == ScoreFormat::MarkerChoice {
+                    let markers = input
+                        .markers
+                        .as_ref()
+                        .ok_or_else(|| error("marker scoring needs prepared markers"))?;
+                    let labels = request.questions[&input.question_id].labels();
+                    answers += labels.len();
+                    if answers > max_answers {
+                        return Err(error(format!(
+                            "scoring supports at most {max_answers} answer sequences"
+                        )));
+                    }
+                    if markers.len() != labels.len()
+                        || labels
+                            .iter()
+                            .zip(markers)
+                            .any(|(label, marker)| *label != marker.label_id)
+                    {
+                        return Err(error("prepared markers differ from question labels"));
+                    }
+                    // One marker token follows the prompt; one prefill serves every label.
+                    validate_sequence_budget(input.token_count, 1, context)?;
+                    token_work += input.token_count + 1;
+                    if token_work > 100_000_000 {
+                        return Err(error("scoring exceeds the 100 million token-work limit"));
+                    }
+                    let mut unique = BTreeSet::new();
+                    if markers.iter().any(|marker| {
+                        special.contains(&marker.token_id) || !unique.insert(marker.token_id)
+                    }) {
+                        return Err(error("markers must be distinct non-special tokens"));
+                    }
+                    questions.push(ScoredQuestion {
+                        question_id: input.question_id.clone(),
+                        labels: markers
+                            .iter()
+                            .map(|marker| LabelScore {
+                                label_id: marker.label_id.clone(),
+                                answer_text: marker.marker.clone(),
+                                token_ids: vec![marker.token_id],
+                                target_logits: Vec::new(),
+                                token_log_probabilities: Vec::new(),
+                                log_score: 0.0,
+                                probability: 0.0,
+                            })
+                            .collect(),
+                        top_label: String::new(),
+                    });
+                    continue;
+                }
                 let mut labels = Vec::new();
                 let mut unique = BTreeSet::new();
                 for id in request.questions[&input.question_id].labels() {
@@ -898,7 +957,7 @@ impl LocalTokenizer {
             weights_sha256: self.weights_identity()?,
             tokenizer_sha256: self.pin.files["tokenizer.json"].sha256.clone(),
             template_sha256: self.template_sha256.clone(),
-            system_sha256: super::digest(super::SYSTEM.as_bytes()),
+            system_sha256: super::digest(self.system().as_bytes()),
             training_manifest_sha256: self
                 .trained
                 .as_ref()
@@ -909,7 +968,7 @@ impl LocalTokenizer {
                         .and_then(|release| release.training_manifest_sha256.clone())
                 }),
             input_format: self.input_format.name().into(),
-            score_format: SCORE_FORMAT.into(),
+            score_format: self.score_format.name().into(),
             tokenizer_version: super::TOKENIZER_VERSION.into(),
             runtime: "candle-0.11.0".into(),
             device: self.device.name().into(),
@@ -1386,6 +1445,18 @@ impl LocalTokenizer {
                 for (prepared, question) in
                     input.prepared.questions.iter().zip(&mut input.questions)
                 {
+                    if self.score_format == ScoreFormat::MarkerChoice {
+                        let logits = if reuse_prefix {
+                            let shared =
+                                cache.as_deref_mut().map(|cache| (cache, identity.as_str()));
+                            self.prefill(model, prepared, shared)?
+                        } else {
+                            model.reset();
+                            model.forward(&prepared.token_ids, 0)?
+                        };
+                        Self::score_markers(&logits, question)?;
+                        continue;
+                    }
                     let prefix = if reuse_prefix {
                         let shared = cache.as_deref_mut().map(|cache| (cache, identity.as_str()));
                         let logits = self.prefill(model, prepared, shared)?;
@@ -1412,22 +1483,7 @@ impl LocalTokenizer {
                         }
                         label.log_score = label.token_log_probabilities.iter().sum();
                     }
-                    let scores: Vec<_> = question
-                        .labels
-                        .iter()
-                        .map(|label| label.log_score)
-                        .collect();
-                    let probabilities = normalize_scores(&scores)?;
-                    let mut top = 0;
-                    for (index, (label, probability)) in
-                        question.labels.iter_mut().zip(probabilities).enumerate()
-                    {
-                        label.probability = probability;
-                        if scores[index] > scores[top] {
-                            top = index;
-                        }
-                    }
-                    question.top_label = question.labels[top].label_id.clone();
+                    Self::normalize_question(question)?;
                 }
                 if progress.is_some() && ((case_index + 1) % 10 == 0 || case_index + 1 == total) {
                     eprintln!(
@@ -1438,7 +1494,7 @@ impl LocalTokenizer {
                 }
             }
             Ok(ScoredBatch {
-                format: SCORE_FORMAT,
+                format: self.score_format.name(),
                 runtime: "candle-0.11.0",
                 device: self.device.name(),
                 precision: self.precision().to_owned(),
@@ -1452,8 +1508,55 @@ impl LocalTokenizer {
         model.reset();
         result
     }
+
+    /// Every marker log-probability comes from the one logits row after the last prompt
+    /// token. No label runs a suffix forward pass.
+    fn score_markers(logits: &[f32], question: &mut ScoredQuestion) -> Result<(), ValidationError> {
+        let targets = question
+            .labels
+            .iter()
+            .map(|label| match label.token_ids.as_slice() {
+                [id] => Ok(*id),
+                _ => Err(error("a marker label needs exactly one token")),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let log_probabilities = token_log_probabilities(logits, &targets)?;
+        for ((label, target), lp) in question
+            .labels
+            .iter_mut()
+            .zip(targets)
+            .zip(log_probabilities)
+        {
+            label.target_logits.push(logits[target as usize]);
+            label.token_log_probabilities.push(lp);
+            label.log_score = lp;
+        }
+        Self::normalize_question(question)
+    }
+
+    fn normalize_question(question: &mut ScoredQuestion) -> Result<(), ValidationError> {
+        let scores: Vec<_> = question
+            .labels
+            .iter()
+            .map(|label| label.log_score)
+            .collect();
+        let probabilities = normalize_scores(&scores)?;
+        let mut top = 0;
+        for (index, (label, probability)) in
+            question.labels.iter_mut().zip(probabilities).enumerate()
+        {
+            label.probability = probability;
+            if scores[index] > scores[top] {
+                top = index;
+            }
+        }
+        question.top_label = question.labels[top].label_id.clone();
+        Ok(())
+    }
 }
 
+#[cfg(test)]
+mod marker_tests;
 #[cfg(test)]
 mod prefix_tests;
 
@@ -2194,6 +2297,8 @@ mod tests {
                 trained: None,
                 release: None,
                 input_format: crate::InputFormat::V1,
+                score_format: ScoreFormat::SequenceLogsum,
+                markers: Vec::new(),
                 device: DeviceSelection::Cpu,
                 device_report: DeviceSelection::Cpu.explicit_report(),
             }

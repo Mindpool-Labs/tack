@@ -36,9 +36,9 @@ pub use pack::{
     PACK_SCHEMA_VERSION, SIGNAL_MAP_SCHEMA_VERSION,
 };
 pub use thresholds::{
-    development_confidence_support, load_threshold_selection, select_confidence_thresholds,
-    DevelopmentConfidenceSupport, ModeThresholds, ThresholdGroup, ThresholdRequirements,
-    ThresholdSelection,
+    break_even_selective_accuracy, development_confidence_support, load_threshold_selection,
+    select_confidence_thresholds, DevelopmentConfidenceSupport, ModeThresholds, ThresholdGroup,
+    ThresholdRequirements, ThresholdSelection,
 };
 pub use uncertainty::{family_uncertainty, FamilyCounts, FamilyUncertainty, ProbabilityInterval};
 

@@ -472,6 +472,78 @@ pub fn run_decide(
     prepare_decide(&*backend, request, caller)?.run(backend)
 }
 
+/// Verify a quantized release directory: the manifest, every pinned metadata file, and the
+/// exact `model.gguf` bytes. Loads no tensors. The result is identity evidence only; a
+/// release never claims accepted quality.
+///
+/// With `manifest_sha256`, the `release.json` bytes must match that caller-held digest
+/// before they are parsed. Without it, `release.json` vouches for its own GGUF hash and
+/// lineage fields. The output names exactly what was checked.
+pub fn verify_release(
+    dir: &Path,
+    manifest_sha256: Option<&str>,
+) -> Result<serde_json::Value, ValidationError> {
+    let local = match manifest_sha256 {
+        Some(pin) => tack_runtime::LocalTokenizer::load_release_pinned(dir, pin)?,
+        None => tack_runtime::LocalTokenizer::load_release(dir)?,
+    };
+    let release = local.verify_release_weights()?;
+    if release.quality_accepted {
+        return Err(invalid("a release must not claim accepted quality"));
+    }
+    let externally_pinned = manifest_sha256.is_some();
+    let mut checks = Vec::new();
+    if externally_pinned {
+        checks.push("release-manifest-sha256-matches-external-pin");
+    }
+    checks.extend([
+        "release-manifest-matches-builtin-base-pins",
+        "metadata-file-size-and-sha256",
+        "no-unpinned-weight-files",
+        "model-gguf-size-and-sha256",
+    ]);
+    serde_json::to_value(serde_json::json!({
+        "format": "tack-release-verification-v1",
+        "verified": true,
+        "checks": checks,
+        "release_manifest_externally_pinned": externally_pinned,
+        "model": local.model(),
+        "revision": local.revision(),
+        "release": release,
+    }))
+    .map_err(|_| invalid("cannot serialize release verification"))
+}
+
+/// The score protocol a release daemon uses for `fit`. Release daemons always use v2
+/// prompts, so their static prefixes are cached; a fit made for another prompt layout
+/// or an unknown score protocol is rejected before any asset is read.
+pub fn release_score_format(
+    fit_model: &CalibrationModel,
+) -> Result<tack_runtime::ScoreFormat, ValidationError> {
+    if fit_model.input_format != tack_runtime::INPUT_FORMAT_V2 {
+        return Err(invalid(format!(
+            "a release daemon needs a confidence fit bound to {}",
+            tack_runtime::INPUT_FORMAT_V2
+        )));
+    }
+    tack_runtime::ScoreFormat::parse(&fit_model.score_format)
+}
+
+/// Load a quantized release for a daemon with v2 prompts and the score protocol of `fit`.
+/// The fit must then match the full release identity. Loads no tensors.
+#[cfg(feature = "checkpoint")]
+pub fn load_release_for_fit(
+    dir: &Path,
+    fit: &tack_runtime::ConfidenceFit,
+) -> Result<tack_runtime::LocalTokenizer, ValidationError> {
+    let score_format = release_score_format(&fit.calibration.model)?;
+    let local = tack_runtime::LocalTokenizer::load_release(dir)?
+        .with_input_format(tack_runtime::InputFormat::V2)?
+        .with_score_format(score_format)?;
+    fit.validate(&local.calibration_model()?)?;
+    Ok(local)
+}
+
 /// Backend over the pinned local runtime with one fixed confidence fit.
 #[cfg(feature = "checkpoint")]
 pub struct RuntimeBackend {
