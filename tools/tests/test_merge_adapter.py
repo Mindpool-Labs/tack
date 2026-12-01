@@ -224,6 +224,31 @@ class MergeAdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unverified'):
                 fixture.run()
 
+    def test_warmstart_export_merges_identically_and_unknown_formats_fail(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root)
+            plain, _ = fixture.run('plain')
+            fixture.write_adapter((fixture.export / merge.ADAPTER_FILE_NAME).read_bytes(),
+                                  {'format': 'tack-lora-warmstart-training-v1'})
+            warm, _ = fixture.run('warm')
+            self.assertEqual(warm['files'], plain['files'])
+            self.assertEqual(warm['merged_weights_sha256'], plain['merged_weights_sha256'])
+            raw = (fixture.export / 'training.json').read_bytes()
+            self.assertEqual(warm['training_manifest_sha256'], hashlib.sha256(raw).hexdigest())
+            self.assertNotEqual(warm['training_manifest_sha256'], plain['training_manifest_sha256'])
+        for changes, message in [
+                ({'format': 'tack-lora-warmstart-training-v2'}, 'LoRA training export'),
+                ({'format': 'TACK-LORA-TRAINING-V1'}, 'LoRA training export'),
+                ({'format': None}, 'LoRA training export'),
+                ({'format': 'tack-lora-warmstart-training-v1', 'calibrated': True}, 'uncalibrated'),
+                ({'format': 'tack-lora-warmstart-training-v1', 'quality_accepted': 0}, 'unaccepted')]:
+            with self.subTest(changes), tempfile.TemporaryDirectory() as root:
+                fixture = Fixture(root)
+                fixture.write_adapter((fixture.export / merge.ADAPTER_FILE_NAME).read_bytes(), changes)
+                with self.assertRaisesRegex(ValueError, message):
+                    fixture.run()
+                self.assertEqual(sorted(path.name for path in Path(root).iterdir()), ['export', 'models.json'])
+
     def test_rejects_adapter_with_missing_or_misshaped_tensors(self):
         layer = 'model.layers.0.self_attn'
         full = [(f'{layer}.q_proj.lora_A', 'F32', [2, 4], f32(Q_A)),
