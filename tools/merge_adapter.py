@@ -28,6 +28,8 @@ import model_assets
 
 
 MERGED_FORMAT = 'tack-merged-checkpoint-v1'
+# Warm-start exports carry the same pinned adapter, base, and file contract.
+TRAINING_FORMATS = ('tack-lora-training-v1', 'tack-lora-warmstart-training-v1')
 ADAPTER_FORMAT = 'tack-qwen3-lora-v1'
 ADAPTER_FILE_NAME = 'adapter.safetensors'
 MANIFEST_FILE_NAME = 'merged.json'
@@ -341,17 +343,24 @@ def read_record(export):
     raw = read_regular(export / 'training.json', MAX_RECORD_BYTES)
     record = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object)
     require(isinstance(record, dict), 'invalid training record')
-    require(record.get('format') == 'tack-lora-training-v1', 'merge needs a LoRA training export')
+    require(record.get('format') in TRAINING_FORMATS, 'merge needs a LoRA training export')
     require(record.get('quality_accepted') is False and record.get('calibrated') is False,
             'training export must be uncalibrated and unaccepted')
     return record, hashlib.sha256(raw).hexdigest()
 
 
-def merge_export(export, output, manifest_path=model_assets.MANIFEST, backend=None):
-    export, output = Path(export), Path(output)
+class ExportPlan:
+    """A verified training export: every pin, shape, and adapter value is checked."""
+
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+
+def load_export(export, manifest_path=model_assets.MANIFEST, backend=None):
+    """Verify a training export before any output exists. Base shards are read later."""
+    export = Path(export)
     backend = backend or default_backend()
     require(not export.is_symlink() and export.is_dir(), 'export must be a regular directory')
-    require(not output.exists() and not output.is_symlink(), 'output directory must not exist')
     record, record_sha256 = read_record(export)
     adapter = validate_adapter_config(record.get('adapter'))
     manifest = model_assets.load_manifest(Path(manifest_path))
@@ -391,15 +400,77 @@ def merge_export(export, output, manifest_path=model_assets.MANIFEST, backend=No
     for name, (_, _, data) in adapter_tensors.items():
         require(backend.nonfinite(data) == 0, f'adapter contains nonfinite values: {name}')
 
-    scale = adapter['alpha'] / adapter['rank']
     shards = model_assets.weight_files(pin)
     sharded = shards != ['model.safetensors']
     if sharded:
         model_assets.inspect_sharded_index(export, pin)
+    return ExportPlan(export=export, backend=backend, record=record, record_sha256=record_sha256,
+                      adapter=adapter, pin=pin, base_weights_sha256=base_weights_sha256,
+                      adapter_pin=adapter_pin, config_bytes=config_bytes, targets=targets,
+                      adapter_tensors=adapter_tensors, scale=adapter['alpha'] / adapter['rank'],
+                      shards=shards, sharded=sharded)
+
+
+def merged_tensors(plan, tensors, merged_names):
+    """Yield (name, shape, F32 bytes) in sorted name order, one tensor at a time.
+
+    Target weights get the scaled LoRA delta; every other tensor is widened exactly.
+    Each merged target name is appended to merged_names.
+    """
+    backend, targets, adapter_tensors = plan.backend, plan.targets, plan.adapter_tensors
+    for name in sorted(tensors):
+        dtype, shape, data = tensors[name]
+        data = to_f32(dtype, data)
+        prefix = name[:-len('.weight')] if name.endswith('.weight') else None
+        if prefix in targets:
+            require(shape == targets[prefix][0], f'base target shape differs: {name}')
+            rows, cols = shape
+            data = backend.merge(data, rows, cols,
+                                 bytes(adapter_tensors[f'{prefix}.lora_A'][2]),
+                                 bytes(adapter_tensors[f'{prefix}.lora_B'][2]),
+                                 plan.adapter['rank'], plan.scale)
+            merged_names.append(name)
+        bad = backend.nonfinite(data)
+        require(bad == 0, f'merged checkpoint has {bad} nonfinite values in {name}')
+        yield name, shape, data
+
+
+def merged_manifest(plan, out_files, merged_names):
+    """The canonical merged.json value for the given output file pins."""
+    require(sorted(merged_names) == sorted(f'{prefix}.weight' for prefix in plan.targets),
+            'base checkpoint lacks an adapter target weight')
+    adapter, adapter_pin = plan.adapter, plan.adapter_pin
+    return {
+        'format': MERGED_FORMAT,
+        'base_model': plan.record['base_model'],
+        'base_revision': plan.pin['revision'],
+        'base_weights_sha256': plan.base_weights_sha256,
+        'adapter': {'config': adapter, 'sha256': adapter_pin['sha256'],
+                    'size': adapter_pin['size']},
+        'source_weights_sha256': effective_weights_sha256(
+            plan.base_weights_sha256, adapter_pin['sha256'], adapter),
+        'training_manifest_sha256': plan.record_sha256,
+        'arithmetic': plan.backend.name,
+        'dtype': 'F32',
+        'merged_tensors': sorted(merged_names),
+        'nonfinite_values': 0,
+        'files': dict(sorted(out_files.items())),
+        'merged_weights_sha256': model_assets.weights_sha256({'files': out_files}),
+        'forward_parity_checked': False,
+        'quality_accepted': False,
+    }
+
+
+def merge_export(export, output, manifest_path=model_assets.MANIFEST, backend=None):
+    export, output = Path(export), Path(output)
+    require(not export.is_symlink() and export.is_dir(), 'export must be a regular directory')
+    require(not output.exists() and not output.is_symlink(), 'output directory must not exist')
+    plan = load_export(export, manifest_path, backend)
+    pin = plan.pin
     produced, merged_names, out_files, payload = {}, [], {}, 0
     destination = OutputDirectory(output)
     try:
-        for shard in shards:
+        for shard in plan.shards:
             raw = read_regular(export / shard, MAX_SHARD_BYTES, pin['files'][shard])
             tensors = parse_safetensors(raw)
             for name in tensors:
@@ -410,57 +481,22 @@ def merge_export(export, output, manifest_path=model_assets.MANIFEST, backend=No
 
             def chunks(tensors=tensors, header=header, sizes=sizes):
                 yield header
-                for name in sorted(tensors):
-                    dtype, shape, data = tensors[name]
-                    data = to_f32(dtype, data)
-                    prefix = name[:-len('.weight')] if name.endswith('.weight') else None
-                    if prefix in targets:
-                        require(shape == targets[prefix][0], f'base target shape differs: {name}')
-                        rows, cols = shape
-                        data = backend.merge(data, rows, cols,
-                                             bytes(adapter_tensors[f'{prefix}.lora_A'][2]),
-                                             bytes(adapter_tensors[f'{prefix}.lora_B'][2]),
-                                             adapter['rank'], scale)
-                        merged_names.append(name)
-                    bad = backend.nonfinite(data)
-                    require(bad == 0, f'merged checkpoint has {bad} nonfinite values in {name}')
+                for name, _, data in merged_tensors(plan, tensors, merged_names):
                     require(len(data) == sizes[name], f'merged tensor size differs: {name}')
                     yield data
 
             out_files[shard] = destination.write(shard, chunks(), 'weights')
             payload += size
             del raw, tensors
-        require(sorted(merged_names) == sorted(f'{prefix}.weight' for prefix in targets),
-                'base checkpoint lacks an adapter target weight')
         for name, base_pin in sorted(pin['files'].items()):
             if base_pin['role'] != 'metadata' or name == INDEX_FILE_NAME:
                 continue
             content = read_regular(export / name, model_assets.METADATA_LIMIT, base_pin)
             out_files[name] = destination.write(name, [content], 'metadata')
-        if sharded:
-            index = canonical_json({'metadata': {'total_size': payload},
-                                    'weight_map': dict(sorted(produced.items()))})
-            out_files[INDEX_FILE_NAME] = destination.write(INDEX_FILE_NAME, [index], 'metadata')
-        merged_identity = model_assets.weights_sha256({'files': out_files})
-        result = {
-            'format': MERGED_FORMAT,
-            'base_model': record['base_model'],
-            'base_revision': pin['revision'],
-            'base_weights_sha256': base_weights_sha256,
-            'adapter': {'config': adapter, 'sha256': adapter_pin['sha256'],
-                        'size': adapter_pin['size']},
-            'source_weights_sha256': effective_weights_sha256(
-                base_weights_sha256, adapter_pin['sha256'], adapter),
-            'training_manifest_sha256': record_sha256,
-            'arithmetic': backend.name,
-            'dtype': 'F32',
-            'merged_tensors': sorted(merged_names),
-            'nonfinite_values': 0,
-            'files': dict(sorted(out_files.items())),
-            'merged_weights_sha256': merged_identity,
-            'forward_parity_checked': False,
-            'quality_accepted': False,
-        }
+        if plan.sharded:
+            out_files[INDEX_FILE_NAME] = destination.write(
+                INDEX_FILE_NAME, [merged_index(payload, produced)], 'metadata')
+        result = merged_manifest(plan, out_files, merged_names)
         content = canonical_json(result)
         destination.write(MANIFEST_FILE_NAME, [content], 'manifest')
     except BaseException:
@@ -468,6 +504,12 @@ def merge_export(export, output, manifest_path=model_assets.MANIFEST, backend=No
         raise
     destination.close()
     return result, hashlib.sha256(content).hexdigest()
+
+
+def merged_index(payload, produced):
+    """Canonical safetensors index bytes for a regenerated F32 sharded checkpoint."""
+    return canonical_json({'metadata': {'total_size': payload},
+                           'weight_map': dict(sorted(produced.items()))})
 
 
 def main(argv=None):
