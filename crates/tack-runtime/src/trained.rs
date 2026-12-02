@@ -1,7 +1,7 @@
 //! Integrity checks for local training exports. These checks do not attest training or quality.
 use super::{
     adapter, checked_file, digest, error, AdapterConfig, AdapterPin, FilePin, LocalTokenizer,
-    Manifest, ModelPin, INPUT_FORMAT,
+    Manifest, ModelPin, INPUT_FORMAT, INPUT_FORMAT_V2,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Read, path::Path};
@@ -93,6 +93,9 @@ struct TrainingRecord {
     last_step_nll: f64,
     files: BTreeMap<String, ExportFile>,
 }
+
+/// Marker-choice training reads one marker token per label from v2 prompts.
+const MARKER_CHOICE_OBJECTIVE: &str = "marker-choice-distribution-nll-v1";
 
 fn require(condition: bool, message: &str) -> Result<(), ValidationError> {
     if condition {
@@ -217,13 +220,18 @@ fn validate_record(record: &TrainingRecord, base: &ModelPin) -> Result<(), Valid
             "invalid public order training schedule",
         )?;
     }
+    // Each objective is bound to the one prompt layout that its training used.
+    let expected_input_format = match record.objective.as_str() {
+        MARKER_CHOICE_OBJECTIVE => Some(INPUT_FORMAT_V2),
+        "complete-answer-token-nll-sum-v1" | "complete-candidate-distribution-nll-v1" => {
+            Some(INPUT_FORMAT)
+        }
+        "public-answer-synthetic-candidate-nll-v1" if adapted => Some(INPUT_FORMAT),
+        _ => None,
+    };
     require(
-        record.input_format == INPUT_FORMAT
+        expected_input_format == Some(record.input_format.as_str())
             && record.record_digest_encoding == "python-json-sort-keys-array-v1"
-            && (matches!(
-                record.objective.as_str(),
-                "complete-answer-token-nll-sum-v1" | "complete-candidate-distribution-nll-v1"
-            ) || (adapted && record.objective == "public-answer-synthetic-candidate-nll-v1"))
             && (matches!(record.device.as_str(), "cpu" | "mps")
                 || (adapted && record.device == "cuda"))
             && record.precision == "f32",
@@ -781,6 +789,100 @@ mod tests {
         );
         record.objective = "unknown-objective".into();
         assert!(validate_record(&record, &f.pin).is_err());
+    }
+
+    #[test]
+    fn marker_choice_objective_requires_v2_and_legacy_objectives_require_v1() {
+        let f = Fixture::new();
+        let mut record: TrainingRecord = serde_json::from_value(f.record.clone()).unwrap();
+        record.objective = MARKER_CHOICE_OBJECTIVE.into();
+        record.input_format = INPUT_FORMAT_V2.into();
+        assert!(
+            validate_record(&record, &f.pin).is_ok(),
+            "rejected marker-choice with v2"
+        );
+        record.input_format = INPUT_FORMAT.into();
+        assert!(
+            validate_record(&record, &f.pin)
+                .unwrap_err()
+                .0
+                .contains("unsupported training format or objective"),
+            "accepted marker-choice with v1"
+        );
+        for objective in [
+            "complete-answer-token-nll-sum-v1",
+            "complete-candidate-distribution-nll-v1",
+        ] {
+            record.objective = objective.into();
+            record.input_format = INPUT_FORMAT_V2.into();
+            assert!(
+                validate_record(&record, &f.pin).is_err(),
+                "accepted {objective} with v2"
+            );
+            record.input_format = INPUT_FORMAT.into();
+            assert!(
+                validate_record(&record, &f.pin).is_ok(),
+                "rejected {objective} with v1"
+            );
+        }
+        record.objective = MARKER_CHOICE_OBJECTIVE.into();
+        record.input_format = "tack-single-question-json-label-v3".into();
+        assert!(validate_record(&record, &f.pin).is_err());
+    }
+
+    #[test]
+    fn marker_choice_adapter_record_requires_v2_and_rejects_a_schedule() {
+        let mut f = Fixture::new();
+        f.pin.model_type = "qwen3".into();
+        f.record["format"] = json!("tack-lora-training-v1");
+        f.record["adapter"] = json!({"format":"tack-qwen3-lora-v1","rank":1,"alpha":2.0,"targets":["q_proj","v_proj"]});
+        f.record["gradient_checkpointing"] = json!(true);
+        f.record["training_code_sha256"] = json!({"check_development_admission.py":"a".repeat(64),"check_forward_parity.py":"b".repeat(64),"lora.py":"c".repeat(64),"model_assets.py":"d".repeat(64),"train_local.py":"e".repeat(64)});
+        f.record["files"]["adapter.safetensors"] = json!({"size":1,"sha256":"c".repeat(64)});
+        f.record["files"]["model.safetensors"]["sha256"] =
+            json!(f.pin.files["model.safetensors"].sha256);
+        let mut check = |objective: &str, input_format: &str, accepted: bool| {
+            f.record["objective"] = json!(objective);
+            f.record["input_format"] = json!(input_format);
+            f.write();
+            let (record, _) = read_record(&f.folder).unwrap();
+            assert_eq!(
+                validate_record(&record, &f.pin).is_ok(),
+                accepted,
+                "{objective} with {input_format}"
+            );
+        };
+        check(MARKER_CHOICE_OBJECTIVE, INPUT_FORMAT_V2, true);
+        check(MARKER_CHOICE_OBJECTIVE, INPUT_FORMAT, false);
+        check(
+            "public-answer-synthetic-candidate-nll-v1",
+            INPUT_FORMAT,
+            true,
+        );
+        check(
+            "public-answer-synthetic-candidate-nll-v1",
+            INPUT_FORMAT_V2,
+            false,
+        );
+        check("complete-candidate-distribution-nll-v1", INPUT_FORMAT, true);
+        check(
+            "complete-candidate-distribution-nll-v1",
+            INPUT_FORMAT_V2,
+            false,
+        );
+
+        f.record["objective"] = json!(MARKER_CHOICE_OBJECTIVE);
+        f.record["input_format"] = json!(INPUT_FORMAT_V2);
+        f.record["training_sources"][0]["kind"] = json!("public");
+        f.record["steps"] = json!(2);
+        f.record["training_code_sha256"] = json!({"check_development_admission.py":"a".repeat(64),"check_forward_parity.py":"b".repeat(64),"lora.py":"c".repeat(64),"model_assets.py":"d".repeat(64),"public_order_epochs.py":"e".repeat(64),"train_local.py":"f".repeat(64)});
+        f.record["training_schedule"] = json!({"version":"tack-public-order-two-epoch-v1","unique_question_count":1,"public_count":1,"prepared_view_count":2,"updates":2,"prepared_sha256":"a".repeat(64),"schedule_sha256":"b".repeat(64)});
+        f.write();
+        let (record, _) = read_record(&f.folder).unwrap();
+        assert!(validate_record(&record, &f.pin)
+            .unwrap_err()
+            .0
+            .contains("public order training schedule"));
     }
 
     #[test]

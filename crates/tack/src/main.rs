@@ -56,6 +56,21 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
         [command, rest @ ..] if command == "fit-confidence-release" => {
             return fit_confidence_release(rest)
         }
+        #[cfg(feature = "checkpoint")]
+        [command, rest @ ..] if command == "score-development-release" => {
+            return score_development_release(rest)
+        }
+        #[cfg(feature = "checkpoint")]
+        [command, release, dataset, fit] if command == "score-test-fitted-release" => {
+            let fit = read_confidence_fit(fit)?;
+            let (cases, digest): (Vec<Case>, _) = read_jsonl(dataset)?;
+            validate_dataset(&cases)?;
+            let model = &fit.calibration.model;
+            let local = tack_runtime::LocalTokenizer::load_release(std::path::Path::new(release))?
+                .with_input_format(tack_runtime::InputFormat::parse(&model.input_format)?)?
+                .with_score_format(tack_runtime::ScoreFormat::parse(&model.score_format)?)?;
+            return print_heldout(&local, &cases, digest, &fit);
+        }
         #[cfg(feature = "server")]
         [command, root, model, fit, address] if command == "serve" => {
             let config = server::Config::from_environment(address)?;
@@ -227,14 +242,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             let local = tack_runtime::LocalTokenizer::load(std::path::Path::new(root), model)?;
             println!("{}", serde_json::to_string(&local.check_checkpoint()?)?);
         }
-        [command, root, model, request] if command == "prepare" => {
-            let mut text = String::new();
-            File::open(request)?.take(131_073).read_to_string(&mut text)?;
-            if text.len() > 131_072 { return Err("request exceeds 128 KiB".into()); }
-            let request: tack_core::Request = parse_json(&text).map_err(|_| "invalid request JSON")?;
-            let tokenizer = tack_runtime::LocalTokenizer::load(std::path::Path::new(root), model)?;
-            println!("{}", serde_json::to_string(&tokenizer.prepare(&request)?)?);
-        }
+        [command, rest @ ..] if command == "prepare" => return prepare(rest),
         [command, dataset] if command == "validate" => {
             let (cases, data_digest): (Vec<Case>, _) = read_jsonl(dataset)?;
             let _ = data_digest;
@@ -267,7 +275,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             report.input_sha256 = Some(InputDigests { data: data_digest, predictions: Some(prediction_digest) });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        _ => return Err("usage: tack verify RELEASE_DIR [--manifest-sha256 SHA256] | tack pack validate PACK | tack daemon status|stop [--socket PATH] | tack decide-pack PACK_ID STATE_FILE [--text] [--controls FILE] [--socket PATH] | tack decide --pack PACK_ID STATE_FILE [--text] [--controls FILE] [--socket PATH] | tack triage --diagnostic TEXT [--socket PATH] | tack verify-trained EXPORT | tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS | tack confidence-support-development DATASET PREDICTIONS\nWith --features checkpoint: tack score-test-fitted MODEL_ROOT MODEL DATASET FIT | tack score-test-fitted-trained EXPORT DATASET FIT | tack decide-fitted MODEL_ROOT MODEL INPUT FIT | tack decide-fitted-trained EXPORT INPUT FIT | tack fit-confidence MODEL_ROOT MODEL DATASET REQUIREMENTS | tack fit-confidence-trained EXPORT DATASET REQUIREMENTS | tack fit-confidence-release RELEASE_DIR DATASET REQUIREMENTS [--marker-choice] | tack fit-calibration MODEL_ROOT MODEL DATASET | tack fit-calibration-trained EXPORT DATASET | tack decide-calibrated MODEL_ROOT MODEL INPUT CALIBRATION | tack decide-calibrated-trained EXPORT INPUT CALIBRATION | tack score-development-trained EXPORT DATASET | tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET\nWith --features server: tack serve MODEL_ROOT MODEL FIT ADDRESS | tack serve-trained EXPORT FIT ADDRESS | tack daemon start (--export EXPORT | --model-root ROOT --model MODEL | --release RELEASE_DIR) --fit FIT [--pack PACK]... [--pack-dir DIR] [--socket PATH] [--queue-depth 1..32] [--idle-timeout-secs N] [--http ADDRESS]".into()),
+        _ => return Err("usage: tack verify RELEASE_DIR [--manifest-sha256 SHA256] | tack pack validate PACK | tack daemon status|stop [--socket PATH] | tack decide-pack PACK_ID STATE_FILE [--text] [--controls FILE] [--socket PATH] | tack decide --pack PACK_ID STATE_FILE [--text] [--controls FILE] [--socket PATH] | tack triage --diagnostic TEXT [--socket PATH] | tack verify-trained EXPORT | tack prepare-trained EXPORT REQUEST | tack prepare MODEL_ROOT MODEL REQUEST [--v2] [--marker-choice] | tack validate DATASET | tack uniform DATASET | tack evaluate DATASET PREDICTIONS | tack confidence-support-development DATASET PREDICTIONS\nWith --features checkpoint: tack score-test-fitted MODEL_ROOT MODEL DATASET FIT | tack score-test-fitted-trained EXPORT DATASET FIT | tack score-test-fitted-release RELEASE_DIR DATASET FIT | tack decide-fitted MODEL_ROOT MODEL INPUT FIT | tack decide-fitted-trained EXPORT INPUT FIT | tack fit-confidence MODEL_ROOT MODEL DATASET REQUIREMENTS | tack fit-confidence-trained EXPORT DATASET REQUIREMENTS | tack fit-confidence-release RELEASE_DIR DATASET REQUIREMENTS [--marker-choice] | tack fit-calibration MODEL_ROOT MODEL DATASET | tack fit-calibration-trained EXPORT DATASET | tack decide-calibrated MODEL_ROOT MODEL INPUT CALIBRATION | tack decide-calibrated-trained EXPORT INPUT CALIBRATION | tack score-development-trained EXPORT DATASET | tack score-development-release RELEASE_DIR DATASET [--marker-choice] | tack decide-trained EXPORT INPUT | tack check-checkpoint-trained EXPORT | tack check-forward-trained EXPORT REQUESTS | tack check-forward-cached-trained EXPORT REQUESTS | tack decide MODEL_ROOT MODEL INPUT | tack check-checkpoint MODEL_ROOT MODEL | tack check-forward MODEL_ROOT MODEL REQUESTS | tack check-forward-cached MODEL_ROOT MODEL REQUESTS | tack score-development MODEL_ROOT MODEL DATASET\nWith --features server: tack serve MODEL_ROOT MODEL FIT ADDRESS | tack serve-trained EXPORT FIT ADDRESS | tack daemon start (--export EXPORT | --model-root ROOT --model MODEL | --release RELEASE_DIR) --fit FIT [--pack PACK]... [--pack-dir DIR] [--socket PATH] [--queue-depth 1..32] [--idle-timeout-secs N] [--http ADDRESS]".into()),
     }
     Ok(0)
 }
@@ -538,6 +546,56 @@ fn verify(rest: &[String]) -> CliResult {
         options.one("--manifest-sha256")?,
     )?;
     println!("{}", serde_json::to_string(&report)?);
+    Ok(0)
+}
+
+const PREPARE_USAGE: &str = "tack prepare MODEL_ROOT MODEL REQUEST [--v2] [--marker-choice]";
+
+/// `tack prepare`: render and tokenize one request. Without flags the output is the v1
+/// sequence log-sum layout. `--v2` selects the two-segment layout and `--marker-choice`
+/// selects marker scoring. The request is read and parsed before model assets.
+fn prepare(rest: &[String]) -> CliResult {
+    let options = Options::parse(rest, &[], &["--v2", "--marker-choice"])?;
+    let [root, model, request] = options.positional.as_slice() else {
+        return Err(format!("usage: {PREPARE_USAGE}").into());
+    };
+    let text = read_bounded(request, 131_072, "request")?;
+    let request: tack_core::Request = parse_json(&text).map_err(|_| "invalid request JSON")?;
+    let mut tokenizer = tack_runtime::LocalTokenizer::load(std::path::Path::new(root), model)?;
+    if options.switches.contains("--v2") {
+        tokenizer = tokenizer.with_input_format(tack_runtime::InputFormat::V2)?;
+    }
+    if options.switches.contains("--marker-choice") {
+        tokenizer = tokenizer.with_score_format(tack_runtime::ScoreFormat::MarkerChoice)?;
+    }
+    println!("{}", serde_json::to_string(&tokenizer.prepare(&request)?)?);
+    Ok(0)
+}
+
+#[cfg(feature = "checkpoint")]
+const SCORE_RELEASE_USAGE: &str =
+    "tack score-development-release RELEASE_DIR DATASET [--marker-choice]";
+
+/// Score the development split with a quantized release and the v2 prompts a release
+/// daemon serves. `--marker-choice` selects marker scoring; the default is sequence
+/// log-sum. The data is validated before the release is read.
+#[cfg(feature = "checkpoint")]
+fn score_development_release(rest: &[String]) -> CliResult {
+    let options = Options::parse(rest, &[], &["--marker-choice"])?;
+    let [release, dataset] = options.positional.as_slice() else {
+        return Err(format!("usage: {SCORE_RELEASE_USAGE}").into());
+    };
+    let (cases, data_digest): (Vec<Case>, _) = read_jsonl(dataset)?;
+    validate_dataset(&cases)?;
+    let score_format = if options.switches.contains("--marker-choice") {
+        tack_runtime::ScoreFormat::MarkerChoice
+    } else {
+        tack_runtime::ScoreFormat::SequenceLogsum
+    };
+    let local = tack_runtime::LocalTokenizer::load_release(std::path::Path::new(release))?
+        .with_input_format(tack_runtime::InputFormat::V2)?
+        .with_score_format(score_format)?;
+    print_development(&local, cases, data_digest)?;
     Ok(0)
 }
 

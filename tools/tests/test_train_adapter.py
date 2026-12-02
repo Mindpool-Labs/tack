@@ -696,6 +696,7 @@ class AdapterCliBoundaryTests(unittest.TestCase):
         self.assertEqual(record['training_questions'], 1)
         self.assertEqual(record['objective'],
                          train_local.CANDIDATE_DISTRIBUTION_OBJECTIVE)
+        self.assertEqual(record['input_format'], 'tack-single-question-json-label-v1')
         self.assertEqual(set(record['training_code_sha256']),
                          set(train_adapter.TRAINING_CODE_FILES))
         self.assertEqual(set(record['files']),
@@ -709,6 +710,18 @@ class AdapterCliBoundaryTests(unittest.TestCase):
         self.assertTrue(published)
         self.assertEqual(record['objective'],
                          train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE)
+
+    def test_marker_choice_is_recorded_with_the_v2_input_format(self):
+        result, published, events, record = self.run_mocked_cli(
+            True, objective='marker-choice')
+        self.assertEqual(result, 0)
+        self.assertTrue(published)
+        self.assertEqual(events[-2:], ['verify-trained', 'publish'])
+        self.assertEqual(record['objective'], train_local.MARKER_CHOICE_OBJECTIVE)
+        self.assertEqual(record['input_format'], 'tack-single-question-json-label-v2')
+        self.assertNotIn('training_schedule', record)
+        self.assertEqual(set(record['training_code_sha256']),
+                         set(train_adapter.TRAINING_CODE_FILES))
 
     def test_worker_rejects_3501_examples_before_model_load(self):
         with tempfile.TemporaryDirectory() as temporary:
