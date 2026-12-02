@@ -24,17 +24,27 @@ TRAINING_PROGRESS_INTERVAL = 25
 ANSWER_TOKEN_OBJECTIVE = 'complete-answer-token-nll-sum-v1'
 CANDIDATE_DISTRIBUTION_OBJECTIVE = 'complete-candidate-distribution-nll-v1'
 PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE = 'public-answer-synthetic-candidate-nll-v1'
+MARKER_CHOICE_OBJECTIVE = 'marker-choice-distribution-nll-v1'
 OBJECTIVE_CHOICES = {
     'answer-token': ANSWER_TOKEN_OBJECTIVE,
     'candidate-distribution': CANDIDATE_DISTRIBUTION_OBJECTIVE,
+    'marker-choice': MARKER_CHOICE_OBJECTIVE,
 }
+INPUT_FORMAT = 'tack-single-question-json-label-v1'
+INPUT_FORMAT_V2 = 'tack-single-question-json-label-v2'
 
 
 def validate_objective(objective):
     require(objective in (ANSWER_TOKEN_OBJECTIVE, CANDIDATE_DISTRIBUTION_OBJECTIVE,
-                          PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE),
+                          PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE,
+                          MARKER_CHOICE_OBJECTIVE),
             'unsupported training objective')
     return objective
+
+
+def objective_input_format(objective):
+    """Marker-choice training uses the two-segment v2 prompt; every other objective uses v1."""
+    return INPUT_FORMAT_V2 if validate_objective(objective) == MARKER_CHOICE_OBJECTIVE else INPUT_FORMAT
 
 
 def validate_candidate_answers(answers):
@@ -102,6 +112,34 @@ def validate_candidate_examples(examples):
     for example in examples:
         require(isinstance(example, dict), 'invalid candidate training example')
         validate_candidate_answers(example.get('answers'))
+
+
+def validate_marker_examples(examples):
+    """Each candidate of a marker-choice example is exactly one marker token."""
+    for example in examples:
+        require(isinstance(example, dict), 'invalid marker training example')
+        prompt_ids = example.get('prompt_ids')
+        require(isinstance(prompt_ids, list) and 1 <= len(prompt_ids) <= 2048 and
+                all(type(token) is int and token >= 0 for token in prompt_ids),
+                'invalid marker prompt token IDs')
+        validate_candidate_answers(example.get('answers'))
+        require(all(len(answer['ids']) == 1 for answer in example['answers']),
+                'marker candidate must be exactly one token')
+
+
+def marker_choice_loss(logits, answers):
+    """Target-weighted NLL over the marker tokens of one last-position logit vector."""
+    import torch
+    require(logits.ndim == 1, 'marker loss needs one logit vector')
+    marker_ids = [answer['ids'][0] for answer in answers]
+    require(all(token < logits.shape[0] for token in marker_ids),
+            'marker token ID exceeds the model vocabulary')
+    # Scalar indexing has a deterministic backward pass on every supported device.
+    marker_logits = torch.stack([logits[token] for token in marker_ids])
+    log_probs = torch.nn.functional.log_softmax(marker_logits, dim=0)
+    weights = torch.tensor([answer['weight'] for answer in answers],
+                           dtype=torch.float32, device=logits.device)
+    return -(weights * log_probs).sum()
 
 
 def validate_public_answers(answers):
@@ -186,10 +224,13 @@ def train_loop(model, examples, steps, learning_rate, seed,
             'gradient_checkpointing must be a boolean')
     candidate_distribution = objective == CANDIDATE_DISTRIBUTION_OBJECTIVE
     mixed_objective = objective == PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE
+    marker_choice = objective == MARKER_CHOICE_OBJECTIVE
     if candidate_distribution:
         validate_candidate_examples(examples)
     elif mixed_objective:
         validate_mixed_examples(examples)
+    elif marker_choice:
+        validate_marker_examples(examples)
     schedule = second_by_id = None
     if second_epoch_views is not None:
         import public_order_epochs
@@ -216,7 +257,8 @@ def train_loop(model, examples, steps, learning_rate, seed,
     torch.manual_seed(seed)
     torch.use_deterministic_algorithms(True)
     model.train() if gradient_checkpointing else (
-        model.eval() if candidate_distribution or mixed_objective else model.train())
+        model.eval() if candidate_distribution or mixed_objective or marker_choice
+        else model.train())
     device = next(model.parameters()).device
     trainable_parameters = [parameter for parameter in model.parameters()
                             if parameter.requires_grad]
@@ -227,6 +269,19 @@ def train_loop(model, examples, steps, learning_rate, seed,
     randomizer = random.Random(seed)
     first = last = None
     started = time.monotonic()
+    if marker_choice:
+        config = getattr(model, 'config', None)
+        max_pos = getattr(config, 'max_position_embeddings', None)
+        vocab_size = getattr(config, 'vocab_size', None)
+        for example in examples:
+            if type(max_pos) is int and max_pos > 0:
+                require(len(example['prompt_ids']) + 1 <= max_pos,
+                        'marker prompt exceeds model context')
+            if type(vocab_size) is int and vocab_size > 0:
+                require(all(token < vocab_size for token in example['prompt_ids']),
+                        'marker prompt token ID exceeds the model vocabulary')
+                require(all(answer['ids'][0] < vocab_size for answer in example['answers']),
+                        'marker token ID exceeds the model vocabulary')
     for step in range(steps):
         if schedule is None:
             if step % len(order) == 0:
@@ -240,7 +295,15 @@ def train_loop(model, examples, steps, learning_rate, seed,
         optimizer.zero_grad(set_to_none=True)
         use_candidate_distribution = candidate_distribution or (
             mixed_objective and example['source_kind'] == 'synthetic')
-        if use_candidate_distribution:
+        if marker_choice:
+            tokens = torch.tensor([example['prompt_ids']], dtype=torch.long, device=device)
+            logits = model(input_ids=tokens, use_cache=False,
+                           logits_to_keep=1).logits[0, -1, :].float()
+            loss = marker_choice_loss(logits, example['answers'])
+            require(bool(torch.isfinite(loss)), 'nonfinite marker training loss')
+            loss.backward()
+            question_loss = float(loss.detach())
+        elif use_candidate_distribution:
             answer_nlls = []
             with torch.no_grad():
                 for answer in example['answers']:
@@ -299,6 +362,8 @@ def prepare_examples(binary, directory, key, pin, cases, tokenizer, config, temp
             1 <= max_training_questions <= MAX_SUPPORTED_TRAINING_QUESTIONS,
             f'max_training_questions must be an integer from 1 to {MAX_SUPPORTED_TRAINING_QUESTIONS}')
     validate_objective(objective)
+    marker_choice = objective == MARKER_CHOICE_OBJECTIVE
+    command_flags = ['--v2', '--marker-choice'] if marker_choice else []
     examples = []
     end = tokenizer.token_to_id('<|im_end|>')
     special = {id for id, token in tokenizer.get_added_tokens_decoder().items() if token.special}
@@ -313,18 +378,24 @@ def prepare_examples(binary, directory, key, pin, cases, tokenizer, config, temp
             source_kind = case['source']['kind']
         path = temporary / 'request.json'
         path.write_text(json.dumps(case['request'], ensure_ascii=False), encoding='utf-8')
-        result = subprocess.run([str(binary.resolve()), 'prepare', str(directory.resolve()), key, str(path)],
+        result = subprocess.run([str(binary.resolve()), 'prepare', str(directory.resolve()), key, str(path)] + command_flags,
                                 capture_output=True, text=True, timeout=30)
         require(result.returncode == 0, 'Rust training preparation failed: ' + result.stderr)
         prepared = json.loads(result.stdout, object_pairs_hook=model_assets.unique_object)
         require(prepared['model'] == key and prepared['revision'] == pin['revision'], 'model identity differs')
-        require(prepared['format'] == 'tack-single-question-json-label-v1' and prepared['tokenizer_version'] == '0.23.2', 'input format differs')
+        require(prepared['format'] == objective_input_format(objective) and prepared['tokenizer_version'] == '0.23.2', 'input format differs')
         require(prepared['tokenizer_sha256'] == pin['files']['tokenizer.json']['sha256'] and
                 prepared['template_sha256'] == pin['files']['tokenizer_config.json']['sha256'], 'tokenizer metadata differs')
         require([item['question_id'] for item in prepared['questions']] == sorted(case['request']['questions']), 'prepared questions differ')
         for item in prepared['questions']:
             question_id = item['question_id']
             question = case['request']['questions'][question_id]
+            if marker_choice:
+                examples.append(_marker_example(case, question_id, question, item, tokenizer,
+                                                config, special))
+                require(len(examples) <= max_training_questions,
+                        f'pilot training supports at most {max_training_questions} questions')
+                continue
             require(json.loads(item['messages'][1]['content']) == {'version': 1, 'state': case['request']['state'], 'questions': {question_id: question}}, 'prepared question content differs')
             prompt_ids = tokenizer.encode(item['prompt'], add_special_tokens=False).ids
             require(prompt_ids == item['token_ids'] and len(prompt_ids) == item['token_count'], 'Rust/Python token IDs differ')
@@ -358,6 +429,73 @@ def prepare_examples(binary, directory, key, pin, cases, tokenizer, config, temp
             require(len(examples) <= max_training_questions,
                     f'pilot training supports at most {max_training_questions} questions')
     return examples
+
+
+def _marked_question(question, markers):
+    """The prompt form of a question: markers replace the caller label IDs."""
+    if question['type'] == 'yes_no':
+        details = [{'description': label} for label in admission.answer_ids(question)]
+    elif question['type'] == 'choice':
+        details = [{'description': option['description']} for option in question['options']]
+    else:
+        details = [{'description': level['description'], 'value': level['value']}
+                   for level in question['levels']]
+    return {'type': question['type'], 'instructions': question['instructions'],
+            'labels': [{'marker': marker['marker'], **detail}
+                       for marker, detail in zip(markers, details)]}
+
+
+def _marker_example(case, question_id, question, item, tokenizer, config, special):
+    """Check one v2 marker prompt against the Python tokenizer and build its training example."""
+    labels = admission.answer_ids(question)
+    markers = item.get('markers')
+    require(isinstance(markers, list) and
+            all(isinstance(marker, dict) and set(marker) == {'label_id', 'marker', 'token_id'}
+                for marker in markers) and
+            [marker['label_id'] for marker in markers] == labels,
+            'prepared markers differ from the question labels')
+    for marker in markers:
+        token = marker['token_id']
+        require(type(token) is int and token >= 0 and token not in special and
+                isinstance(marker['marker'], str) and
+                tokenizer.encode(marker['marker'], add_special_tokens=False).ids == [token],
+                'prepared marker is not one valid token')
+    system = item['messages'][0]['content']
+    content = item['messages'][1]['content']
+    line, boundary, state_line = content.partition('\n')
+    require(boundary == '\n' and '\n' not in state_line,
+            'v2 user content lacks its segment boundary')
+    require(json.loads(line, object_pairs_hook=model_assets.unique_object) ==
+            {'version': 1, 'question_id': question_id,
+             'question': _marked_question(question, markers)} and
+            json.loads(state_line, object_pairs_hook=model_assets.unique_object) ==
+            {'state': case['request']['state']}, 'prepared question content differs')
+    prompt = item['prompt']
+    head = f'<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{line}\n'
+    require(prompt.startswith(head), 'v2 prompt prefix differs from its layout')
+    tail = prompt[len(head):]
+    base_tail = f'{state_line}<|im_end|>\n<|im_start|>assistant\n'
+    require(tail in (base_tail, base_tail + '<think>\n\n</think>\n\n'),
+            'v2 prompt tail differs from its verified state and chat template')
+    head_ids = tokenizer.encode(head, add_special_tokens=False).ids
+    tail_ids = tokenizer.encode(tail, add_special_tokens=False).ids
+    require(bool(head_ids) and bool(tail_ids), 'v2 prompt segments must both contain tokens')
+    prompt_ids = head_ids + tail_ids
+    require(prompt_ids == item['token_ids'] and len(prompt_ids) == item['token_count'] and
+            len(head_ids) == item['prefix_token_count'], 'Rust/Python token IDs differ')
+    require(hashlib.sha256(head.encode()).hexdigest() == item['prefix_sha256'],
+            'prefix hash differs')
+    require(hashlib.sha256(prompt.encode()).hexdigest() == item['prompt_sha256'],
+            'prompt hash differs')
+    require(1 <= len(prompt_ids) <= 2048, 'invalid prompt token budget')
+    require(len(prompt_ids) + 1 <= config['max_position_embeddings'],
+            'answer exceeds model context')
+    target = case['targets'][question_id]
+    answers = [{'label_id': marker['label_id'], 'ids': [marker['token_id']],
+                'weight': float(target[marker['label_id']])} for marker in markers]
+    validate_candidate_answers(answers)
+    return {'case_id': case['id'], 'question_id': question_id,
+            'prompt_ids': prompt_ids, 'answers': answers}
 
 
 def hash_file(path):
@@ -487,7 +625,7 @@ def main():
                        'training_records_sha256': hashlib.sha256(json.dumps(cases, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode()).hexdigest(),
                        'record_digest_encoding': 'python-json-sort-keys-array-v1', 'objective': objective,
                        'runtime_versions': VERSIONS, 'device': device, 'precision': 'f32',
-                       'input_format': 'tack-single-question-json-label-v1',
+                       'input_format': objective_input_format(objective),
                        'optimizer': {'name': 'adamw', 'betas': [0.9, 0.999], 'eps': 1e-8, 'weight_decay': 0.01},
                        'gradient_norm_limit': 1.0, 'torch_threads': 4, 'torch_interop_threads': 1,
                        'deterministic_algorithms': True, 'training_tool_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),

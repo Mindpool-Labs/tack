@@ -221,6 +221,136 @@ fn prepare_rejects_duplicate_and_oversized_requests_before_loading_assets() {
 }
 
 #[test]
+fn prepare_flags_are_optional_and_checked_before_the_request_and_assets() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("request.json");
+    let request = r#"{"version":1,"state":"ready","questions":{"one":{"type":"yes_no","instructions":"Ready?"}}}"#;
+    std::fs::write(&path, request).unwrap();
+    let fail = |args: &[&str], expected: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_tack"))
+            .arg("prepare")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    };
+    let request_path = path.to_str().unwrap();
+    let usage = "tack prepare MODEL_ROOT MODEL REQUEST [--v2] [--marker-choice]";
+    fail(&["missing-assets", "qwen3-0.6b"], usage);
+    fail(
+        &["missing-assets", "qwen3-0.6b", request_path, "extra"],
+        usage,
+    );
+    fail(
+        &["missing-assets", "qwen3-0.6b", request_path, "--v3"],
+        "unknown option --v3",
+    );
+    let flag_sets: [&[&str]; 5] = [
+        &[],
+        &["--v2"],
+        &["--marker-choice"],
+        &["--v2", "--marker-choice"],
+        &["--marker-choice", "--v2"],
+    ];
+    for flags in flag_sets {
+        std::fs::write(&path, request).unwrap();
+        let mut args = vec!["missing-assets", "qwen3-0.6b", request_path];
+        args.extend(flags);
+        let output = Command::new(env!("CARGO_BIN_EXE_tack"))
+            .arg("prepare")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{flags:?}");
+        assert!(output.stdout.is_empty(), "{flags:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!stderr.contains("usage:"), "{flags:?}: {stderr}");
+        assert!(!stderr.contains("unknown option"), "{flags:?}: {stderr}");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"state":{"x":1,"x":2},"questions":{}}"#,
+        )
+        .unwrap();
+        fail(&args, "invalid request JSON");
+        std::fs::write(&path, "x".repeat(131_073)).unwrap();
+        fail(&args, "128 KiB");
+    }
+}
+
+// Explicit opt-in: point TACK_TEST_MODEL_ROOT at verified local model assets; never downloads.
+#[test]
+fn prepare_default_is_v1_and_flags_select_v2_and_markers_when_assets_are_supplied() {
+    let Some(root) = std::env::var_os("TACK_TEST_MODEL_ROOT") else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let path = fixture.0.join("request.json");
+    std::fs::write(
+        &path,
+        r#"{"version":1,"state":"ready","questions":{"one":{"type":"choice","instructions":"Pick.","options":[{"id":"second","description":"The second option."},{"id":"first","description":"The first option."}]}}}"#,
+    )
+    .unwrap();
+    let prepare = |flags: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_tack"))
+            .arg("prepare")
+            .arg(&root)
+            .arg("qwen3-0.6b")
+            .arg(&path)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{flags:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        value
+    };
+    let v1 = prepare(&[]);
+    assert_eq!(v1["format"], "tack-single-question-json-label-v1");
+    let question = &v1["questions"][0];
+    assert!(question.get("prefix_token_count").is_none());
+    assert!(question.get("markers").is_none());
+    assert!(question["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("\"second\""));
+
+    let v2 = prepare(&["--v2"]);
+    assert_eq!(v2["format"], "tack-single-question-json-label-v2");
+    assert!(v2["questions"][0]["prefix_token_count"].as_u64().unwrap() > 0);
+    assert!(v2["questions"][0].get("markers").is_none());
+
+    let marked_v1 = prepare(&["--marker-choice"]);
+    assert_eq!(marked_v1["format"], "tack-single-question-json-label-v1");
+    assert!(marked_v1["questions"][0]["markers"].is_array());
+
+    let marked = prepare(&["--v2", "--marker-choice"]);
+    assert_eq!(marked["format"], "tack-single-question-json-label-v2");
+    let question = &marked["questions"][0];
+    let markers = question["markers"].as_array().unwrap();
+    assert_eq!(
+        markers
+            .iter()
+            .map(|marker| marker["label_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["second", "first"]
+    );
+    assert_eq!(markers[0]["marker"], "A");
+    assert_eq!(markers[1]["marker"], "B");
+    assert_ne!(markers[0]["token_id"], markers[1]["token_id"]);
+    let content = question["messages"][1]["content"].as_str().unwrap();
+    assert!(!content.contains("\"second\"") && !content.contains("\"first\""));
+    let prefix = question["prefix_token_count"].as_u64().unwrap();
+    assert!(prefix > 0 && prefix < question["token_count"].as_u64().unwrap());
+    assert_eq!(marked, prepare(&["--marker-choice", "--v2"]));
+}
+
+#[test]
 fn trained_prepare_rejects_invalid_input_and_missing_completion_without_output() {
     let fixture = Fixture::new();
     let input = fixture.0.join("request.json");
@@ -494,6 +624,104 @@ fn release_confidence_fitting_validates_usage_requirements_and_data_before_the_r
         std::fs::create_dir(&release).unwrap();
         std::fs::write(release.join("release.json"), "{}").unwrap();
         fail(args(&dataset), "invalid release manifest");
+    }
+}
+
+#[cfg(feature = "checkpoint")]
+#[test]
+fn release_development_scoring_validates_usage_and_data_before_the_release() {
+    use std::ffi::OsString;
+    let fixture = Fixture::new();
+    let fail = |args: Vec<OsString>, expected: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_tack"))
+            .arg("score-development-release")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{args:?}");
+        assert!(result.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    };
+    let words = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+    let usage = "tack score-development-release RELEASE_DIR DATASET [--marker-choice]";
+    fail(words(&["release"]), usage);
+    fail(words(&["release", "dataset", "extra"]), usage);
+    fail(
+        words(&["release", "dataset", "--markers"]),
+        "unknown option --markers",
+    );
+
+    let release = fixture.0.join("release");
+    let invalid = fixture.0.join("invalid.jsonl");
+    std::fs::write(&invalid, "{\"id\":1,\"id\":2}\n").unwrap();
+    let dataset = fixture.dataset();
+    for marker in [false, true] {
+        let args = |data: &Path| {
+            let mut args: Vec<OsString> = vec![release.clone().into(), data.into()];
+            if marker {
+                args.push(OsString::from("--marker-choice"));
+            }
+            args
+        };
+        fail(args(&invalid), "invalid JSON record");
+        let _ = std::fs::remove_dir_all(&release);
+        fail(args(&dataset), "regular directory");
+        std::fs::create_dir(&release).unwrap();
+        std::fs::write(release.join("release.json"), "{}").unwrap();
+        fail(args(&dataset), "invalid release manifest");
+    }
+}
+
+#[cfg(feature = "checkpoint")]
+#[test]
+fn release_heldout_scoring_rejects_bad_fit_before_dataset_and_release() {
+    let fixture = Fixture::new();
+    let fit = fixture.0.join("fit.json");
+    let run = |args: &[&std::ffi::OsStr]| {
+        Command::new(env!("CARGO_BIN_EXE_tack"))
+            .arg("score-test-fitted-release")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for text in [
+        r#"{"format":"x","format":"y"}"#.to_string(),
+        " ".repeat(2_097_153),
+    ] {
+        std::fs::write(&fit, text).unwrap();
+        let output = run(&[
+            "missing-release".as_ref(),
+            "missing-dataset".as_ref(),
+            fit.as_os_str(),
+        ]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("confidence fit"));
+    }
+    for args in [
+        vec!["missing-release".as_ref(), "missing-dataset".as_ref()],
+        vec![
+            "missing-release".as_ref(),
+            "missing-dataset".as_ref(),
+            fit.as_os_str(),
+            "extra".as_ref(),
+        ],
+    ] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("usage:")
+                && stderr.contains("tack score-test-fitted-release RELEASE_DIR DATASET FIT")
+                && stderr.contains(
+                    "tack score-development-release RELEASE_DIR DATASET [--marker-choice]"
+                )
+                && stderr
+                    .contains("tack prepare MODEL_ROOT MODEL REQUEST [--v2] [--marker-choice]"),
+            "{stderr}"
+        );
     }
 }
 

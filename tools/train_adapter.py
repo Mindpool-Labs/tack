@@ -29,7 +29,7 @@ ADAPTER_OBJECTIVE_CHOICES = {
     'public-answer-synthetic-candidate':
         train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE,
 }
-INPUT_FORMAT = 'tack-single-question-json-label-v1'
+INPUT_FORMAT = train_local.INPUT_FORMAT
 TRAINING_CODE_FILES = (
     'check_development_admission.py', 'check_forward_parity.py', 'lora.py',
     'model_assets.py', 'train_local.py',
@@ -91,6 +91,8 @@ def _validate_task(task):
         train_local.validate_candidate_examples(task['examples'])
     elif task['objective'] == train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE:
         train_local.validate_mixed_examples(task['examples'])
+    elif task['objective'] == train_local.MARKER_CHOICE_OBJECTIVE:
+        train_local.validate_marker_examples(task['examples'])
     if 'second_epoch_views' in task:
         require(task['objective'] == train_local.PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE,
                 'public order epochs require the mixed objective')
@@ -142,7 +144,8 @@ def worker(task_path):
     from transformers import AutoModelForCausalLM
 
     torch.set_num_threads(4)
-    torch.set_num_interop_threads(1)
+    if torch.get_num_interop_threads() != 1:
+        torch.set_num_interop_threads(1)
     torch.manual_seed(task['seed'])
     model = AutoModelForCausalLM.from_pretrained(
         task['folder'], local_files_only=True, trust_remote_code=False,
@@ -198,6 +201,7 @@ def _training_record(args, pin, data, cases, examples, losses, adapter,
                      training_schedule=None):
     code_hashes = (_training_code_hashes(training_schedule is not None)
                    if code_hashes is None else code_hashes)
+    objective = train_local.validate_objective(ADAPTER_OBJECTIVE_CHOICES[args.objective])
     record = {
         'format': 'tack-lora-training-v1',
         'adapter': adapter['config'],
@@ -215,12 +219,11 @@ def _training_record(args, pin, data, cases, examples, losses, adapter,
                        separators=(',', ':'), allow_nan=False) for case in cases})],
         'training_records_sha256': hashlib.sha256(_json_bytes(cases)).hexdigest(),
         'record_digest_encoding': 'python-json-sort-keys-array-v1',
-        'objective': train_local.validate_objective(
-            ADAPTER_OBJECTIVE_CHOICES[args.objective]),
+        'objective': objective,
         'runtime_versions': dict(VERSIONS),
         'device': device,
         'precision': 'f32',
-        'input_format': INPUT_FORMAT,
+        'input_format': train_local.objective_input_format(objective),
         'optimizer': {'name': 'adamw', 'betas': [0.9, 0.999], 'eps': 1e-8,
                       'weight_decay': 0.01},
         'gradient_norm_limit': 1.0,
