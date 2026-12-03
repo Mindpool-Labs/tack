@@ -1,0 +1,14 @@
+{
+  "banking77": {
+    "repository": "https://github.com/PolyAI-LDN/task-specific-datasets",
+    "revision": "57ec275d8078af65b7731c2a98be812d844a6d6b",
+    "license": "CC-BY-4.0",
+    "attribution": "PolyAI; Casanueva, Temcinas, Gerz, Henderson and Vulic (2020), Efficient Intent Detection with Dual Sentence Encoders",
+    "files": {
+      "LICENSE": "7e7170e3cebf88a9f60c7b8421418323c09304da1af4d5e90f4da1dc1c8a2661",
+      "categories.json": "53261da888122daf2d120d925458631d9619e15d82e56052e7a42e535ce32b63",
+      "test.csv": "d12d6e3bc4c3103966ae786dc435913c0c563dfa328f5a3646d0e62cfeeb474d",
+      "train.csv": "b06e26ac675513959a63135f11b94ea7786ed02da65db93a5650d8838cbc664b"
+    }
+  }
+}

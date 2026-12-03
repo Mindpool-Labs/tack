@@ -1,0 +1,206 @@
+{
+  "models": {
+    "qwen3-0.6b": {
+      "files": {
+        "LICENSE": {
+          "role": "metadata",
+          "sha256": "832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e",
+          "size": 11343
+        },
+        "README.md": {
+          "role": "metadata",
+          "sha256": "1ab64a26fcb3b461423b89a433a8c858f1bf8d4086f979cbb3ff878d47cf20e9",
+          "size": 13965
+        },
+        "config.json": {
+          "role": "metadata",
+          "sha256": "660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd",
+          "size": 726
+        },
+        "generation_config.json": {
+          "role": "metadata",
+          "sha256": "2325da0f15bb848e018c5ae071b7943332e9f871d6b60e2ed22ca97d4cb993d2",
+          "size": 239
+        },
+        "model.safetensors": {
+          "role": "weights",
+          "sha256": "f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b",
+          "size": 1503300328
+        },
+        "tokenizer.json": {
+          "role": "metadata",
+          "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+          "size": 11422654
+        },
+        "tokenizer_config.json": {
+          "role": "metadata",
+          "sha256": "d5d09f07b48c3086c508b30d1c9114bd1189145b74e982a265350c923acd8101",
+          "size": 9732
+        }
+      },
+      "license": "Apache-2.0",
+      "license_evidence": "README.md",
+      "model_type": "qwen3",
+      "repository": "Qwen/Qwen3-0.6B",
+      "revision": "c1899de289a04d12100db370d81485cdf75e47ca"
+    },
+    "smollm2-360m-instruct": {
+      "files": {
+        "README.md": {
+          "role": "metadata",
+          "sha256": "6b88794416ac9da8f254ebb0bec228967a2bdd0badf9a2853863928b25facd95",
+          "size": 7304
+        },
+        "config.json": {
+          "role": "metadata",
+          "sha256": "224f72354f10d617a359cc82ad15a3c96e866b9b2ffadb81997eeea9e88e22ee",
+          "size": 846
+        },
+        "generation_config.json": {
+          "role": "metadata",
+          "sha256": "87b916edaaab66b3899b9d0dd0752727dff6666686da0504d89ae0a6e055a013",
+          "size": 132
+        },
+        "model.safetensors": {
+          "role": "weights",
+          "sha256": "e6bffe7435d7ddc10fd3b9a9efd429dafbacb1cb17015fb5562664e7532bf86e",
+          "size": 723674912
+        },
+        "tokenizer.json": {
+          "role": "metadata",
+          "sha256": "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c",
+          "size": 2104556
+        },
+        "tokenizer_config.json": {
+          "role": "metadata",
+          "sha256": "4ec77d44f62efeb38d7e044a1db318f6a939438425312dfa333b8382dbad98df",
+          "size": 3764
+        }
+      },
+      "license": "Apache-2.0",
+      "license_evidence": "README.md",
+      "model_type": "llama",
+      "repository": "HuggingFaceTB/SmolLM2-360M-Instruct",
+      "revision": "a10cc1512eabd3dde888204e902eca88bddb4951"
+    },
+    "qwen3-1.7b": {
+      "files": {
+        "LICENSE": {
+          "role": "metadata",
+          "sha256": "832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e",
+          "size": 11343
+        },
+        "README.md": {
+          "role": "metadata",
+          "sha256": "257e52c419dac2258852643f18af6c974f21f8c6c1b6f371b6cca6201cf29091",
+          "size": 13963
+        },
+        "config.json": {
+          "role": "metadata",
+          "sha256": "1ddb5b89ebc90dcb417a45c213d818577e65976454d29385c8f6140771d95197",
+          "size": 726
+        },
+        "generation_config.json": {
+          "role": "metadata",
+          "sha256": "2325da0f15bb848e018c5ae071b7943332e9f871d6b60e2ed22ca97d4cb993d2",
+          "size": 239
+        },
+        "model-00001-of-00002.safetensors": {
+          "role": "weights",
+          "sha256": "169ad53ec313c3a34b06c0809216e4fc072cce444a5d4ff2b59690d064130ed5",
+          "size": 3441185608
+        },
+        "model-00002-of-00002.safetensors": {
+          "role": "weights",
+          "sha256": "912becff8d60672aa8628ef08c05898d9adf17c2ad4ae3caf99b065622fdeff9",
+          "size": 622329984
+        },
+        "model.safetensors.index.json": {
+          "role": "metadata",
+          "sha256": "0d660e94b165eb912669a5249dff44b83188c4777a07ddb9611fb78d91b0578d",
+          "size": 25605
+        },
+        "tokenizer.json": {
+          "role": "metadata",
+          "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+          "size": 11422654
+        },
+        "tokenizer_config.json": {
+          "role": "metadata",
+          "sha256": "d5d09f07b48c3086c508b30d1c9114bd1189145b74e982a265350c923acd8101",
+          "size": 9732
+        }
+      },
+      "license": "Apache-2.0",
+      "license_evidence": "README.md",
+      "model_type": "qwen3",
+      "repository": "Qwen/Qwen3-1.7B",
+      "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+    },
+    "qwen3-4b-instruct-2507": {
+      "chat_profile": "qwen3-instruct",
+      "files": {
+        "LICENSE": {
+          "role": "metadata",
+          "sha256": "832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e",
+          "size": 11343
+        },
+        "README.md": {
+          "role": "metadata",
+          "sha256": "8e3dd0c3b5b11897cc71092ccfe517bb7a9783479baa3665aad73c8d1a2041cd",
+          "size": 8168
+        },
+        "config.json": {
+          "role": "metadata",
+          "sha256": "5beea1a4a34c62782bfb2f911c606741a3bab8f92d80a118fa053c28af12e8ba",
+          "size": 727
+        },
+        "generation_config.json": {
+          "role": "metadata",
+          "sha256": "835fffe355c9438e7a25be099b3fccaa98350b83451f9fd2d99512e74f1ade48",
+          "size": 238
+        },
+        "model-00001-of-00003.safetensors": {
+          "role": "weights",
+          "sha256": "75311d91bb08cf0b882913da464a1e722a31fb44db35208663487efb7a3d8ed6",
+          "size": 3957900840
+        },
+        "model-00002-of-00003.safetensors": {
+          "role": "weights",
+          "sha256": "0b48adbb1f60e901153d91907ba11ce63bd4b8b584482e730f48808d055dfba1",
+          "size": 3987450520
+        },
+        "model-00003-of-00003.safetensors": {
+          "role": "weights",
+          "sha256": "7dd39ccca5e4de123c74c14af44c9bf2eb75df33b4614382af0134528e060d5d",
+          "size": 99630640
+        },
+        "model.safetensors.index.json": {
+          "role": "metadata",
+          "sha256": "d6c42883a895dfef5b0080ed2116a1bcd764f558406b98923d675978a1abf29c",
+          "size": 32819
+        },
+        "tokenizer.json": {
+          "role": "metadata",
+          "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+          "size": 11422654
+        },
+        "tokenizer_config.json": {
+          "role": "metadata",
+          "sha256": "a62ff0a2472a0fa1b8eaabcb57c59b58afa42a22831dc141400b6e0cf2b65ce3",
+          "size": 9377
+        }
+      },
+      "license": "Apache-2.0",
+      "license_evidence": "README.md",
+      "model_type": "qwen3",
+      "repository": "Qwen/Qwen3-4B-Instruct-2507",
+      "revision": "cdbee75f17c01a7cc42f958dc650907174af0554",
+      "shard_payload": {
+        "index_total_size": 8045591552,
+        "tensor_payload_size": 8044936192
+      }
+    }
+  },
+  "version": 1
+}

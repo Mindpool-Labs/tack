@@ -1,0 +1,30 @@
+[package]
+name = "tack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+tack-core = { path = "../tack-core" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tack-runtime = { path = "../tack-runtime" }
+hyper = { version = "=1.11.1", default-features = false, features = ["server", "http1"], optional = true }
+hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio"], optional = true }
+http-body-util = { version = "=0.1.5", optional = true }
+tokio = { version = "=1.53.1", features = ["rt", "net", "sync", "time", "signal", "macros"], optional = true }
+subtle = { version = "=2.6.1", optional = true }
+
+[features]
+checkpoint = ["tack-runtime/checkpoint"]
+accelerate = ["checkpoint", "tack-runtime/accelerate"]
+metal = ["checkpoint", "tack-runtime/metal"]
+
+server = ["checkpoint", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tokio", "dep:subtle"]
+
+[[bin]]
+name = "tack-mcp"
+path = "src/bin/tack-mcp.rs"
