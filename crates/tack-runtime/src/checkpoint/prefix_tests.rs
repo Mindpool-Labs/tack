@@ -926,3 +926,119 @@ fn public_release_loaders_read_the_manifest_from_disk_and_enforce_the_pin() {
         assert!(error(LocalTokenizer::load_release(&fixture.folder.0)).contains("symlink"));
     }
 }
+
+#[test]
+fn release_acceptance_binds_the_loaded_release_and_the_exact_fit_bytes() {
+    let fixture = release();
+    let load = |manifest: &ReleaseManifestV1, manifest_sha256: String| {
+        LocalTokenizer::from_release(manifest, &fixture.base, &fixture.folder.0, manifest_sha256)
+            .unwrap()
+            .with_input_format(InputFormat::V2)
+            .unwrap()
+    };
+    let local = load(&fixture.manifest, "8".repeat(64));
+    let identity = local.release_identity().unwrap().clone();
+    let model = local.calibration_model().unwrap();
+    let fit = super::tests::authored_fit(&artifact(model.clone()));
+    let fit_bytes = serde_json::to_vec(&fit).unwrap();
+    let fit_sha256 = digest(&fit_bytes);
+    let path = fixture.folder.0.join("acceptance.json");
+    let document = crate::acceptance::tests::document(&identity, &fit_sha256);
+    std::fs::write(&path, document.to_string()).unwrap();
+
+    let accepted = local.accept_release_fit(&fit_bytes, &path).unwrap();
+    assert_eq!(accepted.fit_sha256(), fit_sha256);
+    assert_eq!(
+        accepted.acceptance().acceptance_sha256(),
+        digest(document.to_string().as_bytes())
+    );
+    let proof = accepted.verified_proof();
+    assert_eq!(
+        proof.acceptance_sha256(),
+        accepted.acceptance().acceptance_sha256()
+    );
+    assert_eq!(
+        serde_json::to_value(&proof).unwrap(),
+        serde_json::json!({"acceptance_sha256": proof.acceptance_sha256()})
+    );
+    // Acceptance is external evidence. Neither the fit nor the release claims quality.
+    assert!(!accepted.fit().quality_accepted);
+    accepted.verify(&identity).unwrap();
+    assert!(accepted
+        .verify(&crate::ReleaseIdentity {
+            release_manifest_sha256: "7".repeat(64),
+            ..identity.clone()
+        })
+        .is_err());
+    assert!(!identity.quality_accepted);
+
+    let failure = |local: &LocalTokenizer, bytes: &[u8]| {
+        local.accept_release_fit(bytes, &path).err().unwrap().0
+    };
+    // The same fit with other bytes has another digest.
+    let mut spaced = fit_bytes.clone();
+    spaced.push(b'\n');
+    assert!(failure(&local, &spaced).contains("fit_sha256 does not match"));
+    // A fit for other weights fails before the acceptance is read.
+    let mut other_model = model.clone();
+    other_model.weights_sha256 = "9".repeat(64);
+    let other_fit =
+        serde_json::to_vec(&super::tests::authored_fit(&artifact(other_model))).unwrap();
+    assert!(failure(&local, &other_fit).contains("identity mismatch"));
+    // A fit that claims quality itself is refused.
+    let claimed = String::from_utf8(fit_bytes.clone()).unwrap().replacen(
+        "\"quality_accepted\":false",
+        "\"quality_accepted\":true",
+        1,
+    );
+    assert!(failure(&local, claimed.as_bytes()).contains("quality claim"));
+    // An infeasible fit validates as a fit, but no acceptance can name it. The check
+    // precedes the acceptance read, so even a matching acceptance gives nothing.
+    let mut infeasible = serde_json::to_value(&fit).unwrap();
+    infeasible["selection"]["feasible"] = serde_json::json!(false);
+    let mode = &mut infeasible["selection"]["modes"]["yes_no"];
+    mode["controls"] = serde_json::Value::Null;
+    mode["failure"] = serde_json::json!("no_feasible_thresholds");
+    for field in ["selected", "correct", "coverage", "selective_accuracy"] {
+        mode["groups"][0][field] = serde_json::Value::Null;
+    }
+    let infeasible = infeasible.to_string();
+    crate::load_confidence_fit(&infeasible, &model).unwrap();
+    std::fs::write(
+        &path,
+        crate::acceptance::tests::document(&identity, &digest(infeasible.as_bytes())).to_string(),
+    )
+    .unwrap();
+    assert!(failure(&local, infeasible.as_bytes()).contains("confidence fit is infeasible"));
+    std::fs::write(&path, document.to_string()).unwrap();
+    assert!(failure(&local, &vec![b' '; crate::MAX_ACCEPTED_FIT_BYTES + 1]).contains("1 MiB"));
+    assert!(failure(&local, b"\xff").contains("invalid confidence fit JSON"));
+
+    // The same release directory under another manifest digest is another release.
+    let repinned = load(&fixture.manifest, "7".repeat(64));
+    assert!(failure(&repinned, &fit_bytes).contains("release_manifest_sha256 does not match"));
+    // Other weight bytes change the weight identity, so the old fit no longer validates
+    // and a fit for the new weights does not match the old acceptance.
+    let mut manifest = fixture.manifest.clone();
+    manifest.weights.sha256 = "6".repeat(64);
+    let reweighted = load(&manifest, "8".repeat(64));
+    assert!(failure(&reweighted, &fit_bytes).contains("identity mismatch"));
+    let new_fit = serde_json::to_vec(&super::tests::authored_fit(&artifact(
+        reweighted.calibration_model().unwrap(),
+    )))
+    .unwrap();
+    std::fs::write(
+        &path,
+        crate::acceptance::tests::document(&identity, &digest(&new_fit)).to_string(),
+    )
+    .unwrap();
+    assert!(failure(&reweighted, &new_fit).contains("weights_sha256 does not match"));
+
+    // A failed gate or a missing artifact gives no acceptance.
+    let mut failed = document.clone();
+    failed["track_a_summary"]["critical_error_false_confident"] = serde_json::json!(1);
+    std::fs::write(&path, failed.to_string()).unwrap();
+    assert!(failure(&local, &fit_bytes).contains("false-confident"));
+    std::fs::remove_file(&path).unwrap();
+    assert!(failure(&local, &fit_bytes).contains("regular file"));
+}

@@ -156,6 +156,104 @@ fn verify_enforces_an_external_manifest_pin_without_output() {
     );
 }
 
+#[test]
+fn verify_requires_acceptance_and_fit_together_and_fails_closed_without_output() {
+    let scratch = Scratch::new();
+    let dir = scratch.path("release");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("release.json"), r#"{"format":"tack-release-v1"}"#).unwrap();
+    let dir = dir.to_str().unwrap();
+    let acceptance = scratch.path("acceptance.json");
+    write(&acceptance, "{}");
+    let acceptance = acceptance.to_str().unwrap();
+    let fit = scratch.path("fit.json");
+    write(&fit, "{}");
+    let fit = fit.to_str().unwrap();
+    let failure = |args: &[&str], expected: &str| {
+        let output = tack(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    };
+    failure(
+        &["verify", dir, "--acceptance", acceptance],
+        "--acceptance requires --fit",
+    );
+    failure(
+        &["verify", dir, "--fit", fit],
+        "--fit requires --acceptance",
+    );
+    failure(&["verify", dir, "--acceptance"], "needs a value");
+    failure(
+        &[
+            "verify",
+            dir,
+            "--acceptance",
+            acceptance,
+            "--acceptance",
+            acceptance,
+            "--fit",
+            fit,
+        ],
+        "only once",
+    );
+    failure(
+        &[
+            "verify",
+            "--acceptance",
+            acceptance,
+            "--fit",
+            fit,
+            "--fit",
+            fit,
+            dir,
+        ],
+        "only once",
+    );
+    failure(
+        &["verify", "--acceptance", acceptance, "--fit", fit],
+        "[--acceptance FILE --fit FILE]",
+    );
+    #[cfg(not(feature = "checkpoint"))]
+    failure(
+        &["verify", dir, "--acceptance", acceptance, "--fit", fit],
+        "--features checkpoint",
+    );
+    #[cfg(feature = "checkpoint")]
+    {
+        // The release fails before the fit and the acceptance can grant anything.
+        failure(
+            &["verify", dir, "--acceptance", acceptance, "--fit", fit],
+            "invalid release manifest",
+        );
+        failure(
+            &[
+                "verify",
+                dir,
+                "--acceptance",
+                acceptance,
+                "--fit",
+                "missing-fit.json",
+            ],
+            "cannot open confidence fit",
+        );
+        let large = scratch.path("large-fit.json");
+        write(&large, &" ".repeat(1_048_577));
+        failure(
+            &[
+                "verify",
+                dir,
+                "--acceptance",
+                acceptance,
+                "--fit",
+                large.to_str().unwrap(),
+            ],
+            "confidence fit exceeds 1 MiB",
+        );
+    }
+}
+
 #[cfg(not(feature = "server"))]
 #[test]
 fn daemon_start_requires_the_server_feature() {
@@ -319,4 +417,124 @@ fn cli_status_decide_pack_and_stop_against_a_shared_daemon() {
     handle.join().unwrap();
     let output = tack(&["daemon", "status", "--socket", &socket]);
     assert_eq!(output.status.code(), Some(1));
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn daemon_start_admits_an_acceptance_only_with_a_release_and_fails_before_binding() {
+    let scratch = Scratch::new();
+    let socket = scratch.socket();
+    let acceptance = scratch.path("acceptance.json");
+    write(&acceptance, "{}");
+    let acceptance = acceptance.to_str().unwrap();
+    let fit = scratch.path("fit.json");
+    write(&fit, "{}");
+    let fit = fit.to_str().unwrap();
+    let large = scratch.path("large-fit.json");
+    write(&large, &" ".repeat(1_048_577));
+    let large = large.to_str().unwrap();
+    let only_release = "--acceptance is valid only with --release";
+    for (args, expected) in [
+        (vec!["--acceptance", acceptance, "--fit", fit], only_release),
+        (
+            vec![
+                "--acceptance",
+                acceptance,
+                "--export",
+                "export",
+                "--fit",
+                fit,
+            ],
+            only_release,
+        ),
+        (
+            vec![
+                "--acceptance",
+                acceptance,
+                "--model-root",
+                "root",
+                "--model",
+                "model",
+                "--fit",
+                fit,
+            ],
+            only_release,
+        ),
+        (
+            vec![
+                "--acceptance",
+                acceptance,
+                "--release",
+                "release",
+                "--export",
+                "export",
+                "--fit",
+                fit,
+            ],
+            only_release,
+        ),
+        (
+            vec!["--acceptance", acceptance, "--release", "missing-release"],
+            "--fit is required",
+        ),
+        (
+            vec![
+                "--acceptance",
+                acceptance,
+                "--release",
+                "missing-release",
+                "--fit",
+                "missing-fit.json",
+            ],
+            "cannot open confidence fit",
+        ),
+        (
+            vec![
+                "--acceptance",
+                acceptance,
+                "--release",
+                "missing-release",
+                "--fit",
+                large,
+            ],
+            "confidence fit exceeds 1 MiB",
+        ),
+        (
+            vec![
+                "--acceptance",
+                acceptance,
+                "--acceptance",
+                acceptance,
+                "--release",
+                "missing-release",
+                "--fit",
+                fit,
+            ],
+            "only once",
+        ),
+        (vec!["--acceptance"], "needs a value"),
+    ] {
+        let mut full = vec!["daemon", "start", "--socket", socket.to_str().unwrap()];
+        full.extend(args.iter().copied());
+        let output = tack(&full);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert!(!socket.exists(), "{args:?}");
+    }
+    // A release that cannot load gives no daemon, whatever the acceptance says.
+    let mut full = vec!["daemon", "start", "--socket", socket.to_str().unwrap()];
+    full.extend([
+        "--acceptance",
+        acceptance,
+        "--release",
+        "missing-release",
+        "--fit",
+        fit,
+    ]);
+    let output = tack(&full);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(!socket.exists());
 }

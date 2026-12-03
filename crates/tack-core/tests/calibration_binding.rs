@@ -225,6 +225,149 @@ fn multiple_cases_keep_source_order_and_question_weights_per_mode() {
 }
 
 #[test]
+fn separable_mode_keeps_identity_temperature_and_upper_bound_is_preserved() {
+    let (mut cases, model, mut scores) = fixture();
+    // Every yes_no observation is a hard target that the scores already rank first.
+    cases[2].targets.insert(
+        "yes_no".into(),
+        BTreeMap::from([("no".into(), 0.0), ("yes".into(), 1.0)]),
+    );
+    // The two choice targets average to an even split, but both score sets favor "yes".
+    let mut second = cases[2].clone();
+    second.id = "calibration-two".into();
+    second.family = second.id.clone();
+    second.request.state = serde_json::json!("second-calibration-state");
+    second.request.questions.retain(|id, _| id == "choice");
+    second.targets.retain(|id, _| id == "choice");
+    second.targets.insert(
+        "choice".into(),
+        BTreeMap::from([("no".into(), 0.75), ("yes".into(), 0.25)]),
+    );
+    scores.cases.push(CaseLogScores {
+        case_id: second.id.clone(),
+        request_sha256: request_digest(&second.request).unwrap(),
+        questions: BTreeMap::from([("choice".into(), scores.cases[0].questions["choice"].clone())]),
+    });
+    cases.push(second);
+    let log_scores = scores.cases[0].questions["yes_no"].clone();
+    let unguarded = tack_core::fit_temperature(&[tack_core::CalibrationExample {
+        log_scores: log_scores.clone(),
+        targets: cases[2].targets["yes_no"].clone(),
+    }])
+    .unwrap();
+    assert_eq!(unguarded.temperature, 0.05);
+    assert!(unguarded.at_bound);
+
+    let artifact = fit_calibration(&cases, &scores, &model).unwrap();
+    let separable = &artifact.temperatures["yes_no"];
+    assert_eq!(separable.temperature, 1.0);
+    assert!(!separable.at_bound);
+    assert_eq!(separable.observations, 1);
+    assert_eq!(separable.before_nll, unguarded.before_nll);
+    assert_eq!(separable.after_nll, separable.before_nll);
+    let overconfident = &artifact.temperatures["choice"];
+    assert_eq!(overconfident.temperature, 20.0);
+    assert!(overconfident.at_bound);
+    assert!(overconfident.after_nll < overconfident.before_nll);
+    assert!(
+        (artifact.temperatures["score"].temperature - 4.0_f64.ln() / 3.0_f64.ln()).abs() < 1e-6
+    );
+
+    // The guarded artifact satisfies every saved-artifact invariant.
+    let loaded =
+        tack_core::load_calibration(&serde_json::to_string(&artifact).unwrap(), &model).unwrap();
+    let question = &cases[2].request.questions["yes_no"];
+    let probabilities = loaded.probabilities(question, &log_scores, &model).unwrap();
+    assert!((probabilities["yes"] - 0.8).abs() < 1e-12);
+}
+
+#[test]
+fn lower_bound_fit_on_non_separable_data_stays_as_fitted() {
+    let (mut cases, model, mut scores) = fixture();
+    // A soft target with nearly equal scores: the bounded minimum is the lower bound.
+    cases[2].targets.insert(
+        "yes_no".into(),
+        BTreeMap::from([("no".into(), 0.01), ("yes".into(), 0.99)]),
+    );
+    scores.cases[0].questions.insert(
+        "yes_no".into(),
+        BTreeMap::from([("no".into(), 0.0), ("yes".into(), 0.01)]),
+    );
+    let artifact = fit_calibration(&cases, &scores, &model).unwrap();
+    let soft = &artifact.temperatures["yes_no"];
+    assert_eq!(soft.temperature, 0.05);
+    assert!(soft.at_bound);
+    assert!(soft.after_nll < soft.before_nll);
+}
+
+#[test]
+fn threshold_selection_matches_the_recomputed_fit_on_a_guarded_separable_mode() {
+    let (cases, model, mut scores) = threshold_fixture();
+    // Make every score rank its hard target first: all three modes are strictly separable.
+    for (case, record) in cases
+        .iter()
+        .filter(|case| case.split == tack_core::Split::Calibration)
+        .zip(&mut scores.cases)
+    {
+        for (id, logs) in &mut record.questions {
+            if case.targets[id]["no"] == 1.0 {
+                let gap = logs["yes"];
+                logs.insert("yes".into(), -gap);
+            }
+        }
+    }
+    let artifact = fit_calibration(&cases, &scores, &model).unwrap();
+    for fit in artifact.temperatures.values() {
+        assert_eq!(fit.temperature, 1.0);
+        assert!(!fit.at_bound);
+        assert_eq!(fit.observations, 10);
+        assert_eq!(fit.after_nll, fit.before_nll);
+    }
+    let requirements = tack_core::ThresholdRequirements {
+        minimum_selective_accuracy: 1.0,
+        minimum_coverage: 0.6,
+    };
+    let selection =
+        tack_core::select_confidence_thresholds(&cases, &scores, &artifact, &model, &requirements)
+            .unwrap();
+    assert!(selection.feasible);
+    selection.validate(&artifact, &model).unwrap();
+    // Selection recomputes the fit. The recomputed fit equals the guarded artifact bytes.
+    let recomputed = fit_calibration(&cases, &scores, &model).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&recomputed).unwrap(),
+        serde_json::to_vec(&artifact).unwrap()
+    );
+    for result in selection.modes.values() {
+        assert!(result.controls.is_some());
+        for group in &result.groups {
+            assert_eq!(group.hard_targets, 5);
+            assert_eq!(group.selected, group.correct);
+            assert_eq!(group.selective_accuracy, Some(1.0));
+        }
+    }
+
+    // The unguarded lower-bound fit of the same inputs is a valid artifact by itself,
+    // but it does not match the recomputed fit.
+    let mut unguarded = artifact.clone();
+    let fit = unguarded.temperatures.get_mut("yes_no").unwrap();
+    fit.temperature = 0.05;
+    fit.at_bound = true;
+    fit.after_nll = 0.0;
+    tack_core::load_calibration(&serde_json::to_string(&unguarded).unwrap(), &model).unwrap();
+    assert!(tack_core::select_confidence_thresholds(
+        &cases,
+        &scores,
+        &unguarded,
+        &model,
+        &requirements
+    )
+    .unwrap_err()
+    .0
+    .contains("artifact/input mismatch"));
+}
+
+#[test]
 fn saved_artifact_round_trips_and_applies_the_mode_temperature() {
     let (cases, model, scores) = fixture();
     let fitted = fit_calibration(&cases, &scores, &model).unwrap();

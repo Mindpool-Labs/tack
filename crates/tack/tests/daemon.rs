@@ -71,6 +71,61 @@ fn socket_is_private_and_health_reports_packs_queue_and_quality() {
 }
 
 #[test]
+fn health_reports_no_accepted_quality_for_a_backend_without_an_acceptance_proof() {
+    // A mock backend cannot create the proof, so it cannot state accepted quality.
+    let stats = Arc::new(MockStats::default());
+    let scratch = Scratch::new();
+    let backend = calibrated(&stats);
+    assert!(backend.identity.acceptance.is_none());
+    let (handle, client) = start(&scratch, backend, |_| {});
+    let health = client.health().unwrap();
+    assert_eq!(health["ready"], true);
+    assert_eq!(health["quality_accepted"], false);
+    assert!(health.get("acceptance_sha256").is_none());
+    assert_eq!(health["calibration_fit_sha256"], FIT);
+    drop(handle);
+}
+
+// Explicit opt-in: this test needs a local accepted release; it never downloads one.
+// `TACK_TEST_ACCEPTED_RELEASE` names a directory that holds `release/`, `fit.json`, and
+// `acceptance.json`. The proof comes from the same verification as `tack daemon start`.
+#[test]
+fn health_reports_accepted_quality_for_a_verified_release_acceptance() {
+    use sha2::{Digest, Sha256};
+    use tack::pack_runner::{accept_release, read_accepted_fit, DecisionBackend, RuntimeBackend};
+    let Some(root) = std::env::var_os("TACK_TEST_ACCEPTED_RELEASE") else {
+        return;
+    };
+    let root = std::path::Path::new(&root);
+    let acceptance = root.join("acceptance.json");
+    let fit_bytes = read_accepted_fit(&root.join("fit.json")).unwrap();
+    let (local, accepted) = accept_release(
+        tack_runtime::LocalTokenizer::load_release(&root.join("release")).unwrap(),
+        &fit_bytes,
+        &acceptance,
+    )
+    .unwrap();
+    local.verify_release_weights().unwrap();
+    let expected: String = Sha256::digest(std::fs::read(&acceptance).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(accepted.verified_proof().acceptance_sha256(), expected);
+
+    let scratch = Scratch::new();
+    let factory: tack::daemon::BackendFactory = Box::new(move || {
+        Ok(Box::new(RuntimeBackend::accepted(local, &accepted)?) as Box<dyn DecisionBackend>)
+    });
+    let handle = spawn(DaemonConfig::new(scratch.socket()), factory, vec![]).unwrap();
+    let client = Client::unix(handle.socket_path()).with_timeout(Duration::from_secs(120));
+    let health = client.health().unwrap();
+    assert_eq!(health["ready"], true);
+    assert_eq!(health["quality_accepted"], true);
+    assert_eq!(health["acceptance_sha256"], expected.as_str());
+    drop(handle);
+}
+
+#[test]
 fn loose_existing_directory_is_refused_without_chmod() {
     let scratch = Scratch::new();
     let dir = scratch.socket().parent().unwrap().to_owned();

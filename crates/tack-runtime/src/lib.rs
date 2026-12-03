@@ -17,6 +17,12 @@ pub use prefix_cache::{
     prefix_token_ids_sha256, PrefixCache, PrefixCacheLimits, PrefixCacheStats, PrefixKey,
     DEFAULT_MAX_PREFIX_BYTES, DEFAULT_MAX_PREFIX_ENTRIES, PREFIX_TOKEN_IDS_FORMAT,
 };
+mod acceptance;
+pub use acceptance::{
+    load_release_acceptance, parse_release_acceptance, AcceptanceBinding, ReleaseAcceptanceV1,
+    TrackASummary, VerifiedAcceptance, VerifiedReleaseAcceptance, MAX_RELEASE_ACCEPTANCE_BYTES,
+    RELEASE_ACCEPTANCE_FORMAT,
+};
 mod quantized;
 pub use quantized::{
     ReleaseAdapter, ReleaseFile, ReleaseIdentity, ReleaseManifestV1, QUANTIZATION_FORMATS,
@@ -729,6 +735,36 @@ fn open_regular_file(path: &Path) -> Result<File, ValidationError> {
     }
 }
 
+/// Why [`read_regular_file`] returned no bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegularFileError {
+    /// The path is missing, a symlink, a FIFO, a directory, or another special file.
+    NotRegularFile,
+    /// The file holds more than the caller's byte limit.
+    TooLarge,
+    /// The read failed after the file opened.
+    Read,
+}
+
+/// Read at most `max_bytes` from a regular file. The open does not follow a symlink at
+/// `path` and does not block on a FIFO; the opened handle must be a regular file.
+pub fn read_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, RegularFileError> {
+    let file = open_regular_file(path).map_err(|_| RegularFileError::NotRegularFile)?;
+    let limit = max_bytes as u64;
+    if file.metadata().map_err(|_| RegularFileError::Read)?.len() > limit {
+        return Err(RegularFileError::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    // The size can change after the check, so the read has its own bound.
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| RegularFileError::Read)?;
+    if bytes.len() > max_bytes {
+        return Err(RegularFileError::TooLarge);
+    }
+    Ok(bytes)
+}
+
 fn checked_file(folder: &Path, name: &str, pin: &FilePin) -> Result<Vec<u8>, ValidationError> {
     let path = folder.join(name);
     if path.is_symlink() || !path.is_file() {
@@ -1075,8 +1111,8 @@ pub use checkpoint::CheckpointSummary;
 pub use checkpoint::ScoredBatch;
 #[cfg(feature = "checkpoint")]
 pub use checkpoint::{
-    load_confidence_fit, AppliedCalibration, AppliedConfidence, ConfidenceFit, LocalSession,
-    OfflineDecision,
+    load_confidence_fit, AcceptedFit, AppliedCalibration, AppliedConfidence, ConfidenceFit,
+    LocalSession, OfflineDecision, MAX_ACCEPTED_FIT_BYTES,
 };
 #[cfg(feature = "checkpoint")]
 pub use checkpoint::{HeldoutEvaluation, HeldoutGroup};
@@ -1671,6 +1707,46 @@ mod tests {
                 .unwrap_err()
                 .0
                 .contains("symlink"));
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bounded_regular_file_read_rejects_symlinks_fifos_and_large_files() {
+        let folder = std::env::temp_dir().join(format!(
+            "tack-bounded-read-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("file");
+        std::fs::write(&path, b"12345").unwrap();
+        assert_eq!(read_regular_file(&path, 5).unwrap(), b"12345");
+        assert_eq!(read_regular_file(&path, 4), Err(RegularFileError::TooLarge));
+        let link = folder.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let pipe = folder.join("pipe");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success());
+        // A FIFO with no writer blocks a plain open. The read must return at once.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let others = [link, pipe, folder.clone(), folder.join("missing")];
+        std::thread::spawn(move || {
+            let results = others.map(|other| read_regular_file(&other, 5));
+            let _ = sender.send(results);
+        });
+        let results = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the bounded read blocked");
+        for result in results {
+            assert_eq!(result, Err(RegularFileError::NotRegularFile));
         }
         std::fs::remove_dir_all(folder).unwrap();
     }

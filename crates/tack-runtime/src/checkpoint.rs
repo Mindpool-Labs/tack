@@ -515,6 +515,89 @@ pub fn load_confidence_fit(
     Ok(fit)
 }
 
+pub const MAX_ACCEPTED_FIT_BYTES: usize = 1_048_576;
+
+/// A feasible confidence fit and the operator-supplied acceptance that names its exact
+/// bytes and the loaded release. The fit itself still states `quality_accepted: false`.
+/// Only [`LocalTokenizer::accept_release_fit`] constructs this value.
+#[derive(Debug, Clone)]
+pub struct AcceptedFit {
+    fit: ConfidenceFit,
+    fit_sha256: String,
+    acceptance: crate::VerifiedAcceptance,
+}
+
+impl AcceptedFit {
+    pub fn fit(&self) -> &ConfidenceFit {
+        &self.fit
+    }
+
+    /// SHA-256 of the exact confidence fit file bytes.
+    pub fn fit_sha256(&self) -> &str {
+        &self.fit_sha256
+    }
+
+    pub fn acceptance(&self) -> &crate::VerifiedAcceptance {
+        &self.acceptance
+    }
+
+    /// The opaque proof that a backend identity needs to state accepted quality.
+    pub fn verified_proof(&self) -> crate::VerifiedReleaseAcceptance {
+        crate::VerifiedReleaseAcceptance::from_verified(&self.acceptance)
+    }
+
+    /// Check again that the acceptance names `release` and this fit.
+    pub fn verify(&self, release: &crate::ReleaseIdentity) -> Result<(), ValidationError> {
+        self.acceptance.verify(&crate::AcceptanceBinding {
+            release,
+            fit_weights_sha256: &self.fit.calibration.model.weights_sha256,
+            fit_sha256: &self.fit_sha256,
+        })
+    }
+}
+
+impl LocalTokenizer {
+    /// Verify a release acceptance for this quantized release and `fit_bytes`.
+    ///
+    /// The fit must validate against this loader's scoring identity and be feasible, so
+    /// no accepted fit exists without controls for every mode. The acceptance at
+    /// `acceptance` must then name this release manifest, this weight identity, and the
+    /// SHA-256 of `fit_bytes`, and pass every Track A threshold. Loads no tensors. Any
+    /// failure returns an error; no partial acceptance exists.
+    pub fn accept_release_fit(
+        &self,
+        fit_bytes: &[u8],
+        acceptance: &std::path::Path,
+    ) -> Result<AcceptedFit, ValidationError> {
+        let release = self
+            .release_identity()
+            .ok_or_else(|| error("release acceptance requires a quantized release"))?;
+        if fit_bytes.len() > MAX_ACCEPTED_FIT_BYTES {
+            return Err(error("confidence fit exceeds 1 MiB"));
+        }
+        let text =
+            std::str::from_utf8(fit_bytes).map_err(|_| error("invalid confidence fit JSON"))?;
+        let fit = load_confidence_fit(text, &self.calibration_model()?)?;
+        if !fit.selection.feasible {
+            return Err(error("confidence fit is infeasible"));
+        }
+        let fit_sha256 = crate::digest(fit_bytes);
+        let acceptance = crate::load_release_acceptance(
+            acceptance,
+            &crate::AcceptanceBinding {
+                release,
+                fit_weights_sha256: &fit.calibration.model.weights_sha256,
+                fit_sha256: &fit_sha256,
+            },
+        )?;
+        Ok(AcceptedFit {
+            fit,
+            fit_sha256,
+            acceptance,
+        })
+    }
+}
+
 impl ConfidenceFit {
     pub fn validate(&self, expected: &CalibrationModel) -> Result<(), ValidationError> {
         if self.format != "tack-confidence-fit-v1" || self.quality_accepted {

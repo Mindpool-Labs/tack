@@ -162,7 +162,7 @@ fn json_reply(status: StatusCode, value: serde_json::Value) -> Reply {
 fn health(shared: &Shared) -> Reply {
     let stats = &shared.stats;
     let ready = !shared.stopping.load(Ordering::SeqCst);
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "ready": ready,
         "model_loaded": stats.loaded.load(Ordering::SeqCst),
         "model_identity_sha256": shared.identity.model_identity_sha256,
@@ -170,7 +170,7 @@ fn health(shared: &Shared) -> Reply {
         "quantization": shared.identity.precision,
         "calibrated": shared.identity.calibration_fit_sha256.is_some(),
         "calibration_fit_sha256": shared.identity.calibration_fit_sha256,
-        "quality_accepted": false,
+        "quality_accepted": shared.identity.quality_accepted(),
         "loaded_packs": shared.packs,
         "idle_timeout_secs": shared.idle_timeout.map(|t| t.as_secs_f64()).unwrap_or(0.0),
         "queue": {
@@ -187,6 +187,9 @@ fn health(shared: &Shared) -> Reply {
             "unloads": stats.unloads.load(Ordering::SeqCst),
         },
     });
+    if let Some(digest) = shared.identity.acceptance_sha256() {
+        body["acceptance_sha256"] = digest.into();
+    }
     json_reply(
         if ready {
             StatusCode::OK
@@ -786,10 +789,16 @@ pub fn run(
 ) -> Result<(), DaemonError> {
     let socket = config.socket_path.clone();
     let started = start(config, factory, packs, Arc::new(Notify::new()))?;
-    eprintln!(
-        "tackd: ready at {}; quality acceptance remains pending",
-        socket.display()
-    );
+    match started.shared.identity.acceptance_sha256() {
+        Some(digest) => eprintln!(
+            "tackd: ready at {}; release acceptance {digest} verified",
+            socket.display()
+        ),
+        _ => eprintln!(
+            "tackd: ready at {}; quality acceptance remains pending",
+            socket.display()
+        ),
+    }
     serve_started(started, true)
 }
 

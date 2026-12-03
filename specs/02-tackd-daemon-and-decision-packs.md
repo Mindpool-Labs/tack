@@ -84,8 +84,9 @@ Replace compile-time `include_str!("triage_request.json")` with external, schema
 
 ### 1.4 Clean Developer CLI vs Research Lab Separation
 - **Shippable developer commands (`tack`)**:
-  - `tack verify <release-dir> [--manifest-sha256 <sha256>]`
-  - `tack daemon start|stop|status`
+  - `tack verify <release-dir> [--manifest-sha256 <sha256>] [--acceptance <file> --fit <file>]`
+  - `tack daemon start|stop|status` (`start --release <release-dir> --fit <fit> [--acceptance <file>]`)
+  - `quality_accepted` is `true` only while a `tack-release-acceptance-v1` artifact verifies against the loaded release manifest digest, the weight identity, and the SHA-256 of the exact confidence fit bytes, and passes every Track A threshold. `release.json` and the confidence fit always state `quality_accepted: false`. The artifact is digest-bound and unsigned; the operator must obtain it from a trusted source.
   - `tack decide --pack <id>|--input <file>`
   - `tack triage --diagnostic <text|file>`
   - `tack pack validate <pack.json>`

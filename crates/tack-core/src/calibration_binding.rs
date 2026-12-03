@@ -105,6 +105,47 @@ pub fn request_digest(request: &Request) -> Result<String, ValidationError> {
     hash(request)
 }
 
+/// True when every example has one hard target (probability 1, all others 0) and that
+/// label has the strictly highest score. Such a mode has zero fitting errors.
+fn strictly_separable(examples: &[CalibrationExample]) -> bool {
+    examples.iter().all(|example| {
+        let mut hard = example.targets.iter().filter(|(_, target)| **target != 0.0);
+        let (Some((gold, target)), None) = (hard.next(), hard.next()) else {
+            return false;
+        };
+        let Some(gold_score) = example.log_scores.get(gold) else {
+            return false;
+        };
+        *target == 1.0
+            && example
+                .log_scores
+                .iter()
+                .all(|(label, score)| label == gold || score < gold_score)
+    })
+}
+
+/// Keep the identity temperature when both conditions hold:
+/// 1. the mode is strictly separable (see [`strictly_separable`]), and
+/// 2. the fit stops at the lower bound (`at_bound` and `temperature == 0.05`).
+///
+/// A strictly separable mode has no finite NLL minimum, so the scalar fit sharpens until
+/// the bound stops it. That bound multiplies every later logit by 20 and removes
+/// abstention on uncertain inputs. A lower-bound fit on any other data, for example
+/// underconfident scores with soft targets, stays as fitted. The upper bound is a
+/// softening result and stays as fitted.
+fn guard_separable(fit: TemperatureFit, examples: &[CalibrationExample]) -> TemperatureFit {
+    if fit.at_bound && fit.temperature == 0.05 && strictly_separable(examples) {
+        return TemperatureFit {
+            temperature: 1.0,
+            observations: fit.observations,
+            before_nll: fit.before_nll,
+            after_nll: fit.before_nll,
+            at_bound: false,
+        };
+    }
+    fit
+}
+
 /// Validate all splits for isolation, then fit only complete calibration inputs.
 /// This binds supplied scores to requests and a caller-verified fixed model identity.
 /// It does not prove how supplied scores were produced or grant model quality acceptance.
@@ -188,7 +229,12 @@ pub fn fit_calibration(
     )?;
     let temperatures = populations
         .into_iter()
-        .map(|(kind, examples)| Ok((kind, fit_temperature(&examples)?)))
+        .map(|(kind, examples)| {
+            Ok((
+                kind,
+                guard_separable(fit_temperature(&examples)?, &examples),
+            ))
+        })
         .collect::<Result<_, ValidationError>>()?;
     Ok(CalibrationArtifact {
         format: "tack-calibration-v1".into(),

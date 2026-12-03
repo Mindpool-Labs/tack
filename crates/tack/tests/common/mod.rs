@@ -47,6 +47,7 @@ impl MockBackend {
                 calibration_fit_sha256: None,
                 device: "cpu".into(),
                 precision: "f32".into(),
+                acceptance: None,
             },
             fitted: None,
             ignore_controls: false,

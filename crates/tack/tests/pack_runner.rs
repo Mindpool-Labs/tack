@@ -17,6 +17,7 @@ fn identity(model: &str, fit: Option<&str>) -> BackendIdentity {
         calibration_fit_sha256: fit.map(Into::into),
         device: "cpu".into(),
         precision: "f32".into(),
+        acceptance: None,
     }
 }
 
@@ -359,4 +360,54 @@ fn invalid_runs_fail_before_the_backend_loads() {
     assert!(prepare_decide(&backend, request, None).is_err());
     assert_eq!(stats.loads.load(Ordering::SeqCst), 0);
     assert!(!tack::pack_runner::DecisionBackend::is_loaded(&backend));
+}
+
+#[test]
+fn backend_identity_without_an_acceptance_proof_states_no_accepted_quality() {
+    // Only `tack_runtime` creates the proof, so this test cannot build an accepted identity.
+    let item = identity(MODEL, Some(FIT));
+    assert!(!item.quality_accepted());
+    assert!(item.acceptance_sha256().is_none());
+    let value = serde_json::to_value(&item).unwrap();
+    assert!(value.get("acceptance").is_none());
+}
+
+#[cfg(all(unix, feature = "checkpoint"))]
+#[test]
+fn accepted_fit_read_rejects_symlinks_and_fifos_without_blocking() {
+    use tack::pack_runner::read_accepted_fit;
+    let scratch = Scratch::new();
+    let path = scratch.path("fit.json");
+    std::fs::write(&path, b"{}").unwrap();
+    assert_eq!(read_accepted_fit(&path).unwrap(), b"{}");
+    let link = scratch.path("link.json");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let pipe = scratch.path("pipe.json");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap()
+        .success());
+    // A FIFO with no writer blocks a plain open. The read must return at once.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let others = [link, pipe, scratch.0.clone(), scratch.path("missing.json")];
+    std::thread::spawn(move || {
+        let results = others.map(|other| read_accepted_fit(&other).map_err(|error| error.0));
+        let _ = sender.send(results);
+    });
+    let results = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the confidence fit read blocked");
+    for result in results {
+        assert_eq!(
+            result.unwrap_err(),
+            "cannot open confidence fit as a regular file"
+        );
+    }
+    let large = scratch.path("large.json");
+    std::fs::write(&large, vec![b' '; 1_048_577]).unwrap();
+    assert!(read_accepted_fit(&large)
+        .unwrap_err()
+        .0
+        .contains("exceeds 1 MiB"));
 }

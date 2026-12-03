@@ -57,6 +57,26 @@ pub struct BackendIdentity {
     pub calibration_fit_sha256: Option<String>,
     pub device: String,
     pub precision: String,
+    /// Proof of a verified release acceptance. Only `tack_runtime` creates the proof, from
+    /// an acceptance that verified against the loaded release and the exact bytes of a
+    /// feasible confidence fit. A manifest, a fit, or a backend cannot create one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<tack_runtime::VerifiedReleaseAcceptance>,
+}
+
+impl BackendIdentity {
+    /// True only while the identity holds a verified release acceptance proof.
+    pub fn quality_accepted(&self) -> bool {
+        self.acceptance.is_some()
+    }
+
+    /// SHA-256 of the verified release acceptance bytes. Present exactly when
+    /// `quality_accepted` is true.
+    pub fn acceptance_sha256(&self) -> Option<&str> {
+        self.acceptance
+            .as_ref()
+            .map(tack_runtime::VerifiedReleaseAcceptance::acceptance_sha256)
+    }
 }
 
 /// A local scoring backend. The daemon owns exactly one instance on one worker thread.
@@ -483,15 +503,28 @@ pub fn verify_release(
     dir: &Path,
     manifest_sha256: Option<&str>,
 ) -> Result<serde_json::Value, ValidationError> {
-    let local = match manifest_sha256 {
-        Some(pin) => tack_runtime::LocalTokenizer::load_release_pinned(dir, pin)?,
-        None => tack_runtime::LocalTokenizer::load_release(dir)?,
-    };
+    let local = load_release(dir, manifest_sha256)?;
+    release_report(&local, manifest_sha256.is_some())
+}
+
+fn load_release(
+    dir: &Path,
+    manifest_sha256: Option<&str>,
+) -> Result<tack_runtime::LocalTokenizer, ValidationError> {
+    match manifest_sha256 {
+        Some(pin) => tack_runtime::LocalTokenizer::load_release_pinned(dir, pin),
+        None => tack_runtime::LocalTokenizer::load_release(dir),
+    }
+}
+
+fn release_report(
+    local: &tack_runtime::LocalTokenizer,
+    externally_pinned: bool,
+) -> Result<serde_json::Value, ValidationError> {
     let release = local.verify_release_weights()?;
     if release.quality_accepted {
         return Err(invalid("a release must not claim accepted quality"));
     }
-    let externally_pinned = manifest_sha256.is_some();
     let mut checks = Vec::new();
     if externally_pinned {
         checks.push("release-manifest-sha256-matches-external-pin");
@@ -512,6 +545,87 @@ pub fn verify_release(
         "release": release,
     }))
     .map_err(|_| invalid("cannot serialize release verification"))
+}
+
+/// As [`verify_release`], and also verify a release acceptance for the release and the
+/// confidence fit at `fit`. The report then states `quality_accepted: true` with the
+/// digests of the acceptance and the fit bytes. Without a verified acceptance this
+/// function returns an error and no report.
+///
+/// The nested `release` object still states `quality_accepted: false`: the manifest
+/// makes no quality claim. The acceptance artifact is the only source of the claim.
+#[cfg(feature = "checkpoint")]
+pub fn verify_release_accepted(
+    dir: &Path,
+    manifest_sha256: Option<&str>,
+    fit: &Path,
+    acceptance: &Path,
+) -> Result<serde_json::Value, ValidationError> {
+    let fit_bytes = read_accepted_fit(fit)?;
+    let local = load_release(dir, manifest_sha256)?;
+    let mut report = release_report(&local, manifest_sha256.is_some())?;
+    let (_, accepted) = accept_release(local, &fit_bytes, acceptance)?;
+    let fields = report
+        .as_object_mut()
+        .ok_or_else(|| invalid("cannot serialize release verification"))?;
+    if let Some(serde_json::Value::Array(checks)) = fields.get_mut("checks") {
+        checks.extend(
+            [
+                "confidence-fit-matches-release-identity",
+                "release-acceptance-names-manifest-weights-and-fit-bytes",
+                "release-acceptance-track-a-thresholds",
+            ]
+            .map(serde_json::Value::from),
+        );
+    }
+    fields.insert("quality_accepted".into(), true.into());
+    fields.insert(
+        "acceptance_sha256".into(),
+        accepted.acceptance().acceptance_sha256().into(),
+    );
+    fields.insert("fit_sha256".into(), accepted.fit_sha256().into());
+    fields.insert(
+        "acceptance".into(),
+        serde_json::to_value(accepted.acceptance().acceptance())
+            .map_err(|_| invalid("cannot serialize release verification"))?,
+    );
+    Ok(report)
+}
+
+/// Read the confidence fit bytes that a release acceptance names. The path must be a
+/// regular file, not a symlink or a FIFO, of at most 1 MiB.
+#[cfg(feature = "checkpoint")]
+pub fn read_accepted_fit(path: &Path) -> Result<Vec<u8>, ValidationError> {
+    use tack_runtime::RegularFileError;
+    tack_runtime::read_regular_file(path, tack_runtime::MAX_ACCEPTED_FIT_BYTES).map_err(|kind| {
+        invalid(match kind {
+            RegularFileError::NotRegularFile => "cannot open confidence fit as a regular file",
+            RegularFileError::TooLarge => "confidence fit exceeds 1 MiB",
+            RegularFileError::Read => "cannot read confidence fit",
+        })
+    })
+}
+
+/// Configure a loaded quantized release for the fit in `fit_bytes`, then verify the
+/// release acceptance against the release identity and the SHA-256 of `fit_bytes`.
+/// Loads no tensors. Any mismatch or failed gate returns an error.
+#[cfg(feature = "checkpoint")]
+pub fn accept_release(
+    local: tack_runtime::LocalTokenizer,
+    fit_bytes: &[u8],
+    acceptance: &Path,
+) -> Result<(tack_runtime::LocalTokenizer, tack_runtime::AcceptedFit), ValidationError> {
+    if fit_bytes.len() > tack_runtime::MAX_ACCEPTED_FIT_BYTES {
+        return Err(invalid("confidence fit exceeds 1 MiB"));
+    }
+    let fit: tack_runtime::ConfidenceFit = std::str::from_utf8(fit_bytes)
+        .ok()
+        .and_then(|text| tack_core::parse_json(text).ok())
+        .ok_or_else(|| invalid("invalid confidence fit JSON"))?;
+    let local = configure_release_for_fit(local, &fit)?;
+    // `accept_release_fit` refuses an infeasible fit, so every `AcceptedFit` is feasible.
+    let accepted = local.accept_release_fit(fit_bytes, acceptance)?;
+    Ok((local, accepted))
 }
 
 /// The score protocol a release daemon uses for `fit`. Release daemons always use v2
@@ -536,8 +650,18 @@ pub fn load_release_for_fit(
     dir: &Path,
     fit: &tack_runtime::ConfidenceFit,
 ) -> Result<tack_runtime::LocalTokenizer, ValidationError> {
+    // The fit names its score protocol; check it before any asset is read.
+    release_score_format(&fit.calibration.model)?;
+    configure_release_for_fit(tack_runtime::LocalTokenizer::load_release(dir)?, fit)
+}
+
+#[cfg(feature = "checkpoint")]
+fn configure_release_for_fit(
+    local: tack_runtime::LocalTokenizer,
+    fit: &tack_runtime::ConfidenceFit,
+) -> Result<tack_runtime::LocalTokenizer, ValidationError> {
     let score_format = release_score_format(&fit.calibration.model)?;
-    let local = tack_runtime::LocalTokenizer::load_release(dir)?
+    let local = local
         .with_input_format(tack_runtime::InputFormat::V2)?
         .with_score_format(score_format)?;
     fit.validate(&local.calibration_model()?)?;
@@ -572,6 +696,7 @@ impl RuntimeBackend {
             calibration_fit_sha256: Some(confidence_fit_sha256(&fit)?),
             device: model.device.clone(),
             precision: model.precision.clone(),
+            acceptance: None,
         };
         Ok(Self {
             local: Box::leak(Box::new(local)),
@@ -580,6 +705,23 @@ impl RuntimeBackend {
             identity,
             session: None,
         })
+    }
+
+    /// As [`RuntimeBackend::new`] for an accepted release fit. The acceptance is checked
+    /// again against the release identity of `local`; only then does the backend
+    /// identity state `quality_accepted: true`.
+    pub fn accepted(
+        local: tack_runtime::LocalTokenizer,
+        accepted: &tack_runtime::AcceptedFit,
+    ) -> Result<Self, ValidationError> {
+        let release = local
+            .release_identity()
+            .ok_or_else(|| invalid("release acceptance requires a quantized release"))?;
+        accepted.verify(release)?;
+        let proof = accepted.verified_proof();
+        let mut backend = Self::new(local, accepted.fit().clone())?;
+        backend.identity.acceptance = Some(proof);
+        Ok(backend)
     }
 }
 
