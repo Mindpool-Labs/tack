@@ -101,7 +101,7 @@ def validate_manifest(manifest):
                     "invalid SHA-256 pin")
             role = "weights" if name == "model.safetensors" or name in shards else "metadata"
             require(pin["role"] == role, "invalid model file role")
-            limit = (SHARD_LIMIT if name in shards else 2_000_000_000) if role == "weights" else (
+            limit = SHARD_LIMIT if role == "weights" else (
                 INDEX_LIMIT if name == "model.safetensors.index.json" else METADATA_LIMIT)
             require(type(pin["size"]) is int and 0 < pin["size"] <= limit, "invalid model file size")
         require(sum(pin["size"] for name, pin in files.items() if pin["role"] == "weights") <= WEIGHTS_TOTAL_LIMIT,
