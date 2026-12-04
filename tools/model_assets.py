@@ -15,7 +15,7 @@ import urllib.request
 MANIFEST = Path(__file__).with_name("models.json")
 # config.json model_type values of the supported decoder families.
 MODEL_TYPES = ("qwen3", "llama", "gemma4")
-METADATA_LIMIT = 16_000_000
+METADATA_LIMIT = 40_000_000
 INDEX_LIMIT = 1_048_576
 SHARD_LIMIT = 4_000_000_000
 WEIGHTS_TOTAL_LIMIT = 12_000_000_000
@@ -101,8 +101,10 @@ def validate_manifest(manifest):
                     "invalid SHA-256 pin")
             role = "weights" if name == "model.safetensors" or name in shards else "metadata"
             require(pin["role"] == role, "invalid model file role")
-            limit = SHARD_LIMIT if role == "weights" else (
-                INDEX_LIMIT if name == "model.safetensors.index.json" else METADATA_LIMIT)
+            limit = (
+                (WEIGHTS_TOTAL_LIMIT if name == "model.safetensors" else SHARD_LIMIT)
+                if role == "weights" else (
+                    INDEX_LIMIT if name == "model.safetensors.index.json" else METADATA_LIMIT))
             require(type(pin["size"]) is int and 0 < pin["size"] <= limit, "invalid model file size")
         require(sum(pin["size"] for name, pin in files.items() if pin["role"] == "weights") <= WEIGHTS_TOTAL_LIMIT,
                 "total model weights exceed 12 GB")
@@ -256,13 +258,15 @@ def verify_model(manifest, key, root, require_weights=False):
         inspect_sharded_index(folder, model)
     config = json.loads((folder / "config.json").read_text(encoding="utf-8"), object_pairs_hook=unique_object)
     require(isinstance(config, dict) and config.get("model_type") == model["model_type"], "config model_type mismatch")
+    shape_config = config.get("text_config") if model["model_type"] == "gemma4" else config
+    require(isinstance(shape_config, dict), "invalid config text_config")
     for field in ("vocab_size", "num_hidden_layers"):
-        require(type(config.get(field)) is int and config[field] > 0, f"invalid config {field}")
+        require(type(shape_config.get(field)) is int and shape_config[field] > 0, f"invalid config {field}")
     return {
         "model": key, "revision": model["revision"], "model_type": model["model_type"],
         "metadata_files": metadata, "weights_present": weights_present,
-        "inference_tested": False, "vocab_size": config["vocab_size"],
-        "num_hidden_layers": config["num_hidden_layers"],
+        "inference_tested": False, "vocab_size": shape_config["vocab_size"],
+        "num_hidden_layers": shape_config["num_hidden_layers"],
     }
 
 

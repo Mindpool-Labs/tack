@@ -947,7 +947,7 @@ def load_merged(folder, manifest, base_model):
                 and isinstance(entry['sha256'], str) and SHA256.fullmatch(entry['sha256']) is not None,
                 f'invalid merged file pin: {name}')
     for name in shards:
-        require(files[name]['role'] == 'weights' and files[name]['size'] <= merge.MAX_SHARD_BYTES,
+        require(files[name]['role'] == 'weights' and files[name]['size'] <= merge.shard_limit(name),
                 f'invalid merged weight pin: {name}')
     for name, entry in metadata.items():
         require(files[name] == entry, f'merged checkpoint changed pinned base file: {name}')
@@ -1086,7 +1086,7 @@ def source_tensors(source, evidence):
     """
     produced, payload, merged_names = {}, 0, []
     for (shard, pin), (_, layout) in zip(source.shards, source.layouts):
-        raw = merge.read_regular(source.folder / shard, merge.MAX_SHARD_BYTES, pin)
+        raw = merge.read_regular(source.folder / shard, merge.shard_limit(shard), pin)
         tensors = merge.parse_safetensors(raw, source.dtypes)
         require({name: (dtype, shape) for name, (dtype, shape, _) in tensors.items()} == layout,
                 f'{shard} changed while the release was built')

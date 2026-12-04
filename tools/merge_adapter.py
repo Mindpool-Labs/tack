@@ -44,6 +44,10 @@ MAX_ADAPTER_BYTES = 128_000_000
 MAX_HEADER_BYTES = 16_000_000
 MAX_SHARD_BYTES = 4_000_000_000
 MAX_RECORD_BYTES = 1_048_576
+
+
+def shard_limit(name):
+    return model_assets.WEIGHTS_TOTAL_LIMIT if name == 'model.safetensors' else MAX_SHARD_BYTES
 DTYPE_SIZES = {'F32': 4, 'BF16': 2, 'F16': 2}
 SHA256 = re.compile(r'[0-9a-f]{64}')
 
@@ -496,7 +500,7 @@ def merge_export(export, output, manifest_path=model_assets.MANIFEST, backend=No
     destination = OutputDirectory(output)
     try:
         for shard in plan.shards:
-            raw = read_regular(export / shard, MAX_SHARD_BYTES, pin['files'][shard])
+            raw = read_regular(export / shard, shard_limit(shard), pin['files'][shard])
             tensors = parse_safetensors(raw)
             for name in tensors:
                 require(name not in produced, f'duplicate tensor across shards: {name}')
