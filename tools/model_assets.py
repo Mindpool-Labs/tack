@@ -13,6 +13,8 @@ import urllib.request
 
 
 MANIFEST = Path(__file__).with_name("models.json")
+# config.json model_type values of the supported decoder families.
+MODEL_TYPES = ("qwen3", "llama")
 METADATA_LIMIT = 16_000_000
 INDEX_LIMIT = 1_048_576
 SHARD_LIMIT = 4_000_000_000
@@ -63,7 +65,7 @@ def validate_manifest(manifest):
         require(isinstance(model["revision"], str) and re.fullmatch(r"[0-9a-f]{40}", model["revision"]),
                 "model revision must be a full immutable commit hash")
         require(model["license"] == "Apache-2.0", "only reviewed Apache-2.0 candidates are supported")
-        require(model["model_type"] in ("qwen3", "llama"), "unsupported model_type")
+        require(model["model_type"] in MODEL_TYPES, "unsupported model_type")
         if "chat_profile" in model:
             require(model["model_type"] == "qwen3" and model["chat_profile"] == "qwen3-instruct",
                     "unsupported chat profile")

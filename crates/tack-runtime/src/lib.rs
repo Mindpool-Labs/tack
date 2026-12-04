@@ -149,11 +149,16 @@ struct FilePin {
     role: String,
 }
 
+/// Decoder families with LoRA attention targets and a known quantized GGUF layout.
+pub(crate) fn is_decoder_family(model_type: &str) -> bool {
+    matches!(model_type, "qwen3" | "llama")
+}
+
 impl ModelPin {
     fn validate_weight_layout(&self) -> Result<(), ValidationError> {
         if let Some(adapter) = &self.adapter {
             adapter.config.validate()?;
-            if self.model_type != "qwen3"
+            if !is_decoder_family(&self.model_type)
                 || adapter.file.role != "adapter"
                 || adapter.file.size == 0
                 || adapter.file.size > adapter::MAX_ADAPTER_BYTES
@@ -821,10 +826,11 @@ impl LocalTokenizer {
         &self.device_report
     }
 
-    /// Select the prompt layout. V2 needs offset prefill, which only Qwen3 supports here.
+    /// Select the prompt layout. V2 scoring needs offset prefill. Qwen3 and quantized Llama
+    /// models support it; an F32 Llama checkpoint can prepare v2 prompts but cannot score them.
     pub fn with_input_format(mut self, format: InputFormat) -> Result<Self, ValidationError> {
-        if format == InputFormat::V2 && self.pin.model_type != "qwen3" {
-            return Err(error("input format v2 requires a Qwen3 model"));
+        if format == InputFormat::V2 && !is_decoder_family(&self.pin.model_type) {
+            return Err(error("input format v2 requires a Qwen3 or Llama model"));
         }
         self.input_format = format;
         Ok(self)
@@ -1387,13 +1393,22 @@ mod tests {
             one.questions[0].prefix_token_ids_sha256,
             one.questions[1].prefix_token_ids_sha256
         );
+        // A Llama tokenizer prepares the same two-segment layout, without a thinking block.
         let (llama, _guard) = test_support::local("llama");
-        assert!(llama
+        let llama = llama.with_input_format(InputFormat::V2).unwrap();
+        let prepared = llama.prepare(&first).unwrap();
+        for (a, b) in prepared.questions.iter().zip(&one.questions) {
+            assert_eq!(a.prefix_token_count, b.prefix_token_count);
+            assert_eq!(a.prefix_sha256, b.prefix_sha256);
+            assert!(a.prompt.ends_with("<|im_start|>assistant\n"));
+        }
+        let (other, _guard) = test_support::local("gpt2");
+        assert!(other
             .with_input_format(InputFormat::V2)
             .err()
             .unwrap()
             .0
-            .contains("Qwen3"));
+            .contains("Qwen3 or Llama"));
     }
 
     fn marker_local(format: InputFormat) -> (LocalTokenizer, test_support::Folder) {

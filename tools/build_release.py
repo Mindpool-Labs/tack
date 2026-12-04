@@ -9,8 +9,10 @@ The source is one of three verified directories:
   write for the same inputs and arithmetic is computed and bound into the release;
 * a pinned base model directory, which gives a release without an adapter.
 
-The F32 GGUF carries the qwen3 compute metadata that crates/tack-runtime/src/quantized.rs
-checks and the tokenizer metadata that llama.cpp needs. llama-quantize turns it into
+The base is a pinned Qwen3 or Llama-family model. The F32 GGUF carries the qwen3 or
+llama compute metadata that crates/tack-runtime/src/quantized.rs checks and the
+tokenizer metadata that llama.cpp needs. A Llama GGUF stores the query and key rows in
+the llama.cpp order. llama-quantize turns the F32 GGUF into
 model.gguf, which must pass the same checks as the Rust loader before release.json is
 written. The output directory is reserved with an exclusive mkdir, every file is
 written relative to its descriptor, and release.json is published last with a
@@ -62,8 +64,10 @@ INTEGER_TYPES = {UINT8, INT8, UINT16, INT16, UINT32, INT32, UINT64, INT64}
 
 # ggml tensor types: id -> (name, block elements, block bytes).
 GGML_F32, GGML_F16, GGML_Q8_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K, GGML_BF16 = 0, 1, 8, 12, 13, 14, 30
+GGML_Q5_0, GGML_Q5_1 = 6, 7
 GGML_TYPES = {
     GGML_F32: ('F32', 1, 4), GGML_F16: ('F16', 1, 2), GGML_Q8_0: ('Q8_0', 32, 34),
+    GGML_Q5_0: ('Q5_0', 32, 22), GGML_Q5_1: ('Q5_1', 32, 24),
     GGML_Q4_K: ('Q4_K', 256, 144), GGML_Q5_K: ('Q5_K', 256, 176),
     GGML_Q6_K: ('Q6_K', 256, 210), GGML_BF16: ('BF16', 1, 2),
 }
@@ -73,13 +77,23 @@ TOKEN_NORMAL, TOKEN_UNKNOWN, TOKEN_CONTROL, TOKEN_USER_DEFINED, TOKEN_UNUSED, TO
 PAD_TOKEN_TYPE = TOKEN_UNUSED
 
 # file_type values are llama.cpp LLAMA_FTYPE_MOSTLY_*; matrix types mirror quantized.rs.
+# llama-quantize stores a K type only for rows of whole K_QUANT_BLOCK values. A shorter
+# row gets the fallback of the K type: Q4_K -> Q5_0, Q5_K -> Q5_1, Q6_K -> Q8_0. Only a
+# Llama release admits the fallback types, and only for such rows.
+K_QUANT_BLOCK = 256
 QUANTIZATIONS = {
     'Q4_K_M': {'format': 'gguf-q4_k_m-v1', 'file_type': 15, 'primary': GGML_Q4_K,
                'matrix': {GGML_Q4_K, GGML_Q5_K, GGML_Q6_K},
-               'arguments': ['--token-embedding-type', 'Q6_K']},
+               'fallback': {GGML_Q5_0, GGML_Q5_1, GGML_Q8_0},
+               'arguments': ['--token-embedding-type', 'Q6_K'],
+               'fallback_arguments': ['--token-embedding-type', 'Q8_0']},
     'Q8_0': {'format': 'gguf-q8_0-v1', 'file_type': 7, 'primary': GGML_Q8_0,
-             'matrix': {GGML_Q8_0}, 'arguments': []},
+             'matrix': {GGML_Q8_0}, 'fallback': {GGML_Q8_0}, 'arguments': [],
+             'fallback_arguments': []},
 }
+
+# config.json model_type -> the GGUF architecture of the same name.
+FAMILIES = {'qwen3': 'Qwen3', 'llama': 'Llama'}
 
 LAYER_PARTS = {
     'input_layernorm': 'attn_norm', 'post_attention_layernorm': 'ffn_norm',
@@ -88,6 +102,8 @@ LAYER_PARTS = {
     'self_attn.k_norm': 'attn_k_norm', 'mlp.gate_proj': 'ffn_gate', 'mlp.up_proj': 'ffn_up',
     'mlp.down_proj': 'ffn_down',
 }
+# Only Qwen3 normalizes each query and key head.
+HEAD_NORM_PARTS = {'attn_q_norm', 'attn_k_norm'}
 LAYER_TENSOR = re.compile(r'model\.layers\.(0|[1-9][0-9]*)\.(.+)\.weight')
 MERGED_KEYS = {
     'format', 'base_model', 'base_revision', 'base_weights_sha256', 'adapter',
@@ -277,31 +293,57 @@ def read_gguf_header(read, limit=MAX_GGUF_HEADER_BYTES):
             'alignment': alignment, 'data_offset': data_offset}
 
 
-# Qwen3 configuration, tensor layout, and tokenizer metadata.
+# Model configuration, tensor layout, and tokenizer metadata.
 
 def config_shape(config_bytes):
     """The fields quantized.rs reads from config.json, with the same checks."""
     try:
         config = json.loads(config_bytes.decode('utf-8'), object_pairs_hook=unique_object)
     except (UnicodeDecodeError, json.JSONDecodeError) as exception:
-        raise ValueError('invalid Qwen3 configuration') from exception
-    require(isinstance(config, dict) and config.get('model_type') == 'qwen3',
-            'quantized releases require a Qwen3 configuration')
-    shape = {'config': config}
+        raise ValueError('invalid release config.json') from exception
+    require(isinstance(config, dict) and isinstance(config.get('model_type'), str)
+            and config['model_type'] in FAMILIES,
+            'quantized releases require a Qwen3 or Llama configuration')
+    family = config['model_type']
+    label = FAMILIES[family]
+    shape = {'config': config, 'family': family}
+
+    def integer(field):
+        value = config.get(field)
+        require(type(value) is int and 0 < value <= U32_MAX, f'invalid {label} configuration {field}')
+        return value
+
     for key, field in (('layers', 'num_hidden_layers'), ('hidden', 'hidden_size'),
                        ('intermediate', 'intermediate_size'), ('heads', 'num_attention_heads'),
-                       ('kv_heads', 'num_key_value_heads'), ('head_dim', 'head_dim'),
+                       ('kv_heads', 'num_key_value_heads'),
                        ('context', 'max_position_embeddings'), ('vocab', 'vocab_size')):
-        value = config.get(field)
-        require(type(value) is int and 0 < value <= U32_MAX, f'invalid Qwen3 configuration {field}')
-        shape[key] = value
+        shape[key] = integer(field)
+    if family == 'qwen3':
+        shape['head_dim'] = integer('head_dim')
+    else:
+        # The Llama loader takes head_dim as hidden / heads, rotates it in pairs, and
+        # repeats each key-value head heads / kv_heads times.
+        derived = shape['hidden'] // shape['heads']
+        require(shape['hidden'] % shape['heads'] == 0 and derived % 2 == 0,
+                f'invalid {label} configuration hidden_size')
+        require(shape['heads'] % shape['kv_heads'] == 0,
+                f'invalid {label} configuration num_key_value_heads')
+        require(config.get('head_dim') is None or integer('head_dim') == derived,
+                f'invalid {label} configuration head_dim')
+        # Features the GGUF layout and the loader do not carry.
+        for field in ('attention_bias', 'mlp_bias'):
+            val = config.get(field)
+            require(val is None or val is False, f'invalid {label} configuration {field}')
+        require(config.get('hidden_act') in (None, 'silu'),
+                f'invalid {label} configuration hidden_act')
+        shape['head_dim'] = derived
     require(type(config.get('tie_word_embeddings')) is bool,
-            'invalid Qwen3 configuration tie_word_embeddings')
+            f'invalid {label} configuration tie_word_embeddings')
     shape['tied'] = config['tie_word_embeddings']
     for key, field in (('rope_theta', 'rope_theta'), ('rms_norm_eps', 'rms_norm_eps')):
         value = config.get(field)
         require(type(value) in (int, float) and math.isfinite(value) and value > 0,
-                f'invalid Qwen3 configuration {field}')
+                f'invalid {label} configuration {field}')
         shape[key] = float(value)
     # The GGUF carries no RoPE scaling metadata, so a scaled checkpoint would load wrong.
     require(config.get('rope_scaling') is None, 'RoPE scaling is unsupported in releases')
@@ -321,12 +363,13 @@ def expected_tensors(shape):
                            ('attn_output', [hidden, q]), ('attn_q_norm', [shape['head_dim']]),
                            ('attn_k_norm', [shape['head_dim']]), ('ffn_gate', [inter, hidden]),
                            ('ffn_up', [inter, hidden]), ('ffn_down', [hidden, inter])):
-            tensors[f'blk.{layer}.{part}.weight'] = dims
+            if shape['family'] == 'qwen3' or part not in HEAD_NORM_PARTS:
+                tensors[f'blk.{layer}.{part}.weight'] = dims
     return tensors
 
 
 def gguf_tensor_name(name, shape):
-    """Map a Hugging Face Qwen3 tensor name to GGUF, or None for a tied lm_head."""
+    """Map a Hugging Face tensor name to GGUF, or None for a tied lm_head."""
     if name == 'model.embed_tokens.weight':
         return 'token_embd.weight'
     if name == 'model.norm.weight':
@@ -335,9 +378,40 @@ def gguf_tensor_name(name, shape):
         # Tied checkpoints reuse token_embd, as Hugging Face and llama.cpp both do.
         return None if shape['tied'] else 'output.weight'
     match = LAYER_TENSOR.fullmatch(name)
-    require(match is not None and int(match[1]) < shape['layers'] and match[2] in LAYER_PARTS,
-            f'unsupported Qwen3 tensor: {name}')
+    require(match is not None and int(match[1]) < shape['layers'] and match[2] in LAYER_PARTS
+            and (shape['family'] == 'qwen3' or LAYER_PARTS[match[2]] not in HEAD_NORM_PARTS),
+            f'unsupported {FAMILIES[shape["family"]]} tensor: {name}')
     return f'blk.{match[1]}.{LAYER_PARTS[match[2]]}.weight'
+
+
+def interleave_rope_rows(data, heads, head_dim, columns):
+    """Reorder F32 projection rows from the Hugging Face Llama order to the llama.cpp order.
+
+    Hugging Face rotates row i of a head with row i + head_dim / 2. llama.cpp and the
+    quantized Llama loader rotate rows 2i and 2i + 1. Within each head, new row 2i is
+    old row i and new row 2i + 1 is old row i + head_dim / 2.
+    """
+    row, half = columns * 4, head_dim // 2
+    require(head_dim % 2 == 0 and len(data) == heads * head_dim * row,
+            'projection size differs from its head layout')
+    view, out, position = memoryview(data), bytearray(len(data)), 0
+    for head in range(heads):
+        for pair in range(half):
+            for source in (head * head_dim + pair, head * head_dim + half + pair):
+                out[position:position + row] = view[source * row:(source + 1) * row]
+                position += row
+    return bytes(out)
+
+
+def gguf_tensor_data(target, data, shape):
+    """The bytes a GGUF tensor stores for the F32 bytes of its checkpoint tensor."""
+    if shape['family'] == 'llama':
+        part = target.split('.')[-2]
+        if part == 'attn_q':
+            return interleave_rope_rows(data, shape['heads'], shape['head_dim'], shape['hidden'])
+        if part == 'attn_k':
+            return interleave_rope_rows(data, shape['kv_heads'], shape['head_dim'], shape['hidden'])
+    return data
 
 
 def parse_json_object(raw, label):
@@ -375,9 +449,28 @@ def optional_token_id(config, field, vocab_size):
     return value
 
 
+# llama.cpp pre-tokenizer of a Llama-family byte-level BPE tokenizer, keyed by the exact
+# tokenizer.json pre_tokenizer value. An unknown layout has no verified llama.cpp name.
+LLAMA_PRE_TOKENIZERS = (
+    ('smollm', {'type': 'Sequence', 'pretokenizers': [
+        {'type': 'Digits', 'individual_digits': True},
+        {'type': 'ByteLevel', 'add_prefix_space': False, 'trim_offsets': True, 'use_regex': True}]}),
+)
+
+
+def pre_tokenizer_name(tokenizer, family):
+    if family != 'llama':
+        return 'qwen2'
+    for name, layout in LLAMA_PRE_TOKENIZERS:
+        if tokenizer.get('pre_tokenizer') == layout and tokenizer.get('normalizer') is None:
+            return name
+    raise ValueError('unsupported Llama tokenizer pre-tokenizer')
+
+
 def tokenizer_metadata(tokenizer_bytes, tokenizer_config_bytes, config):
-    """GGUF tokenizer metadata for a byte-level BPE Qwen tokenizer, as llama.cpp reads it."""
+    """GGUF tokenizer metadata for a byte-level BPE tokenizer, as llama.cpp reads it."""
     tokenizer = parse_json_object(tokenizer_bytes, 'tokenizer')
+    family = config.get('model_type')
     tokenizer_config = parse_json_object(tokenizer_config_bytes, 'tokenizer config')
     vocab_size = config['vocab_size']
     model = tokenizer.get('model')
@@ -426,12 +519,15 @@ def tokenizer_metadata(tokenizer_bytes, tokenizer_config_bytes, config):
         pad = bos
     metadata = [
         ('tokenizer.ggml.model', STRING, 'gpt2'),
-        ('tokenizer.ggml.pre', STRING, 'qwen2'),
+        ('tokenizer.ggml.pre', STRING, pre_tokenizer_name(tokenizer, family)),
         ('tokenizer.ggml.tokens', ARRAY, (STRING, tokens)),
         ('tokenizer.ggml.token_type', ARRAY, (INT32, types)),
         ('tokenizer.ggml.merges', ARRAY, (STRING, merges)),
     ]
-    for key, value in (('bos_token_id', bos), ('eos_token_id', eos), ('padding_token_id', pad)):
+    # A Llama-family tokenizer names its unknown token; llama.cpp reads it from here.
+    unknown = special('unk_token') if family == 'llama' else None
+    for key, value in (('bos_token_id', bos), ('eos_token_id', eos),
+                       ('unknown_token_id', unknown), ('padding_token_id', pad)):
         if value is not None:
             metadata.append((f'tokenizer.ggml.{key}', UINT32, value))
     metadata.append(('tokenizer.ggml.add_bos_token', BOOL,
@@ -444,25 +540,47 @@ def tokenizer_metadata(tokenizer_bytes, tokenizer_config_bytes, config):
 
 
 def model_metadata(shape, name):
-    return [
-        ('general.architecture', STRING, 'qwen3'),
+    family = shape['family']
+    metadata = [
+        ('general.architecture', STRING, family),
         ('general.name', STRING, name),
         ('general.file_type', UINT32, 0),
-        # quantized.rs requires F32 compute; otherwise its loader builds F16 RoPE tables.
-        ('general.dtype', UINT32, 0),
-        ('general.alignment', UINT32, ALIGNMENT),
-        ('qwen3.block_count', UINT32, shape['layers']),
-        ('qwen3.context_length', UINT32, shape['context']),
-        ('qwen3.embedding_length', UINT32, shape['hidden']),
-        ('qwen3.feed_forward_length', UINT32, shape['intermediate']),
-        ('qwen3.attention.head_count', UINT32, shape['heads']),
-        ('qwen3.attention.head_count_kv', UINT32, shape['kv_heads']),
-        # llama.cpp defaults both to hidden / heads, which differs from Qwen3 head_dim.
-        ('qwen3.attention.key_length', UINT32, shape['head_dim']),
-        ('qwen3.attention.value_length', UINT32, shape['head_dim']),
-        ('qwen3.rope.freq_base', FLOAT32, shape['rope_theta']),
-        ('qwen3.attention.layer_norm_rms_epsilon', FLOAT32, shape['rms_norm_eps']),
     ]
+    if family == 'qwen3':
+        # quantized.rs requires F32 compute; otherwise its loader builds F16 RoPE tables.
+        metadata.append(('general.dtype', UINT32, 0))
+    metadata.append(('general.alignment', UINT32, ALIGNMENT))
+    if family == 'llama':
+        metadata.append(('llama.vocab_size', UINT32, shape['vocab']))
+    metadata += [
+        (f'{family}.block_count', UINT32, shape['layers']),
+        (f'{family}.context_length', UINT32, shape['context']),
+        (f'{family}.embedding_length', UINT32, shape['hidden']),
+        (f'{family}.feed_forward_length', UINT32, shape['intermediate']),
+        (f'{family}.attention.head_count', UINT32, shape['heads']),
+        (f'{family}.attention.head_count_kv', UINT32, shape['kv_heads']),
+    ]
+    if family == 'qwen3':
+        # llama.cpp defaults both to hidden / heads, which differs from Qwen3 head_dim.
+        metadata += [('qwen3.attention.key_length', UINT32, shape['head_dim']),
+                     ('qwen3.attention.value_length', UINT32, shape['head_dim'])]
+    else:
+        # The quantized Llama loader sizes its RoPE tables from this key.
+        metadata.append(('llama.rope.dimension_count', UINT32, shape['head_dim']))
+    metadata += [
+        (f'{family}.rope.freq_base', FLOAT32, shape['rope_theta']),
+        (f'{family}.attention.layer_norm_rms_epsilon', FLOAT32, shape['rms_norm_eps']),
+    ]
+    return metadata
+
+
+def quantizer_arguments(shape, quantization):
+    """llama-quantize options. A forced K type fails on a row that is not whole K blocks,
+    so such a Llama embedding gets the fallback of that K type instead."""
+    spec = QUANTIZATIONS[quantization]
+    if shape['family'] == 'llama' and shape['hidden'] % K_QUANT_BLOCK:
+        return list(spec['fallback_arguments'])
+    return list(spec['arguments'])
 
 
 def f32_bits(value):
@@ -470,32 +588,47 @@ def f32_bits(value):
 
 
 def validate_release_gguf(header, file_size, shape, quantization):
-    """Mirror of quantized.rs validate_content, plus llama.cpp tokenizer presence."""
+    """Mirror of quantized.rs validate, plus llama.cpp tokenizer presence."""
     spec = QUANTIZATIONS[quantization]
     metadata = header['metadata']
+    family = shape['family']
 
     def typed(key, value_type):
         entry = metadata.get(key)
         return entry[1] if entry is not None and entry[0] == value_type else None
 
-    require(typed('general.architecture', STRING) == 'qwen3', 'GGUF architecture must be qwen3')
+    require(typed('general.architecture', STRING) == family, f'GGUF architecture must be {family}')
     require(typed('general.file_type', UINT32) == spec['file_type'],
             'GGUF file type differs from the release quantization')
-    require(typed('general.dtype', UINT32) == 0, 'GGUF must declare F32 compute (general.dtype = 0)')
-    for key, expected in (('qwen3.block_count', shape['layers']),
-                          ('qwen3.embedding_length', shape['hidden']),
-                          ('qwen3.feed_forward_length', shape['intermediate']),
-                          ('qwen3.attention.head_count', shape['heads']),
-                          ('qwen3.attention.head_count_kv', shape['kv_heads']),
-                          ('qwen3.attention.key_length', shape['head_dim']),
-                          ('qwen3.attention.value_length', shape['head_dim']),
-                          ('qwen3.context_length', shape['context'])):
-        require(typed(key, UINT32) == expected, f'GGUF {key} differs from config.json')
-    for key, expected in (('qwen3.rope.freq_base', shape['rope_theta']),
-                          ('qwen3.attention.layer_norm_rms_epsilon', shape['rms_norm_eps'])):
-        value = typed(key, FLOAT32)
+    required = [('block_count', shape['layers']), ('embedding_length', shape['hidden']),
+                ('feed_forward_length', shape['intermediate']),
+                ('attention.head_count', shape['heads']),
+                ('attention.head_count_kv', shape['kv_heads']),
+                ('context_length', shape['context'])]
+    # Keys the loader does not need. A present key must still agree with config.json.
+    optional = []
+    if family == 'qwen3':
+        require(typed('general.dtype', UINT32) == 0, 'GGUF must declare F32 compute (general.dtype = 0)')
+        required += [('attention.key_length', shape['head_dim']),
+                     ('attention.value_length', shape['head_dim'])]
+    else:
+        require(not any(k.startswith('llama.rope.scaling.') for k in metadata),
+                'GGUF llama.rope.scaling.* is unsupported')
+        required += [('rope.dimension_count', shape['head_dim']), ('vocab_size', shape['vocab'])]
+        optional += [('attention.key_length', shape['head_dim']),
+                     ('attention.value_length', shape['head_dim']),
+                     ('expert_count', 0), ('expert_used_count', 0)]
+    for suffix, expected in required:
+        require(typed(f'{family}.{suffix}', UINT32) == expected,
+                f'GGUF {family}.{suffix} differs from config.json')
+    for suffix, expected in optional:
+        require(f'{family}.{suffix}' not in metadata or typed(f'{family}.{suffix}', UINT32) == expected,
+                f'GGUF {family}.{suffix} differs from config.json')
+    for suffix, expected in (('rope.freq_base', shape['rope_theta']),
+                             ('attention.layer_norm_rms_epsilon', shape['rms_norm_eps'])):
+        value = typed(f'{family}.{suffix}', FLOAT32)
         require(value is not None and f32_bits(value) == f32_bits(expected),
-                f'GGUF {key} differs from config.json')
+                f'GGUF {family}.{suffix} differs from config.json')
     tokens = typed('tokenizer.ggml.tokens', ARRAY)
     require(typed('tokenizer.ggml.model', STRING) == 'gpt2' and tokens is not None
             and tokens[0] == STRING and len(tokens[1]) == shape['vocab'],
@@ -503,14 +636,17 @@ def validate_release_gguf(header, file_size, shape, quantization):
     expected = expected_tensors(shape)
     tensors = header['tensors']
     require(len(tensors) == len(expected) and {item['name'] for item in tensors} == set(expected),
-            'GGUF tensor names differ from the Qwen3 layout')
+            f'GGUF tensor names differ from the {FAMILIES[family]} layout')
     primary_seen, spans, start = False, [], header['data_offset']
     for item in tensors:
         name, dims = item['name'], list(reversed(item['dims']))
         require(dims == expected[name], f'GGUF tensor {name} shape differs from config.json')
         ggml_type = item['type']
-        valid = ggml_type == GGML_F32 if len(dims) == 1 else (
-            len(dims) == 2 and ggml_type in spec['matrix'])
+        if len(dims) == 1:
+            valid = ggml_type == GGML_F32
+        else:
+            short_row = family == 'llama' and dims[1] % K_QUANT_BLOCK != 0
+            valid = len(dims) == 2 and ggml_type in spec['fallback' if short_row else 'matrix']
         require(valid, f'GGUF tensor {name} dtype differs from {spec["format"]}')
         primary_seen |= ggml_type == spec['primary']
         require(item['offset'] % header['alignment'] == 0, f'GGUF tensor {name} is misaligned')
@@ -595,7 +731,7 @@ def reject_unverified_weights(folder, allowed):
 def pinned_base(manifest, key):
     require(key in manifest['models'], 'unknown base model')
     pin = manifest['models'][key]
-    require(pin['model_type'] == 'qwen3', 'quantized releases require a pinned Qwen3 base')
+    require(pin['model_type'] in FAMILIES, 'quantized releases require a pinned Qwen3 or Llama base')
     return pin
 
 
@@ -687,9 +823,9 @@ def load_base(folder, manifest, base_model):
         digest = hashlib.sha256(merge.read_regular(folder / 'config.json',
                                                    model_assets.METADATA_LIMIT)).hexdigest()
         candidates = [key for key, model in manifest['models'].items()
-                      if model['model_type'] == 'qwen3'
+                      if model['model_type'] in FAMILIES
                       and model['files']['config.json']['sha256'] == digest]
-        require(len(candidates) == 1, 'cannot identify one pinned Qwen3 base; pass --base-model')
+        require(len(candidates) == 1, 'cannot identify one pinned base model; pass --base-model')
         base_model = candidates[0]
     pin = pinned_base(manifest, base_model)
     reject_unverified_weights(folder, set(pin['files']))
@@ -722,6 +858,8 @@ def load_source(folder, manifest_path, base_model=None, backend=None):
     source.backend = source.plan.backend if source.kind == 'export' else (
         backend or merge.default_backend())
     source.shape = config_shape(source.config_bytes)
+    require(source.shape['family'] == source.pin['model_type'],
+            'config.json model_type differs from the pinned base')
     tokenizer_bytes = merge.read_regular(folder / 'tokenizer.json', model_assets.METADATA_LIMIT,
                                          source.metadata['tokenizer.json'])
     tokenizer_config_bytes = merge.read_regular(folder / 'tokenizer_config.json',
@@ -749,7 +887,7 @@ def gguf_tensor_plan(layouts, shape):
                     f'tensor shape differs from config.json: {name}')
             plan.append((target, expected[target], GGML_F32))
     require(sorted(name for name, _, _ in plan) == sorted(expected),
-            'checkpoint tensors differ from the Qwen3 layout')
+            f'checkpoint tensors differ from the {FAMILIES[shape["family"]]} layout')
     return plan
 
 
@@ -789,7 +927,7 @@ def source_tensors(source, evidence):
             digest.update(data)
             target = gguf_tensor_name(name, source.shape)
             if target is not None:
-                yield target, data
+                yield target, gguf_tensor_data(target, data, source.shape)
         evidence['files'][shard] = {'role': 'weights', 'sha256': digest.hexdigest(),
                                     'size': len(header) + size}
         del raw, tensors
@@ -906,9 +1044,9 @@ def inspect_release_weights(directory, shape, quantization):
     return {'size': reader.size, 'sha256': reader.digest.hexdigest()}
 
 
-def run_quantizer(quantizer, directory, quantization):
+def run_quantizer(quantizer, directory, quantization, shape):
     """Run llama-quantize inside the reserved directory with relative file names."""
-    command = [quantizer, *QUANTIZATIONS[quantization]['arguments'],
+    command = [quantizer, *quantizer_arguments(shape, quantization),
                F32_FILE, RELEASE_WEIGHTS_FILE, quantization]
     descriptor = directory.descriptor
     # The child enters the reserved directory by descriptor, so a renamed path cannot redirect it.
@@ -961,7 +1099,7 @@ def build_release(source, output, quantization='Q4_K_M', manifest_path=model_ass
                         f'merged shard is not canonical F32 safetensors: {shard}')
             if source.sharded:
                 check_merged_index(source, evidence)
-        run_quantizer(quantizer, destination, quantization)
+        run_quantizer(quantizer, destination, quantization, source.shape)
         destination.created.append(RELEASE_WEIGHTS_FILE)
         weights = inspect_release_weights(destination, source.shape, quantization)
         if sibling is None:

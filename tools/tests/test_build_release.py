@@ -91,6 +91,9 @@ source, target, kind = args
 with open(source, 'rb') as stream:
     header = br.read_gguf_header(stream.read)
 matrix = {'Q8_0': br.GGML_Q8_0, 'Q4_K_M': br.GGML_Q4_K}[kind]
+# As llama-quantize: a Llama row that is not whole K blocks takes the fallback type.
+short_rows = (kind == 'Q4_K_M' and mode != 'no-fallback'
+              and header['metadata']['general.architecture'][1] == 'llama')
 file_type = 1 if mode == 'wrong-file-type' else {'Q8_0': 7, 'Q4_K_M': 15}[kind]
 metadata = [(key, kind_id, file_type if key == 'general.file_type' else value)
             for key, (kind_id, value) in header['metadata'].items()
@@ -100,8 +103,10 @@ tensors = []
 for item in header['tensors']:
     dims = list(reversed(item['dims']))
     kind_id = br.GGML_F32 if len(dims) == 1 else matrix
-    if item['name'] == 'token_embd.weight' and embedding == 'Q6_K':
-        kind_id = br.GGML_Q6_K
+    if short_rows and len(dims) == 2 and dims[1] % 256:
+        kind_id = br.GGML_Q5_0
+    if item['name'] == 'token_embd.weight' and embedding is not None:
+        kind_id = {'Q6_K': br.GGML_Q6_K, 'Q8_0': br.GGML_Q8_0}[embedding]
     if mode == 'f16-matrix' and len(dims) == 2:
         kind_id = br.GGML_F16
     tensors.append((item['name'], dims, kind_id))
@@ -143,12 +148,13 @@ def tensor_data(name, shape):
 
 class Fixture:
     def __init__(self, root, sharded=False, tied=True, lm_head=False, training_format='tack-lora-training-v1',
-                 config_changes=None, tokenizer_config=None):
+                 config_changes=None, tokenizer_config=None, *, config=None, shapes=None,
+                 tokenizer=None, model_type='qwen3'):
         self.root = Path(root)
         self.export = self.root / 'export'
         self.export.mkdir()
-        config = dict(CONFIG, tie_word_embeddings=tied, **(config_changes or {}))
-        shapes = dict(SHAPES)
+        config = dict(config or CONFIG, tie_word_embeddings=tied, **(config_changes or {}))
+        shapes = dict(shapes or SHAPES)
         if lm_head:
             shapes['lm_head.weight'] = [40, 32]
         entries = [(name, 'BF16', shape, tensor_data(name, shape)) for name, shape in sorted(shapes.items())]
@@ -158,7 +164,7 @@ class Fixture:
             'README.md': b'---\nlicense: apache-2.0\n---\n',
             'config.json': json_bytes(config),
             'generation_config.json': b'{}',
-            'tokenizer.json': json_bytes(TOKENIZER),
+            'tokenizer.json': json_bytes(tokenizer or TOKENIZER),
             'tokenizer_config.json': json_bytes(tokenizer_config or TOKENIZER_CONFIG),
         }
         roles = {name: 'metadata' for name in content}
@@ -180,7 +186,7 @@ class Fixture:
             roles['model.safetensors'] = 'weights'
         self.content = content
         self.model = {'repository': 'fixture/model', 'revision': 'a' * 40, 'license': 'Apache-2.0',
-                      'license_evidence': 'README.md', 'model_type': 'qwen3',
+                      'license_evidence': 'README.md', 'model_type': model_type,
                       'files': {name: pin(value, roles[name]) for name, value in content.items()}}
         self.manifest = self.root / 'models.json'
         self.manifest.write_text(json.dumps({'version': 1, 'models': {'fixture': self.model}}))
@@ -217,12 +223,12 @@ class Fixture:
         return merge.merge_export(self.export, self.root / name, self.manifest, merge.PythonBackend())
 
     def build(self, source=None, name='release', quantization='Q8_0', mode='ok', keep_f32=False,
-              base_model=None):
+              base_model=None, quantizer=None):
         environment = {'FAKE_QUANTIZER_MODE': mode, 'FAKE_QUANTIZER_LOG': str(self.log)}
         with patched_environment(environment):
             return br.build_release(source or self.export, self.root / name, quantization,
-                                    self.manifest, str(self.quantizer), keep_f32, base_model,
-                                    merge.PythonBackend())
+                                    self.manifest, quantizer or str(self.quantizer), keep_f32,
+                                    base_model, merge.PythonBackend())
 
     def quantizer_calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
@@ -431,7 +437,7 @@ class GGUFFormatTests(unittest.TestCase):
                                  ({'head_dim': 0}, 'head_dim'),
                                  ({'tie_word_embeddings': None}, 'tie_word_embeddings'),
                                  ({'rms_norm_eps': -1.0}, 'rms_norm_eps'),
-                                 ({'model_type': 'llama'}, 'Qwen3')]:
+                                 ({'model_type': 'gpt2'}, 'Qwen3 or Llama')]:
             with self.subTest(message), self.assertRaisesRegex(ValueError, message):
                 br.config_shape(json_bytes(dict(CONFIG, **changes)))
 

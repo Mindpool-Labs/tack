@@ -175,8 +175,8 @@ fn validate_record(record: &TrainingRecord, base: &ModelPin) -> Result<(), Valid
                 "invalid adapter training code hashes or checkpoint setting",
             )?;
             require(
-                base.model_type == "qwen3",
-                "adapters require a pinned Qwen3 base",
+                crate::is_decoder_family(&base.model_type),
+                "adapters require a pinned Qwen3 or Llama base",
             )?;
             true
         }

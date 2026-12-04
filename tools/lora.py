@@ -1,4 +1,4 @@
-"""Small, deterministic LoRA wrappers for Qwen3 attention projections."""
+"""Small, deterministic LoRA wrappers for Qwen3 and Llama attention projections."""
 
 import math
 import hashlib
@@ -45,33 +45,42 @@ def _validate_linear(base, rank):
         raise ValueError('LoRA rank exceeds target dimensions')
 
 
-def _qwen3_targets(model, rank, *, require_adapters=False, alpha=None):
+def _projection_targets(model, rank, *, require_adapters=False, alpha=None):
     config = getattr(model, 'config', None)
-    if getattr(config, 'model_type', None) != 'qwen3':
-        raise ValueError('LoRA supports model.config.model_type == qwen3 only')
+    model_type = getattr(config, 'model_type', None)
+    if model_type not in model_assets.MODEL_TYPES:
+        raise ValueError('LoRA supports model.config.model_type qwen3 or llama only')
+    family = {'qwen3': 'Qwen3', 'llama': 'Llama'}[model_type]
     layer_count = getattr(config, 'num_hidden_layers', None)
     hidden_size = getattr(config, 'hidden_size', None)
     query_heads = getattr(config, 'num_attention_heads', None)
     key_value_heads = getattr(config, 'num_key_value_heads', None)
     head_dim = getattr(config, 'head_dim', None)
+    if model_type == 'llama' and type(hidden_size) is int and type(query_heads) is int \
+            and query_heads > 0:
+        # Llama derives head_dim; a stated value must agree.
+        derived, remainder = divmod(hidden_size, query_heads)
+        if remainder or head_dim not in (None, derived):
+            raise ValueError('invalid Llama config head_dim')
+        head_dim = derived
     for name, value, maximum in (
             ('num_hidden_layers', layer_count, 128), ('hidden_size', hidden_size, 16_384),
             ('num_attention_heads', query_heads, 256),
             ('num_key_value_heads', key_value_heads, 256), ('head_dim', head_dim, 512)):
         if type(value) is not int or not 1 <= value <= maximum:
-            raise ValueError(f'invalid Qwen3 config {name}')
+            raise ValueError(f'invalid {family} config {name}')
     if key_value_heads > query_heads or query_heads % key_value_heads:
-        raise ValueError('invalid Qwen3 query/key-value head counts')
+        raise ValueError(f'invalid {family} query/key-value head counts')
     layers = getattr(getattr(model, 'model', None), 'layers', None)
     if layers is None or len(layers) != layer_count:
-        raise ValueError('Qwen3 causal LM model.layers must match config.num_hidden_layers')
+        raise ValueError(f'{family} causal LM model.layers must match config.num_hidden_layers')
 
     targets = []
     expected_wrappers = set()
     for index, layer in enumerate(layers):
         attention = getattr(layer, 'self_attn', None)
         if attention is None:
-            raise ValueError(f'Qwen3 layer {index} is missing self_attn')
+            raise ValueError(f'{family} layer {index} is missing self_attn')
         for name in TARGETS:
             path = f'model.layers.{index}.self_attn.{name}'
             module = getattr(attention, name, None)
@@ -92,7 +101,7 @@ def _qwen3_targets(model, rank, *, require_adapters=False, alpha=None):
                 raise ValueError(f'{path}: {exc}') from exc
             expected_output = query_heads * head_dim if name == 'q_proj' else key_value_heads * head_dim
             if base.in_features != hidden_size or base.out_features != expected_output:
-                raise ValueError(f'{path} dimensions differ from Qwen3 config')
+                raise ValueError(f'{path} dimensions differ from {family} config')
             if require_adapters:
                 if module.lora_A.shape != (rank, hidden_size) or \
                         module.lora_B.shape != (expected_output, rank):
@@ -160,9 +169,9 @@ class LoRALinear(nn.Module):
 
 
 def attach_lora(model, rank, alpha, seed):
-    """Attach adapters to q_proj and v_proj in each Qwen3 transformer layer."""
+    """Attach adapters to q_proj and v_proj in each Qwen3 or Llama transformer layer."""
     _validate_parameters(rank, alpha, seed)
-    _, targets = _qwen3_targets(model, rank)
+    _, targets = _projection_targets(model, rank)
 
     # Build every wrapper before changing the model's module tree or trainable flags.
     wrappers = [(path, attention, name,
@@ -203,7 +212,7 @@ def _adapter_config_from_model(model):
 
 def adapter_state_dict(model):
     config = _adapter_config_from_model(model)
-    _, targets = _qwen3_targets(model, config['rank'], require_adapters=True,
+    _, targets = _projection_targets(model, config['rank'], require_adapters=True,
                                 alpha=config['alpha'])
     state = {}
     for path, _, _, module in targets:
@@ -215,7 +224,7 @@ def adapter_state_dict(model):
 
 
 def _tensor_shapes(config, model):
-    _, targets = _qwen3_targets(model, config['rank'])
+    _, targets = _projection_targets(model, config['rank'])
     shapes = {}
     for path, _, _, base in targets:
         shapes[f'{path}.lora_A'] = (config['rank'], base.in_features)

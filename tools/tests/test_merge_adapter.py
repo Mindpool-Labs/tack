@@ -265,6 +265,34 @@ class MergeAdapterTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     fixture.run()
 
+    def test_llama_base_derives_head_dim_and_other_families_fail(self):
+        def shapes(**fields):
+            config = {'model_type': 'llama', 'num_hidden_layers': 1, 'hidden_size': 4,
+                      'num_attention_heads': 2, 'num_key_value_heads': 1}
+            config.update(fields)
+            return merge.expected_adapter_shapes(json.dumps(config).encode(), ADAPTER)
+
+        # The same targets and shapes as the Qwen3 fixture, which states head_dim = 2.
+        self.assertEqual(shapes(), merge.expected_adapter_shapes(CONFIG, ADAPTER))
+        self.assertEqual(shapes(head_dim=2), shapes())
+        self.assertEqual(shapes()['model.layers.0.self_attn.v_proj'], ([2, 4], [2, 4], [2, 2]))
+        for fields, message in [({'head_dim': 4}, 'head_dim'),
+                                ({'hidden_size': 5}, 'head_dim'),
+                                ({'num_attention_heads': 0}, 'num_attention_heads'),
+                                ({'model_type': 'gpt2'}, 'Qwen3 or Llama'),
+                                ({'model_type': None}, 'Qwen3 or Llama')]:
+            with self.subTest(fields), self.assertRaisesRegex(ValueError, message):
+                shapes(**fields)
+        with self.assertRaisesRegex(ValueError, 'head_dim'):
+            merge.expected_adapter_shapes(CONFIG.replace(b',"head_dim":2', b''), ADAPTER)
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root)
+            fixture.model['model_type'] = 'gpt2'
+            with mock.patch.object(merge.model_assets, 'load_manifest',
+                                   return_value={'models': {'fixture': fixture.model}}):
+                with self.assertRaisesRegex(ValueError, 'pinned Qwen3 or Llama base'):
+                    fixture.run()
+
     def test_safetensors_parser_rejects_duplicates_gaps_and_trailing_bytes(self):
         good = [('a', 'F32', [1], f32([1.0]))]
         self.assertEqual(list(merge.parse_safetensors(safetensors(good))), ['a'])

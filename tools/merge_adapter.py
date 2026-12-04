@@ -1,5 +1,7 @@
 """Fold a verified tack-qwen3-lora-v1 adapter into an F32 checkpoint offline.
 
+The base is a pinned Qwen3 or Llama-family checkpoint. Both use the same adapter format.
+
 W_merged = W_base + (alpha / rank) * B @ A for every q_proj and v_proj weight.
 The tool reads only pinned local files, rejects every nonfinite tensor value, and
 writes a canonical merged manifest whose SHA-256 is deterministic for the same
@@ -314,13 +316,19 @@ def safetensors_header(shapes):
 
 def expected_adapter_shapes(config_bytes, adapter):
     config = json.loads(config_bytes.decode('utf-8'), object_pairs_hook=unique_object)
-    require(isinstance(config, dict) and config.get('model_type') == 'qwen3',
-            'adapters require a Qwen3 base config')
+    require(isinstance(config, dict) and isinstance(config.get('model_type'), str)
+            and config['model_type'] in model_assets.MODEL_TYPES,
+            'adapters require a Qwen3 or Llama base config')
     fields = {}
     for field, maximum in (('num_hidden_layers', 128), ('hidden_size', 16_384),
                            ('num_attention_heads', 256), ('num_key_value_heads', 256),
                            ('head_dim', 512)):
         value = config.get(field)
+        if field == 'head_dim' and config['model_type'] == 'llama':
+            # Llama derives head_dim; a stated value must agree.
+            derived, remainder = divmod(fields['hidden_size'], fields['num_attention_heads'])
+            require(remainder == 0 and value in (None, derived), 'unsupported base head_dim')
+            value = derived
         require(type(value) is int and 1 <= value <= maximum, f'unsupported base {field}')
         fields[field] = value
     require(fields['num_attention_heads'] % fields['num_key_value_heads'] == 0,
@@ -366,7 +374,8 @@ def load_export(export, manifest_path=model_assets.MANIFEST, backend=None):
     manifest = model_assets.load_manifest(Path(manifest_path))
     require(record.get('base_model') in manifest['models'], 'unknown training base model')
     pin = manifest['models'][record['base_model']]
-    require(pin['model_type'] == 'qwen3', 'adapters require a pinned Qwen3 base')
+    require(pin['model_type'] in model_assets.MODEL_TYPES,
+            'adapters require a pinned Qwen3 or Llama base')
     base_weights_sha256 = model_assets.weights_sha256(pin)
     require(record.get('base_revision') == pin['revision']
             and record.get('base_weights_sha256') == base_weights_sha256,

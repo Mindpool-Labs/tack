@@ -1,4 +1,4 @@
-"""Offline train-only Qwen3 LoRA adapter pilot; no quality or calibration claim."""
+"""Offline train-only Qwen3 and Llama LoRA adapter pilot; no quality or calibration claim."""
 
 import argparse
 import hashlib
@@ -22,7 +22,16 @@ import train_local
 
 
 require = model_assets.require
-MODELS = ('qwen3-0.6b', 'qwen3-1.7b', 'qwen3-4b-instruct-2507')
+
+
+def _adapter_models():
+    """Every pinned model of a family that takes q_proj and v_proj adapters."""
+    manifest = model_assets.load_manifest(model_assets.MANIFEST)
+    return tuple(sorted(key for key, model in manifest['models'].items()
+                        if model['model_type'] in model_assets.MODEL_TYPES))
+
+
+MODELS = _adapter_models()
 MAX_ADAPTER_TRAINING_QUESTIONS = 3500
 ADAPTER_OBJECTIVE_CHOICES = {
     **train_local.OBJECTIVE_CHOICES,

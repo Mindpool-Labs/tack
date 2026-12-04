@@ -66,7 +66,24 @@ struct ModelShape {
     hidden_size: usize,
     num_attention_heads: usize,
     num_key_value_heads: usize,
-    head_dim: usize,
+    #[serde(default)]
+    head_dim: Option<usize>,
+}
+
+impl ModelShape {
+    /// Qwen3 states head_dim. Llama derives it as hidden_size / num_attention_heads.
+    fn head_dim(&self) -> Option<usize> {
+        match self.model_type.as_str() {
+            "qwen3" => self.head_dim,
+            "llama" if self.num_attention_heads > 0 => {
+                let derived = self.hidden_size / self.num_attention_heads;
+                (self.hidden_size.is_multiple_of(self.num_attention_heads)
+                    && self.head_dim.is_none_or(|stated| stated == derived))
+                .then_some(derived)
+            }
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn expected_shapes(
@@ -77,8 +94,8 @@ pub(crate) fn expected_shapes(
     let text = std::str::from_utf8(config).map_err(|_| error("invalid adapter base config"))?;
     let model: ModelShape =
         tack_core::parse_json(text).map_err(|_| error("invalid adapter base config"))?;
-    if model.model_type != "qwen3"
-        || !(1..=128).contains(&model.num_hidden_layers)
+    let head_dim = model.head_dim().unwrap_or(0);
+    if !(1..=128).contains(&model.num_hidden_layers)
         || !(1..=16_384).contains(&model.hidden_size)
         || !(1..=256).contains(&model.num_attention_heads)
         || !(1..=256).contains(&model.num_key_value_heads)
@@ -86,7 +103,7 @@ pub(crate) fn expected_shapes(
         || !model
             .num_attention_heads
             .is_multiple_of(model.num_key_value_heads)
-        || !(1..=512).contains(&model.head_dim)
+        || !(1..=512).contains(&head_dim)
     {
         return Err(error("unsupported adapter base dimensions"));
     }
@@ -97,7 +114,7 @@ pub(crate) fn expected_shapes(
             ("q_proj", model.num_attention_heads),
             ("v_proj", model.num_key_value_heads),
         ] {
-            let output = heads * model.head_dim;
+            let output = heads * head_dim;
             if adapter.rank > model.hidden_size.min(output) {
                 return Err(error("adapter rank exceeds base dimensions"));
             }
@@ -252,6 +269,27 @@ pub(crate) mod tests {
             r#"{"format":"tack-qwen3-lora-v1","rank":1,"alpha":2,"targets":["q_proj","v_proj"]}"#
         )
         .is_err());
+    }
+    #[test]
+    fn llama_base_derives_head_dim_and_other_families_fail() {
+        let shapes = |text: &str| expected_shapes(text.as_bytes(), &config());
+        let llama = |extra: &str| {
+            format!(
+                r#"{{"model_type":"llama","num_hidden_layers":1,"hidden_size":4,"num_attention_heads":2,"num_key_value_heads":1{extra}}}"#
+            )
+        };
+        let derived = shapes(&llama("")).unwrap();
+        assert_eq!(derived["model.layers.0.self_attn.q_proj.lora_B"], [4, 1]);
+        assert_eq!(derived["model.layers.0.self_attn.v_proj.lora_B"], [2, 1]);
+        assert_eq!(shapes(&llama(r#","head_dim":2"#)).unwrap(), derived);
+        // A stated head_dim must equal hidden / heads, and hidden must divide.
+        assert!(shapes(&llama(r#","head_dim":4"#)).is_err());
+        assert!(shapes(&llama("").replace(r#""hidden_size":4"#, r#""hidden_size":5"#)).is_err());
+        assert!(shapes(&llama("").replace("llama", "gpt2")).is_err());
+        // Qwen3 must state head_dim.
+        let qwen = std::str::from_utf8(CONFIG).unwrap();
+        assert!(shapes(qwen).is_ok());
+        assert!(shapes(&qwen.replace(r#","head_dim":2"#, "")).is_err());
     }
     #[test]
     fn adapter_bytes_reject_wrong_names_shapes_offsets_types_and_nonfinite_values() {

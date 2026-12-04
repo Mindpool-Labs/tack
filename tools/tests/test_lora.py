@@ -129,6 +129,41 @@ class LoRATests(unittest.TestCase):
     def test_attach_supports_full_transformers_qwen3_causal_lm(self):
         self.assert_causal_model_adapter_path('cpu')
 
+    def test_attach_supports_full_transformers_llama_causal_lm(self):
+        torch = self.torch
+        import lora
+        from transformers import LlamaConfig, LlamaForCausalLM
+
+        # head_dim is not passed: the Llama family derives it as hidden_size / heads.
+        config = LlamaConfig(
+            vocab_size=32, hidden_size=16, intermediate_size=32,
+            num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1,
+            attention_dropout=0.0, tie_word_embeddings=True,
+        )
+        model = LlamaForCausalLM(config)
+        self.assertEqual(model.config.model_type, 'llama')
+        tokens = torch.tensor([[1, 2, 3, 4]])
+        with torch.no_grad():
+            before = model(tokens).logits.clone()
+        adapters = lora.attach_lora(model, rank=2, alpha=4, seed=13)
+        self.assertEqual(set(adapters), {
+            'model.layers.0.self_attn.q_proj', 'model.layers.0.self_attn.v_proj',
+            'model.layers.1.self_attn.q_proj', 'model.layers.1.self_attn.v_proj',
+        })
+        self.assertEqual(adapters['model.layers.0.self_attn.q_proj'].lora_B.shape, (16, 2))
+        self.assertEqual(adapters['model.layers.0.self_attn.v_proj'].lora_B.shape, (8, 2))
+        self.assertEqual({id(parameter) for parameter in model.parameters() if parameter.requires_grad},
+                         {id(parameter) for module in adapters.values()
+                          for parameter in (module.lora_A, module.lora_B)})
+        with torch.no_grad():
+            # B starts at zero, so the adapted model equals the base model.
+            torch.testing.assert_close(model(tokens).logits, before)
+        state = lora.adapter_state_dict(model)
+        self.assertEqual(len(state), 8)
+        model.config.head_dim = 4
+        with self.assertRaisesRegex(ValueError, 'Llama config head_dim'):
+            lora.adapter_state_dict(model)
+
     def assert_causal_model_adapter_path(self, device):
         torch = self.torch
         import lora
@@ -195,8 +230,8 @@ class LoRATests(unittest.TestCase):
         import lora
 
         wrong = QwenFixture(torch)
-        wrong.config.model_type = 'llama'
-        with self.assertRaisesRegex(ValueError, 'qwen3'):
+        wrong.config.model_type = 'gpt2'
+        with self.assertRaisesRegex(ValueError, 'qwen3 or llama'):
             lora.attach_lora(wrong, rank=2, alpha=4, seed=1)
 
         model = QwenFixture(torch)

@@ -115,8 +115,10 @@ impl ReleaseManifestV1 {
         if self.format != RELEASE_FORMAT || self.quality_accepted {
             return Err(error("unsupported release format or quality claim"));
         }
-        if base.model_type != "qwen3" {
-            return Err(error("quantized releases require a pinned Qwen3 base"));
+        if !crate::is_decoder_family(&base.model_type) {
+            return Err(error(
+                "quantized releases require a pinned Qwen3 or Llama base",
+            ));
         }
         if self.base_revision != base.revision
             || self.base_weights_sha256 != base.base_weights_sha256()?
@@ -407,7 +409,7 @@ pub(crate) mod backend {
         quantized::{gguf_file, GgmlDType},
         Device,
     };
-    use candle_transformers::models::quantized_qwen3::ModelWeights;
+    use candle_transformers::models::{quantized_llama, quantized_qwen3};
     use std::{
         collections::BTreeMap,
         io::{BufReader, Read, Seek},
@@ -416,17 +418,61 @@ pub(crate) mod backend {
 
     // RawInterleavedKvCache preallocates this many positions per layer on CPU.
     const CPU_RAW_CACHE_POSITIONS: u64 = 4096;
+    // llama-quantize stores a matrix as a K-quant only when its row length is whole blocks.
+    const K_QUANT_BLOCK: usize = 256;
+
+    /// The GGUF layouts this loader accepts. The name is the config.json `model_type`,
+    /// the GGUF `general.architecture`, and the prefix of every hyperparameter key.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Family {
+        Qwen3,
+        Llama,
+    }
+
+    impl Family {
+        fn parse(model_type: &str) -> Option<Self> {
+            match model_type {
+                "qwen3" => Some(Self::Qwen3),
+                "llama" => Some(Self::Llama),
+                _ => None,
+            }
+        }
+
+        fn architecture(self) -> &'static str {
+            match self {
+                Self::Qwen3 => "qwen3",
+                Self::Llama => "llama",
+            }
+        }
+
+        fn label(self) -> &'static str {
+            match self {
+                Self::Qwen3 => "Qwen3",
+                Self::Llama => "Llama",
+            }
+        }
+    }
+
+    pub(crate) enum Weights {
+        Qwen3(Box<quantized_qwen3::ModelWeights>),
+        Llama(Box<quantized_llama::ModelWeights>),
+    }
 
     pub(crate) fn load(
         local: &LocalTokenizer,
         release: &ReleaseIdentity,
         device: &Device,
-    ) -> Result<(ModelWeights, KvLayout), ValidationError> {
+    ) -> Result<(Weights, KvLayout), ValidationError> {
         let config = checked_file(
             &local.folder,
             "config.json",
             &local.pin.files["config.json"],
         )?;
+        if config_shape(&config)?.family.architecture() != local.pin.model_type {
+            return Err(error(
+                "release config.json differs from the pinned base type",
+            ));
+        }
         let path = local.folder.join(RELEASE_WEIGHTS_FILE);
         if path.is_symlink() || !path.is_file() {
             return Err(error("missing or symlink model file: model.gguf"));
@@ -464,7 +510,7 @@ pub(crate) mod backend {
         config: &[u8],
         quantization_format: &str,
         device: &Device,
-    ) -> Result<(ModelWeights, KvLayout), ValidationError> {
+    ) -> Result<(Weights, KvLayout), ValidationError> {
         let len = bytes.len() as u64;
         let mut reader = std::io::Cursor::new(bytes);
         load_reader(
@@ -485,17 +531,28 @@ pub(crate) mod backend {
         quantization_format: &str,
         device: &Device,
         unchanged: &dyn Fn() -> Result<(), ValidationError>,
-    ) -> Result<(ModelWeights, KvLayout), ValidationError> {
+    ) -> Result<(Weights, KvLayout), ValidationError> {
         let content = gguf_file::Content::read(reader).map_err(|_| error("invalid GGUF header"))?;
-        let layout = validate_content(&content, file_len, config, quantization_format, device)?;
+        let (family, layout) = validate(&content, file_len, config, quantization_format, device)?;
         unchanged()?;
-        let model = ModelWeights::from_gguf(content, reader, device)
-            .map_err(|_| error("quantized Qwen3 tensor loading failed"))?;
+        let model = match family {
+            Family::Qwen3 => quantized_qwen3::ModelWeights::from_gguf(content, reader, device)
+                .map(|model| Weights::Qwen3(Box::new(model))),
+            Family::Llama => quantized_llama::ModelWeights::from_gguf(content, reader, device)
+                .map(|model| Weights::Llama(Box::new(model))),
+        }
+        .map_err(|_| {
+            error(format!(
+                "quantized {} tensor loading failed",
+                family.label()
+            ))
+        })?;
         unchanged()?;
         Ok((model, layout))
     }
 
     struct Shape {
+        family: Family,
         layers: usize,
         hidden: usize,
         intermediate: usize,
@@ -511,35 +568,74 @@ pub(crate) mod backend {
 
     fn config_shape(config: &[u8]) -> Result<Shape, ValidationError> {
         let value: serde_json::Value =
-            serde_json::from_slice(config).map_err(|_| error("invalid Qwen3 configuration"))?;
-        if value["model_type"] != "qwen3" {
-            return Err(error("quantized releases require a Qwen3 configuration"));
-        }
+            serde_json::from_slice(config).map_err(|_| error("invalid release config.json"))?;
+        let family = value["model_type"]
+            .as_str()
+            .and_then(Family::parse)
+            .ok_or_else(|| error("quantized releases require a Qwen3 or Llama configuration"))?;
+        let label = family.label();
+        let invalid = |name: &str| error(format!("invalid {label} configuration {name}"));
         let field = |name: &str| {
             value[name]
                 .as_u64()
                 .and_then(|x| usize::try_from(x).ok())
                 .filter(|x| *x > 0)
-                .ok_or_else(|| error(format!("invalid Qwen3 configuration {name}")))
+                .ok_or_else(|| invalid(name))
         };
         let real = |name: &str| {
             value[name]
                 .as_f64()
                 .filter(|x| x.is_finite() && *x > 0.0)
-                .ok_or_else(|| error(format!("invalid Qwen3 configuration {name}")))
+                .ok_or_else(|| invalid(name))
+        };
+        let (hidden, heads, kv_heads) = (
+            field("hidden_size")?,
+            field("num_attention_heads")?,
+            field("num_key_value_heads")?,
+        );
+        let head_dim = match family {
+            Family::Qwen3 => field("head_dim")?,
+            Family::Llama => {
+                // The Llama loader takes head_dim as hidden / heads, rotates it in pairs,
+                // and repeats each key-value head heads / kv_heads times.
+                let derived = hidden / heads;
+                if !hidden.is_multiple_of(heads) || !derived.is_multiple_of(2) {
+                    return Err(invalid("hidden_size"));
+                }
+                if !heads.is_multiple_of(kv_heads) {
+                    return Err(invalid("num_key_value_heads"));
+                }
+                if !value["head_dim"].is_null() && field("head_dim")? != derived {
+                    return Err(invalid("head_dim"));
+                }
+                // Features the GGUF layout and the loader do not carry.
+                if !value["rope_scaling"].is_null() {
+                    return Err(invalid("rope_scaling"));
+                }
+                for name in ["attention_bias", "mlp_bias"] {
+                    if !value[name].is_null() && value[name] != false {
+                        return Err(invalid(name));
+                    }
+                }
+                if !value["hidden_act"].is_null() && value["hidden_act"] != "silu" {
+                    return Err(invalid("hidden_act"));
+                }
+                derived
+            }
         };
         Ok(Shape {
+            family,
             layers: field("num_hidden_layers")?,
-            hidden: field("hidden_size")?,
+            hidden,
             intermediate: field("intermediate_size")?,
-            heads: field("num_attention_heads")?,
-            kv_heads: field("num_key_value_heads")?,
-            head_dim: field("head_dim")?,
+            heads,
+            kv_heads,
+            head_dim,
             context: field("max_position_embeddings")?,
             vocab: field("vocab_size")?,
             tied: value["tie_word_embeddings"]
                 .as_bool()
-                .ok_or_else(|| error("invalid Qwen3 configuration tie_word_embeddings"))?,
+                .ok_or_else(|| invalid("tie_word_embeddings"))?,
             rope_theta: real("rope_theta")?,
             rms_norm_eps: real("rms_norm_eps")?,
         })
@@ -547,9 +643,10 @@ pub(crate) mod backend {
 
     /// Exact tensor shapes in candle's row-major order, derived from config.json only.
     fn expected_tensors(shape: &Shape) -> Result<BTreeMap<String, Vec<usize>>, ValidationError> {
+        let label = shape.family.label();
         let product = |a: usize, b: usize| {
             a.checked_mul(b)
-                .ok_or_else(|| error("Qwen3 configuration dimensions overflow"))
+                .ok_or_else(|| error(format!("{label} configuration dimensions overflow")))
         };
         let q = product(shape.heads, shape.head_dim)?;
         let kv = product(shape.kv_heads, shape.head_dim)?;
@@ -561,21 +658,25 @@ pub(crate) mod backend {
         if !shape.tied {
             tensors.insert("output.weight".into(), vec![shape.vocab, hidden]);
         }
+        let mut parts = vec![
+            ("attn_norm", vec![hidden]),
+            ("ffn_norm", vec![hidden]),
+            ("attn_q", vec![q, hidden]),
+            ("attn_k", vec![kv, hidden]),
+            ("attn_v", vec![kv, hidden]),
+            ("attn_output", vec![hidden, q]),
+            ("ffn_gate", vec![inter, hidden]),
+            ("ffn_up", vec![inter, hidden]),
+            ("ffn_down", vec![hidden, inter]),
+        ];
+        // Only Qwen3 normalizes each query and key head.
+        if shape.family == Family::Qwen3 {
+            parts.push(("attn_q_norm", vec![shape.head_dim]));
+            parts.push(("attn_k_norm", vec![shape.head_dim]));
+        }
         for layer in 0..shape.layers {
-            for (part, dims) in [
-                ("attn_norm", vec![hidden]),
-                ("ffn_norm", vec![hidden]),
-                ("attn_q", vec![q, hidden]),
-                ("attn_k", vec![kv, hidden]),
-                ("attn_v", vec![kv, hidden]),
-                ("attn_output", vec![hidden, q]),
-                ("attn_q_norm", vec![shape.head_dim]),
-                ("attn_k_norm", vec![shape.head_dim]),
-                ("ffn_gate", vec![inter, hidden]),
-                ("ffn_up", vec![inter, hidden]),
-                ("ffn_down", vec![hidden, inter]),
-            ] {
-                tensors.insert(format!("blk.{layer}.{part}.weight"), dims);
+            for (part, dims) in &parts {
+                tensors.insert(format!("blk.{layer}.{part}.weight"), dims.clone());
             }
         }
         Ok(tensors)
@@ -590,9 +691,23 @@ pub(crate) mod backend {
         }
     }
 
-    fn allowed_matrix_dtype(quantization_format: &str, dtype: GgmlDType) -> bool {
+    /// `columns` is the row length of the matrix. For a Llama Q4_K_M release, a row that
+    /// is not whole K-quant blocks must hold the llama-quantize fallback of its K type:
+    /// Q4_K -> Q5_0, Q5_K -> Q5_1, Q6_K -> Q8_0. Qwen3 rows never take a fallback.
+    fn allowed_matrix_dtype(
+        family: Family,
+        quantization_format: &str,
+        dtype: GgmlDType,
+        columns: usize,
+    ) -> bool {
         match quantization_format {
-            "gguf-q4_k_m-v1" => matches!(dtype, GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K),
+            "gguf-q4_k_m-v1" => {
+                if family == Family::Llama && !columns.is_multiple_of(K_QUANT_BLOCK) {
+                    matches!(dtype, GgmlDType::Q5_0 | GgmlDType::Q5_1 | GgmlDType::Q8_0)
+                } else {
+                    matches!(dtype, GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K)
+                }
+            }
             "gguf-q8_0-v1" => dtype == GgmlDType::Q8_0,
             _ => false,
         }
@@ -643,6 +758,7 @@ pub(crate) mod backend {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn validate_content(
         content: &gguf_file::Content,
         file_len: u64,
@@ -650,7 +766,19 @@ pub(crate) mod backend {
         quantization_format: &str,
         device: &Device,
     ) -> Result<KvLayout, ValidationError> {
+        validate(content, file_len, config, quantization_format, device).map(|(_, layout)| layout)
+    }
+
+    fn validate(
+        content: &gguf_file::Content,
+        file_len: u64,
+        config: &[u8],
+        quantization_format: &str,
+        device: &Device,
+    ) -> Result<(Family, KvLayout), ValidationError> {
         let shape = config_shape(config)?;
+        let family = shape.family;
+        let architecture = family.architecture();
         let (file_type, primary) = expected_file_type(quantization_format)?;
         let metadata = &content.metadata;
         let text = |key: &str| metadata.get(key).and_then(|value| value.to_string().ok());
@@ -660,37 +788,71 @@ pub(crate) mod backend {
                 .and_then(|value| value.to_u32().ok())
                 .map(|value| value as usize)
         };
-        if text("general.architecture").map(String::as_str) != Some("qwen3") {
-            return Err(error("GGUF architecture must be qwen3"));
+        if text("general.architecture").map(String::as_str) != Some(architecture) {
+            return Err(error(format!("GGUF architecture must be {architecture}")));
         }
         if number("general.file_type") != Some(file_type as usize) {
             return Err(error(
                 "GGUF file type differs from the release quantization",
             ));
         }
-        // Without general.dtype = 0 the pinned loader computes RoPE tables in F16.
-        if number("general.dtype") != Some(0) {
+        // Without general.dtype = 0 the pinned Qwen3 loader computes RoPE tables in F16.
+        // The Llama loader always computes them in F32.
+        if family == Family::Qwen3 && number("general.dtype") != Some(0) {
             return Err(error("GGUF must declare F32 compute (general.dtype = 0)"));
         }
-        for (key, expected) in [
-            ("qwen3.block_count", shape.layers),
-            ("qwen3.embedding_length", shape.hidden),
-            ("qwen3.feed_forward_length", shape.intermediate),
-            ("qwen3.attention.head_count", shape.heads),
-            ("qwen3.attention.head_count_kv", shape.kv_heads),
-            ("qwen3.attention.key_length", shape.head_dim),
-            ("qwen3.context_length", shape.context),
-        ] {
-            if number(key) != Some(expected) {
+        let mut required = vec![
+            ("block_count", shape.layers),
+            ("embedding_length", shape.hidden),
+            ("feed_forward_length", shape.intermediate),
+            ("attention.head_count", shape.heads),
+            ("attention.head_count_kv", shape.kv_heads),
+            ("context_length", shape.context),
+        ];
+        // Keys the loader does not need. A present key must still agree with config.json.
+        let mut optional = Vec::new();
+        match family {
+            Family::Qwen3 => {
+                required.push(("attention.key_length", shape.head_dim));
+                optional.push(("attention.value_length", shape.head_dim));
+            }
+            Family::Llama => {
+                // Reject any RoPE scaling metadata; pinned Llama checkpoints are unscaled.
+                if metadata
+                    .keys()
+                    .any(|key| key.starts_with("llama.rope.scaling."))
+                {
+                    return Err(error("GGUF llama.rope.scaling.* is unsupported"));
+                }
+                // The Llama loader sizes its RoPE tables from this key.
+                required.push(("rope.dimension_count", shape.head_dim));
+                optional.extend([
+                    ("attention.key_length", shape.head_dim),
+                    ("attention.value_length", shape.head_dim),
+                    ("vocab_size", shape.vocab),
+                    // A nonzero expert count selects a mixture-of-experts layout.
+                    ("expert_count", 0),
+                    ("expert_used_count", 0),
+                ]);
+            }
+        }
+        for (suffix, expected, needed) in required
+            .into_iter()
+            .map(|(suffix, expected)| (suffix, expected, true))
+            .chain(optional.into_iter().map(|(s, e)| (s, e, false)))
+        {
+            let key = format!("{architecture}.{suffix}");
+            if (needed || metadata.contains_key(&key)) && number(&key) != Some(expected) {
                 return Err(error(format!("GGUF {key} differs from config.json")));
             }
         }
         // The loader reads these as F32, so compare against the F32 rounding of config.json.
-        for (key, expected) in [
-            ("qwen3.rope.freq_base", shape.rope_theta),
-            ("qwen3.attention.layer_norm_rms_epsilon", shape.rms_norm_eps),
+        for (suffix, expected) in [
+            ("rope.freq_base", shape.rope_theta),
+            ("attention.layer_norm_rms_epsilon", shape.rms_norm_eps),
         ] {
-            let value = metadata.get(key).and_then(|value| value.to_f32().ok());
+            let key = format!("{architecture}.{suffix}");
+            let value = metadata.get(&key).and_then(|value| value.to_f32().ok());
             if value.map(f32::to_bits) != Some((expected as f32).to_bits()) {
                 return Err(error(format!("GGUF {key} differs from config.json")));
             }
@@ -701,18 +863,24 @@ pub(crate) mod backend {
                 .keys()
                 .all(|name| content.tensor_infos.contains_key(name))
         {
-            return Err(error("GGUF tensor names differ from the Qwen3 layout"));
+            return Err(error(format!(
+                "GGUF tensor names differ from the {} layout",
+                family.label()
+            )));
         }
         let mut primary_seen = false;
         for (name, info) in &content.tensor_infos {
-            if info.shape.dims() != expected[name].as_slice() {
+            let dims = info.shape.dims();
+            if dims != expected[name].as_slice() {
                 return Err(error(format!(
                     "GGUF tensor {name} shape differs from config.json"
                 )));
             }
-            let valid = match info.shape.dims().len() {
-                1 => info.ggml_dtype == GgmlDType::F32,
-                2 => allowed_matrix_dtype(quantization_format, info.ggml_dtype),
+            let valid = match dims {
+                [_] => info.ggml_dtype == GgmlDType::F32,
+                [_, columns] => {
+                    allowed_matrix_dtype(family, quantization_format, info.ggml_dtype, *columns)
+                }
                 _ => false,
             };
             if !valid {
@@ -727,14 +895,25 @@ pub(crate) mod backend {
         }
         validate_spans(content, file_len)?;
         let per_value = KvLayout::per_token(shape.layers, shape.kv_heads, shape.head_dim);
-        Ok(KvLayout {
-            bytes_per_token: per_value,
-            fixed_bytes: if device.is_cpu() {
-                per_value.saturating_mul(CPU_RAW_CACHE_POSITIONS)
-            } else {
-                0
+        let layout = match family {
+            Family::Qwen3 => KvLayout {
+                bytes_per_token: per_value,
+                fixed_bytes: if device.is_cpu() {
+                    per_value.saturating_mul(CPU_RAW_CACHE_POSITIONS)
+                } else {
+                    0
+                },
+                mask_bytes: 0,
             },
-        })
+            // The Llama loader appends key and value tensors and keeps one U8 causal mask
+            // of positions x positions for a multi-token prefill.
+            Family::Llama => KvLayout {
+                bytes_per_token: per_value,
+                fixed_bytes: 0,
+                mask_bytes: 1,
+            },
+        };
+        Ok((family, layout))
     }
 }
 
@@ -1003,16 +1182,27 @@ mod tests {
             let failure = item.validate(&base, "8".repeat(64)).unwrap_err().0;
             assert!(failure.contains(message), "{failure} lacks {message}");
         }
-        let manifest: Manifest =
+        let models: Manifest =
             tack_core::parse_json(include_str!("../../../tools/models.json")).unwrap();
-        let llama = &manifest.models["smollm2-360m-instruct"];
-        let mut item = release.clone();
-        item.base_revision = llama.revision.clone();
-        assert!(item
-            .validate(llama, "8".repeat(64))
+        // A pinned Llama base is a valid release base; its identity binds its own weights.
+        let llama = &models.models["smollm2-360m-instruct"];
+        assert!(manifest(llama)
+            .validate(&base, "8".repeat(64))
             .unwrap_err()
             .0
-            .contains("Qwen3"));
+            .contains("base identity"));
+        let llama_identity = manifest(llama).validate(llama, "8".repeat(64)).unwrap();
+        assert_eq!(
+            llama_identity.source_weights_sha256,
+            llama.base_weights_sha256().unwrap()
+        );
+        let mut other = llama.clone();
+        other.model_type = "gpt2".into();
+        assert!(manifest(llama)
+            .validate(&other, "8".repeat(64))
+            .unwrap_err()
+            .0
+            .contains("Qwen3 or Llama"));
         let text = serde_json::to_string(&release).unwrap();
         for changed in [
             text.replacen("\"format\":", "\"extra\":1,\"format\":", 1),

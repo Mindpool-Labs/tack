@@ -150,10 +150,10 @@ pub(super) fn q8_model() -> Model {
         &Device::Cpu,
     )
     .unwrap();
-    Model::Quantized(Box::new(model), Device::Cpu, layout)
+    Model::from_quantized(model, Device::Cpu, layout)
 }
 
-fn requests() -> Vec<Request> {
+pub(super) fn requests() -> Vec<Request> {
     vec![
         test_support::request("temperature is 12", test_support::yes_no()),
         test_support::request("temperature is 2", test_support::yes_no()),
@@ -161,7 +161,7 @@ fn requests() -> Vec<Request> {
     ]
 }
 
-fn score(
+pub(super) fn score(
     local: &LocalTokenizer,
     model: &mut Model,
     request: &Request,
@@ -177,7 +177,7 @@ fn score(
     batch.inputs.remove(0).questions
 }
 
-fn bits(questions: &[ScoredQuestion]) -> Vec<(String, Vec<u64>, Vec<u64>)> {
+pub(super) fn bits(questions: &[ScoredQuestion]) -> Vec<(String, Vec<u64>, Vec<u64>)> {
     questions
         .iter()
         .map(|question| {
@@ -198,7 +198,7 @@ fn bits(questions: &[ScoredQuestion]) -> Vec<(String, Vec<u64>, Vec<u64>)> {
         .collect()
 }
 
-fn max_probability_delta(a: &[ScoredQuestion], b: &[ScoredQuestion]) -> f64 {
+pub(super) fn max_probability_delta(a: &[ScoredQuestion], b: &[ScoredQuestion]) -> f64 {
     let mut worst = 0.0f64;
     for (x, y) in a.iter().zip(b) {
         assert_eq!(x.question_id, y.question_id);
@@ -213,8 +213,8 @@ fn max_probability_delta(a: &[ScoredQuestion], b: &[ScoredQuestion]) -> f64 {
 
 /// Reference: one-shot prefill of the full prompt for every label. Cached: segmented
 /// prefill with snapshot reuse, in an interleaved order that revisits each prefix.
-fn assert_prefix_parity(mut model: Model, tolerance: f64) {
-    let (local, _guard) = test_support::local("qwen3");
+pub(super) fn assert_prefix_parity(mut model: Model, model_type: &str, tolerance: f64) {
+    let (local, _guard) = test_support::local(model_type);
     let local = local.with_input_format(InputFormat::V2).unwrap();
     let requests = requests();
     let reference: Vec<_> = requests
@@ -277,12 +277,12 @@ fn assert_prefix_parity(mut model: Model, tolerance: f64) {
 
 #[test]
 fn f32_prefix_cache_is_exact_bounded_and_deterministic() {
-    assert_prefix_parity(f32_model(), 1e-5);
+    assert_prefix_parity(f32_model(), "qwen3", 1e-5);
 }
 
 #[test]
 fn q8_prefix_cache_is_exact_bounded_and_deterministic() {
-    assert_prefix_parity(q8_model(), 1e-4);
+    assert_prefix_parity(q8_model(), "qwen3", 1e-4);
 }
 
 #[test]
@@ -553,12 +553,15 @@ pub(super) struct Release {
 }
 
 pub(super) fn release() -> Release {
+    release_with("qwen3", CONFIG, q8_gguf())
+}
+
+pub(super) fn release_with(model_type: &str, config: &str, gguf: Vec<u8>) -> Release {
     let folder = test_support::folder("release");
     let tokenizer = test_support::tokenizer().to_string(false).unwrap();
-    let gguf = q8_gguf();
     let mut files = BTreeMap::new();
     for (name, bytes) in [
-        ("config.json", CONFIG.as_bytes()),
+        ("config.json", config.as_bytes()),
         ("tokenizer.json", tokenizer.as_bytes()),
         ("tokenizer_config.json", b"{}".as_slice()),
     ] {
@@ -573,7 +576,7 @@ pub(super) fn release() -> Release {
     );
     let base = ModelPin {
         revision: "fixture".into(),
-        model_type: "qwen3".into(),
+        model_type: model_type.into(),
         chat_profile: None,
         shard_payload: None,
         adapter: None,

@@ -453,6 +453,14 @@ class AdapterCliBoundaryTests(unittest.TestCase):
         choices = next(action.choices for action in parser._actions
                        if action.dest == 'model')
         self.assertEqual(tuple(choices), train_adapter.MODELS)
+        # Every pinned Qwen3 and Llama base takes an adapter; the list follows models.json.
+        self.assertEqual(train_adapter.MODELS, ('qwen3-0.6b', 'qwen3-1.7b', 'qwen3-4b-instruct-2507',
+                                               'smollm2-360m-instruct'))
+        llama = parser.parse_args(
+            ['binary', 'dataset', 'models', '--model', 'smollm2-360m-instruct',
+             '--output', 'export', '--steps', '1', '--max-seconds', '30',
+             '--objective', 'marker-choice'])
+        self.assertEqual((llama.model, llama.objective), ('smollm2-360m-instruct', 'marker-choice'))
         device_choices = next(action.choices for action in parser._actions
                               if action.dest == 'device')
         self.assertEqual(tuple(device_choices), ('cpu', 'mps', 'cuda'))

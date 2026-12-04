@@ -6,7 +6,7 @@ use super::{
 };
 use candle_core::{safetensors::BufferedSafetensors, DType, Device, Shape, Tensor};
 use candle_nn::{var_builder::SimpleBackend, Init, VarBuilder};
-use candle_transformers::models::{llama, quantized_qwen3, qwen3};
+use candle_transformers::models::{llama, quantized_llama, quantized_qwen3, qwen3};
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -642,6 +642,8 @@ pub(crate) struct KvLayout {
     pub(crate) bytes_per_token: u64,
     /// Per-snapshot buffers that a clone copies whatever the cached length.
     pub(crate) fixed_bytes: u64,
+    /// Bytes per squared cached position, for a model that keeps its square causal mask.
+    pub(crate) mask_bytes: u64,
 }
 
 impl KvLayout {
@@ -656,12 +658,18 @@ impl KvLayout {
         Self {
             bytes_per_token: Self::per_token(layers, kv_heads, head_dim),
             fixed_bytes: 0,
+            mask_bytes: 0,
         }
     }
 
     fn snapshot_bytes(self, tokens: usize) -> u64 {
+        let tokens = tokens as u64;
         self.fixed_bytes
-            .saturating_add(self.bytes_per_token.saturating_mul(tokens as u64))
+            .saturating_add(self.bytes_per_token.saturating_mul(tokens))
+            .saturating_add(
+                self.mask_bytes
+                    .saturating_mul(tokens.saturating_mul(tokens)),
+            )
     }
 }
 
@@ -674,10 +682,18 @@ thread_local! {
 // Pinned Qwen ConcatKvCache, quantized Interleaved caches, and Llama Cache append by
 // allocating new tensors. Clones share immutable weights and prefix tensors; each branch
 // replaces its own cache. The quantized CPU raw cache is a Vec that a clone copies.
+// The quantized Llama model also caches one causal mask per prefill shape, so a reset
+// restores the second, never-run copy, which shares the weights and holds no mask.
 #[derive(Clone)]
 enum Model {
     Qwen(Box<qwen3::ModelForCausalLM>, Device, KvLayout),
     Quantized(Box<quantized_qwen3::ModelWeights>, Device, KvLayout),
+    QuantizedLlama(
+        Box<quantized_llama::ModelWeights>,
+        Box<quantized_llama::ModelWeights>,
+        Device,
+        KvLayout,
+    ),
     Llama(
         Box<llama::Llama>,
         Box<llama::Cache>,
@@ -686,17 +702,31 @@ enum Model {
     ),
 }
 impl Model {
+    fn from_quantized(
+        weights: super::quantized::backend::Weights,
+        device: Device,
+        layout: KvLayout,
+    ) -> Self {
+        use super::quantized::backend::Weights;
+        match weights {
+            Weights::Qwen3(model) => Self::Quantized(model, device, layout),
+            Weights::Llama(model) => Self::QuantizedLlama(model.clone(), model, device, layout),
+        }
+    }
     fn reset(&mut self) {
         match self {
             Self::Qwen(model, _, _) => model.clear_kv_cache(),
             Self::Quantized(model, _, _) => model.clear_kv_cache(),
+            Self::QuantizedLlama(model, empty, _, _) => *model = empty.clone(),
             Self::Llama(_, cache, empty, _) => *cache = empty.clone(),
         }
     }
     /// Only models whose attention masks honor an offset can prefill in two segments.
     fn kv_layout(&self) -> Option<KvLayout> {
         match self {
-            Self::Qwen(_, _, layout) | Self::Quantized(_, _, layout) => Some(*layout),
+            Self::Qwen(_, _, layout)
+            | Self::Quantized(_, _, layout)
+            | Self::QuantizedLlama(_, _, _, layout) => Some(*layout),
             Self::Llama(..) => None,
         }
     }
@@ -706,6 +736,7 @@ impl Model {
         let device = match self {
             Self::Qwen(_, device, _)
             | Self::Quantized(_, device, _)
+            | Self::QuantizedLlama(_, _, device, _)
             | Self::Llama(_, _, _, device) => device.clone(),
         };
         let input = Tensor::from_slice(ids, (1, ids.len()), &device)
@@ -713,6 +744,7 @@ impl Model {
         let logits = match self {
             Self::Qwen(model, _, _) => model.forward(&input, offset),
             Self::Quantized(model, _, _) => model.forward(&input, offset),
+            Self::QuantizedLlama(model, _, _, _) => model.forward(&input, offset),
             Self::Llama(model, cache, _, _) => model.forward(&input, offset, cache),
         }
         .map_err(|_| error("model forward failed"))?;
@@ -793,8 +825,8 @@ impl LocalTokenizer {
             }
         };
         if let Some(release) = &self.release {
-            let (model, layout) = super::quantized::backend::load(self, release, &device)?;
-            return Ok(Model::Quantized(Box::new(model), device, layout));
+            let (weights, layout) = super::quantized::backend::load(self, release, &device)?;
+            return Ok(Model::from_quantized(weights, device, layout));
         }
         let builder =
             if self.pin.files.contains_key("model.safetensors") && self.pin.adapter.is_none() {
@@ -1638,6 +1670,8 @@ impl LocalTokenizer {
     }
 }
 
+#[cfg(test)]
+mod llama_tests;
 #[cfg(test)]
 mod marker_tests;
 #[cfg(test)]
