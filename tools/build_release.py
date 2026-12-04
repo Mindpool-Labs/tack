@@ -9,10 +9,13 @@ The source is one of three verified directories:
   write for the same inputs and arithmetic is computed and bound into the release;
 * a pinned base model directory, which gives a release without an adapter.
 
-The base is a pinned Qwen3 or Llama-family model. The F32 GGUF carries the qwen3 or
-llama compute metadata that crates/tack-runtime/src/quantized.rs checks and the
-tokenizer metadata that llama.cpp needs. A Llama GGUF stores the query and key rows in
-the llama.cpp order. llama-quantize turns the F32 GGUF into
+The base is a pinned Qwen3, Llama-family, or Gemma 4 model. The F32 GGUF carries the
+qwen3, llama, or gemma4 compute metadata that crates/tack-runtime/src/quantized.rs and
+quantized_gemma4.rs check, and the tokenizer metadata that llama.cpp needs. A Llama GGUF
+stores the query and key rows in the llama.cpp order. A Gemma 4 GGUF holds only the text
+decoder: the vision and audio towers are skipped, the keys and values of shared layers
+are omitted, and rope_freqs.weight carries the proportional RoPE of the global layers.
+llama-quantize turns the F32 GGUF into
 model.gguf, which must pass the same checks as the Rust loader before release.json is
 written. The output directory is reserved with an exclusive mkdir, every file is
 written relative to its descriptor, and release.json is published last with a
@@ -34,6 +37,7 @@ import struct
 import subprocess
 import sys
 
+import gemma4_layout as gemma4
 import merge_adapter as merge
 import model_assets
 
@@ -79,7 +83,7 @@ PAD_TOKEN_TYPE = TOKEN_UNUSED
 # file_type values are llama.cpp LLAMA_FTYPE_MOSTLY_*; matrix types mirror quantized.rs.
 # llama-quantize stores a K type only for rows of whole K_QUANT_BLOCK values. A shorter
 # row gets the fallback of the K type: Q4_K -> Q5_0, Q5_K -> Q5_1, Q6_K -> Q8_0. Only a
-# Llama release admits the fallback types, and only for such rows.
+# Llama or Gemma4 release admits the fallback types, and only for such rows.
 K_QUANT_BLOCK = 256
 QUANTIZATIONS = {
     'Q4_K_M': {'format': 'gguf-q4_k_m-v1', 'file_type': 15, 'primary': GGML_Q4_K,
@@ -93,7 +97,7 @@ QUANTIZATIONS = {
 }
 
 # config.json model_type -> the GGUF architecture of the same name.
-FAMILIES = {'qwen3': 'Qwen3', 'llama': 'Llama'}
+FAMILIES = {'qwen3': 'Qwen3', 'llama': 'Llama', 'gemma4': 'Gemma4'}
 
 LAYER_PARTS = {
     'input_layernorm': 'attn_norm', 'post_attention_layernorm': 'ffn_norm',
@@ -303,8 +307,12 @@ def config_shape(config_bytes):
         raise ValueError('invalid release config.json') from exception
     require(isinstance(config, dict) and isinstance(config.get('model_type'), str)
             and config['model_type'] in FAMILIES,
-            'quantized releases require a Qwen3 or Llama configuration')
+            'quantized releases require a Qwen3, Llama, or Gemma4 configuration')
     family = config['model_type']
+    if family == gemma4.MODEL_TYPE:
+        shape = gemma4.text_shape(config)
+        shape['checkpoint'] = gemma4.checkpoint_tensors(shape)
+        return shape
     label = FAMILIES[family]
     shape = {'config': config, 'family': family}
 
@@ -352,6 +360,8 @@ def config_shape(config_bytes):
 
 def expected_tensors(shape):
     """GGUF tensor names and row-major shapes; mirrors quantized.rs expected_tensors."""
+    if shape['family'] == gemma4.MODEL_TYPE:
+        return gemma4.expected_tensors(shape)
     q, kv = shape['heads'] * shape['head_dim'], shape['kv_heads'] * shape['head_dim']
     hidden, inter = shape['hidden'], shape['intermediate']
     tensors = {'token_embd.weight': [shape['vocab'], hidden], 'output_norm.weight': [hidden]}
@@ -369,7 +379,16 @@ def expected_tensors(shape):
 
 
 def gguf_tensor_name(name, shape):
-    """Map a Hugging Face tensor name to GGUF, or None for a tied lm_head."""
+    """Map a Hugging Face tensor name to GGUF, or None for a tied lm_head.
+
+    A Gemma4 tower tensor or shared-layer key, value, or key norm also maps to None.
+    """
+    if shape['family'] == gemma4.MODEL_TYPE:
+        entry = shape['checkpoint'].get(name)
+        if entry is not None:
+            return entry[0]
+        gemma4.unused_tensor(name, shape)
+        return None
     if name == 'model.embed_tokens.weight':
         return 'token_embd.weight'
     if name == 'model.norm.weight':
@@ -467,21 +486,43 @@ def pre_tokenizer_name(tokenizer, family):
     raise ValueError('unsupported Llama tokenizer pre-tokenizer')
 
 
+# llama.cpp renders these Gemma 4 markup tokens as text so that its chat parser reads them;
+# the llama.cpp converter stores them as user-defined tokens.
+GEMMA4_VISIBLE_TOKENS = {'<|channel>', '<channel|>', '<|tool_call>', '<tool_call|>',
+                         '<|tool_response>', '<tool_response|>', '<|"|>'}
+# The score llama.cpp LlamaHfVocab gives every token of a Hugging Face BPE tokenizer.
+GEMMA4_TOKEN_SCORE = -1000.0
+BYTE_TOKEN = re.compile(r'<0x[0-9A-Fa-f]{2}>')
+
+
 def tokenizer_metadata(tokenizer_bytes, tokenizer_config_bytes, config):
-    """GGUF tokenizer metadata for a byte-level BPE tokenizer, as llama.cpp reads it."""
+    """GGUF tokenizer metadata for a byte-level BPE tokenizer, as llama.cpp reads it.
+
+    A Gemma4 tokenizer is a byte-fallback BPE tokenizer that llama.cpp loads as the
+    gemma4 model: it needs scores, token types, merges, and a leading BOS token.
+    """
     tokenizer = parse_json_object(tokenizer_bytes, 'tokenizer')
     family = config.get('model_type')
+    gemma = family == gemma4.MODEL_TYPE
+    # A Gemma 4 root config keeps the text vocabulary and token ids in text_config.
+    ids_config = config['text_config'] if gemma else config
     tokenizer_config = parse_json_object(tokenizer_config_bytes, 'tokenizer config')
-    vocab_size = config['vocab_size']
+    vocab_size = ids_config['vocab_size']
     model = tokenizer.get('model')
     require(isinstance(model, dict) and model.get('type') == 'BPE', 'releases need a BPE tokenizer')
+    if gemma:
+        decoder = tokenizer.get('decoder')
+        require(model.get('byte_fallback') is True and isinstance(decoder, dict)
+                and decoder.get('type') == 'Sequence',
+                'Gemma4 releases need a byte-fallback BPE tokenizer')
     vocab = model.get('vocab')
     require(isinstance(vocab, dict) and vocab, 'invalid tokenizer vocabulary')
     tokens, types = [None] * vocab_size, [None] * vocab_size
     for text, index in vocab.items():
         require(type(index) is int and 0 <= index < vocab_size, 'tokenizer id exceeds vocab_size')
         require(tokens[index] is None, 'duplicate tokenizer id')
-        tokens[index], types[index] = text, TOKEN_NORMAL
+        tokens[index] = text
+        types[index] = TOKEN_BYTE if gemma and BYTE_TOKEN.fullmatch(text) else TOKEN_NORMAL
     added = tokenizer.get('added_tokens', [])
     require(isinstance(added, list), 'invalid tokenizer added_tokens')
     for entry in added:
@@ -491,11 +532,18 @@ def tokenizer_metadata(tokenizer_bytes, tokenizer_config_bytes, config):
         index = entry['id']
         require(0 <= index < vocab_size, 'added token id exceeds vocab_size')
         require(tokens[index] in (None, entry['content']), 'added token conflicts with the vocabulary')
+        in_vocab = tokens[index] is not None
         tokens[index] = entry['content']
-        types[index] = TOKEN_CONTROL if entry['special'] else TOKEN_USER_DEFINED
+        if entry['special']:
+            types[index] = TOKEN_CONTROL
+        elif not (gemma and in_vocab):
+            # A Gemma4 non-special token of the model vocabulary stays a normal token.
+            types[index] = TOKEN_USER_DEFINED
     for index in range(vocab_size):
         if tokens[index] is None:
             tokens[index], types[index] = f'[PAD{index}]', PAD_TOKEN_TYPE
+        elif gemma and tokens[index] in GEMMA4_VISIBLE_TOKENS:
+            types[index] = TOKEN_USER_DEFINED
     ids = {text: index for index, text in enumerate(tokens)}
     require(len(ids) == vocab_size, 'tokenizer token strings must be unique')
     merges = model.get('merges')
@@ -510,28 +558,44 @@ def tokenizer_metadata(tokenizer_bytes, tokenizer_config_bytes, config):
         require(text in ids, f'{name} is not in the tokenizer vocabulary')
         return ids[text]
 
-    bos = optional_token_id(config, 'bos_token_id', vocab_size)
+    bos = special('bos_token') if gemma else None
+    if bos is None:
+        bos = optional_token_id(ids_config, 'bos_token_id', vocab_size)
     eos = special('eos_token')
     if eos is None:
-        eos = optional_token_id(config, 'eos_token_id', vocab_size)
+        eos = optional_token_id(ids_config, 'eos_token_id', vocab_size)
     pad = special('pad_token')
     if pad is None:
-        pad = bos
-    metadata = [
-        ('tokenizer.ggml.model', STRING, 'gpt2'),
-        ('tokenizer.ggml.pre', STRING, pre_tokenizer_name(tokenizer, family)),
-        ('tokenizer.ggml.tokens', ARRAY, (STRING, tokens)),
-        ('tokenizer.ggml.token_type', ARRAY, (INT32, types)),
-        ('tokenizer.ggml.merges', ARRAY, (STRING, merges)),
-    ]
-    # A Llama-family tokenizer names its unknown token; llama.cpp reads it from here.
-    unknown = special('unk_token') if family == 'llama' else None
+        pad = optional_token_id(ids_config, 'pad_token_id', vocab_size) if gemma else bos
+    if gemma:
+        metadata = [
+            ('tokenizer.ggml.model', STRING, gemma4.MODEL_TYPE),
+            ('tokenizer.ggml.tokens', ARRAY, (STRING, tokens)),
+            ('tokenizer.ggml.scores', ARRAY, (FLOAT32, [GEMMA4_TOKEN_SCORE] * vocab_size)),
+            ('tokenizer.ggml.token_type', ARRAY, (INT32, types)),
+            ('tokenizer.ggml.merges', ARRAY, (STRING, merges)),
+        ]
+    else:
+        metadata = [
+            ('tokenizer.ggml.model', STRING, 'gpt2'),
+            ('tokenizer.ggml.pre', STRING, pre_tokenizer_name(tokenizer, family)),
+            ('tokenizer.ggml.tokens', ARRAY, (STRING, tokens)),
+            ('tokenizer.ggml.token_type', ARRAY, (INT32, types)),
+            ('tokenizer.ggml.merges', ARRAY, (STRING, merges)),
+        ]
+    # A Llama-family or Gemma4 tokenizer names its unknown token; llama.cpp reads it here.
+    unknown = special('unk_token') if family in ('llama', gemma4.MODEL_TYPE) else None
     for key, value in (('bos_token_id', bos), ('eos_token_id', eos),
                        ('unknown_token_id', unknown), ('padding_token_id', pad)):
         if value is not None:
             metadata.append((f'tokenizer.ggml.{key}', UINT32, value))
-    metadata.append(('tokenizer.ggml.add_bos_token', BOOL,
-                     bool(tokenizer_config.get('add_bos_token', False))))
+    if gemma:
+        # As the llama.cpp converter writes it: Gemma 4 prompts start with BOS.
+        metadata += [('tokenizer.ggml.add_bos_token', BOOL, True),
+                     ('tokenizer.ggml.add_space_prefix', BOOL, False)]
+    else:
+        metadata.append(('tokenizer.ggml.add_bos_token', BOOL,
+                         bool(tokenizer_config.get('add_bos_token', False))))
     template = tokenizer_config.get('chat_template')
     if template is not None:
         require(isinstance(template, str) and template, 'chat_template must be a string')
@@ -550,6 +614,8 @@ def model_metadata(shape, name):
         # quantized.rs requires F32 compute; otherwise its loader builds F16 RoPE tables.
         metadata.append(('general.dtype', UINT32, 0))
     metadata.append(('general.alignment', UINT32, ALIGNMENT))
+    if family == gemma4.MODEL_TYPE:
+        return metadata + gemma4_model_metadata(shape)
     if family == 'llama':
         metadata.append(('llama.vocab_size', UINT32, shape['vocab']))
     metadata += [
@@ -574,11 +640,52 @@ def model_metadata(shape, name):
     return metadata
 
 
+def gemma4_model_metadata(shape):
+    """The gemma4.* keys the llama.cpp converter writes and quantized_gemma4.rs checks."""
+    layers = shape['layers']
+    widths = [gemma4.intermediate_at(shape, layer) for layer in range(layers)]
+    if shape['double_wide']:
+        # As the converter writes it: one INT32 width per layer.
+        feed_forward = ('gemma4.feed_forward_length', ARRAY, (INT32, widths))
+    else:
+        feed_forward = ('gemma4.feed_forward_length', UINT32, shape['intermediate'])
+    return [
+        ('gemma4.block_count', UINT32, layers),
+        ('gemma4.context_length', UINT32, shape['context']),
+        ('gemma4.embedding_length', UINT32, shape['hidden']),
+        feed_forward,
+        ('gemma4.attention.head_count', UINT32, shape['heads']),
+        ('gemma4.attention.head_count_kv', UINT32, shape['kv_heads']),
+        ('gemma4.attention.key_length', UINT32, shape['global_head_dim']),
+        ('gemma4.attention.value_length', UINT32, shape['global_head_dim']),
+        ('gemma4.attention.key_length_swa', UINT32, shape['head_dim']),
+        ('gemma4.attention.value_length_swa', UINT32, shape['head_dim']),
+        # Global layers rotate through rope_freqs.weight, so the count is the full head.
+        ('gemma4.rope.dimension_count', UINT32, shape['global_head_dim']),
+        ('gemma4.rope.dimension_count_swa', UINT32, shape['head_dim']),
+        ('gemma4.rope.freq_base', FLOAT32, shape['rope_theta']),
+        ('gemma4.rope.freq_base_swa', FLOAT32, shape['rope_local_theta']),
+        ('gemma4.attention.layer_norm_rms_epsilon', FLOAT32, shape['rms_norm_eps']),
+        ('gemma4.attention.sliding_window', UINT32, shape['sliding_window']),
+        ('gemma4.attention.sliding_window_pattern', ARRAY, (BOOL, list(shape['sliding']))),
+        ('gemma4.attention.shared_kv_layers', UINT32, shape['kv_shared']),
+        ('gemma4.embedding_length_per_layer_input', UINT32, shape['ple_dim']),
+        ('gemma4.final_logit_softcapping', FLOAT32, shape['softcap']),
+    ]
+
+
+def embedding_rows(shape):
+    """Row lengths of the tensors that --token-embedding-type sets."""
+    if shape['family'] == gemma4.MODEL_TYPE:
+        return [shape['hidden'], shape['layers'] * shape['ple_dim']]
+    return [shape['hidden']]
+
+
 def quantizer_arguments(shape, quantization):
     """llama-quantize options. A forced K type fails on a row that is not whole K blocks,
-    so such a Llama embedding gets the fallback of that K type instead."""
+    so such a Llama or Gemma4 embedding gets the fallback of that K type instead."""
     spec = QUANTIZATIONS[quantization]
-    if shape['family'] == 'llama' and shape['hidden'] % K_QUANT_BLOCK:
+    if shape['family'] != 'qwen3' and any(row % K_QUANT_BLOCK for row in embedding_rows(shape)):
         return list(spec['fallback_arguments'])
     return list(spec['arguments'])
 
@@ -600,6 +707,99 @@ def validate_release_gguf(header, file_size, shape, quantization):
     require(typed('general.architecture', STRING) == family, f'GGUF architecture must be {family}')
     require(typed('general.file_type', UINT32) == spec['file_type'],
             'GGUF file type differs from the release quantization')
+    if family == gemma4.MODEL_TYPE:
+        validate_gemma4_metadata(metadata, typed, shape)
+    else:
+        validate_decoder_metadata(metadata, typed, shape)
+    tokens = typed('tokenizer.ggml.tokens', ARRAY)
+    model = gemma4.MODEL_TYPE if family == gemma4.MODEL_TYPE else 'gpt2'
+    require(typed('tokenizer.ggml.model', STRING) == model and tokens is not None
+            and tokens[0] == STRING and len(tokens[1]) == shape['vocab'],
+            'GGUF tokenizer metadata is missing or differs from config.json')
+    if family == gemma4.MODEL_TYPE:
+        # llama.cpp fails to load a gemma4 tokenizer without merges.
+        merges = typed('tokenizer.ggml.merges', ARRAY)
+        scores = typed('tokenizer.ggml.scores', ARRAY)
+        types = typed('tokenizer.ggml.token_type', ARRAY)
+        require(merges is not None and merges[0] == STRING and merges[1]
+                and scores is not None and scores[0] == FLOAT32 and len(scores[1]) == shape['vocab']
+                and types is not None and types[0] == INT32 and len(types[1]) == shape['vocab'],
+                'GGUF tokenizer metadata is missing or differs from config.json')
+    expected = expected_tensors(shape)
+    tensors = header['tensors']
+    require(len(tensors) == len(expected) and {item['name'] for item in tensors} == set(expected),
+            f'GGUF tensor names differ from the {FAMILIES[family]} layout')
+    primary_seen, spans, start = False, [], header['data_offset']
+    for item in tensors:
+        name, dims = item['name'], list(reversed(item['dims']))
+        require(dims == expected[name], f'GGUF tensor {name} shape differs from config.json')
+        ggml_type = item['type']
+        if len(dims) == 1 or (family == gemma4.MODEL_TYPE and name in gemma4.UNQUANTIZED_MATRICES):
+            valid = ggml_type == GGML_F32
+        else:
+            short_row = family != 'qwen3' and dims[1] % K_QUANT_BLOCK != 0
+            valid = len(dims) == 2 and ggml_type in spec['fallback' if short_row else 'matrix']
+        require(valid, f'GGUF tensor {name} dtype differs from {spec["format"]}')
+        primary_seen |= ggml_type == spec['primary']
+        require(item['offset'] % header['alignment'] == 0, f'GGUF tensor {name} is misaligned')
+        begin = start + item['offset']
+        end = begin + tensor_bytes(dims, ggml_type)
+        require(end <= file_size, f'GGUF tensor {name} bytes lie outside the file')
+        spans.append((begin, end, name))
+    require(primary_seen, 'GGUF lacks its primary quantized tensor type')
+    spans.sort()
+    for (_, end, first), (begin, _, second) in zip(spans, spans[1:]):
+        require(begin >= end, f'GGUF tensors {first} and {second} overlap')
+
+
+def validate_gemma4_metadata(metadata, typed, shape):
+    """Mirror of quantized_gemma4.rs gguf::validate for the gemma4.* keys."""
+    require(not any(key.startswith('gemma4.rope.scaling.') for key in metadata),
+            'GGUF gemma4.rope.scaling.* is unsupported')
+    for suffix, expected in (
+            ('block_count', shape['layers']), ('context_length', shape['context']),
+            ('embedding_length', shape['hidden']), ('attention.head_count', shape['heads']),
+            ('attention.head_count_kv', shape['kv_heads']),
+            ('attention.key_length', shape['global_head_dim']),
+            ('attention.value_length', shape['global_head_dim']),
+            ('attention.key_length_swa', shape['head_dim']),
+            ('attention.value_length_swa', shape['head_dim']),
+            ('rope.dimension_count', shape['global_head_dim']),
+            ('rope.dimension_count_swa', shape['head_dim']),
+            ('attention.sliding_window', shape['sliding_window']),
+            ('attention.shared_kv_layers', shape['kv_shared']),
+            ('embedding_length_per_layer_input', shape['ple_dim'])):
+        require(typed(f'gemma4.{suffix}', UINT32) == expected,
+                f'GGUF gemma4.{suffix} differs from config.json')
+    for suffix, expected in (('vocab_size', shape['vocab']), ('expert_count', 0),
+                             ('expert_used_count', 0)):
+        require(f'gemma4.{suffix}' not in metadata or typed(f'gemma4.{suffix}', UINT32) == expected,
+                f'GGUF gemma4.{suffix} differs from config.json')
+    key = 'gemma4.feed_forward_length'
+    widths = [gemma4.intermediate_at(shape, layer) for layer in range(shape['layers'])]
+    entry = metadata.get(key)
+    if entry is not None and entry[0] == UINT32:
+        valid = all(width == entry[1] for width in widths)
+    else:
+        array = typed(key, ARRAY)
+        valid = array is not None and array[0] in (UINT32, INT32) and array[1] == widths
+    require(valid, f'GGUF {key} differs from config.json')
+    key = 'gemma4.attention.sliding_window_pattern'
+    pattern = typed(key, ARRAY)
+    require(pattern is not None and pattern[0] == BOOL and pattern[1] == shape['sliding'],
+            f'GGUF {key} differs from config.json')
+    for suffix, expected in (('rope.freq_base', shape['rope_theta']),
+                             ('rope.freq_base_swa', shape['rope_local_theta']),
+                             ('attention.layer_norm_rms_epsilon', shape['rms_norm_eps']),
+                             ('final_logit_softcapping', shape['softcap'])):
+        value = typed(f'gemma4.{suffix}', FLOAT32)
+        require(value is not None and f32_bits(value) == f32_bits(expected),
+                f'GGUF gemma4.{suffix} differs from config.json')
+
+
+def validate_decoder_metadata(metadata, typed, shape):
+    """Mirror of quantized.rs validate for the qwen3.* and llama.* keys."""
+    family = shape['family']
     required = [('block_count', shape['layers']), ('embedding_length', shape['hidden']),
                 ('feed_forward_length', shape['intermediate']),
                 ('attention.head_count', shape['heads']),
@@ -629,35 +829,6 @@ def validate_release_gguf(header, file_size, shape, quantization):
         value = typed(f'{family}.{suffix}', FLOAT32)
         require(value is not None and f32_bits(value) == f32_bits(expected),
                 f'GGUF {family}.{suffix} differs from config.json')
-    tokens = typed('tokenizer.ggml.tokens', ARRAY)
-    require(typed('tokenizer.ggml.model', STRING) == 'gpt2' and tokens is not None
-            and tokens[0] == STRING and len(tokens[1]) == shape['vocab'],
-            'GGUF tokenizer metadata is missing or differs from config.json')
-    expected = expected_tensors(shape)
-    tensors = header['tensors']
-    require(len(tensors) == len(expected) and {item['name'] for item in tensors} == set(expected),
-            f'GGUF tensor names differ from the {FAMILIES[family]} layout')
-    primary_seen, spans, start = False, [], header['data_offset']
-    for item in tensors:
-        name, dims = item['name'], list(reversed(item['dims']))
-        require(dims == expected[name], f'GGUF tensor {name} shape differs from config.json')
-        ggml_type = item['type']
-        if len(dims) == 1:
-            valid = ggml_type == GGML_F32
-        else:
-            short_row = family == 'llama' and dims[1] % K_QUANT_BLOCK != 0
-            valid = len(dims) == 2 and ggml_type in spec['fallback' if short_row else 'matrix']
-        require(valid, f'GGUF tensor {name} dtype differs from {spec["format"]}')
-        primary_seen |= ggml_type == spec['primary']
-        require(item['offset'] % header['alignment'] == 0, f'GGUF tensor {name} is misaligned')
-        begin = start + item['offset']
-        end = begin + tensor_bytes(dims, ggml_type)
-        require(end <= file_size, f'GGUF tensor {name} bytes lie outside the file')
-        spans.append((begin, end, name))
-    require(primary_seen, 'GGUF lacks its primary quantized tensor type')
-    spans.sort()
-    for (_, end, first), (begin, _, second) in zip(spans, spans[1:]):
-        require(begin >= end, f'GGUF tensors {first} and {second} overlap')
 
 
 # Verified sources.
@@ -731,7 +902,7 @@ def reject_unverified_weights(folder, allowed):
 def pinned_base(manifest, key):
     require(key in manifest['models'], 'unknown base model')
     pin = manifest['models'][key]
-    require(pin['model_type'] in FAMILIES, 'quantized releases require a pinned Qwen3 or Llama base')
+    require(pin['model_type'] in FAMILIES, 'quantized releases require a pinned Qwen3, Llama, or Gemma4 base')
     return pin
 
 
@@ -882,10 +1053,17 @@ def gguf_tensor_plan(layouts, shape):
             seen.add(name)
             target = gguf_tensor_name(name, shape)
             if target is None:
+                if shape['family'] == gemma4.MODEL_TYPE:
+                    dims = gemma4.unused_tensor(name, shape)
+                    require(dims is None or layout[name][1] == dims,
+                            f'tensor shape differs from config.json: {name}')
                 continue
             require(target in expected and layout[name][1] == expected[target],
                     f'tensor shape differs from config.json: {name}')
             plan.append((target, expected[target], GGML_F32))
+    if shape['family'] == gemma4.MODEL_TYPE:
+        # Not a checkpoint tensor: llama.cpp reads the proportional RoPE from it.
+        plan.append((gemma4.ROPE_FREQS, expected[gemma4.ROPE_FREQS], GGML_F32))
     require(sorted(name for name, _, _ in plan) == sorted(expected),
             f'checkpoint tensors differ from the {FAMILIES[shape["family"]]} layout')
     return plan
@@ -932,6 +1110,9 @@ def source_tensors(source, evidence):
                                     'size': len(header) + size}
         del raw, tensors
     evidence.update(produced=produced, payload=payload, merged_names=merged_names)
+    if source.shape['family'] == gemma4.MODEL_TYPE:
+        freqs = gemma4.rope_freqs(source.shape)
+        yield gemma4.ROPE_FREQS, struct.pack(f'<{len(freqs)}f', *freqs)
 
 
 def merged_manifest_sha256(source, evidence):

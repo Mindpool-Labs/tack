@@ -1,4 +1,4 @@
-"""Small, deterministic LoRA wrappers for Qwen3 and Llama attention projections."""
+"""Small, deterministic LoRA wrappers for Qwen3, Llama, and Gemma 4 attention projections."""
 
 import math
 import hashlib
@@ -14,6 +14,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+import gemma4_layout
 import model_assets
 
 
@@ -45,12 +46,52 @@ def _validate_linear(base, rank):
         raise ValueError('LoRA rank exceeds target dimensions')
 
 
-def _projection_targets(model, rank, *, require_adapters=False, alpha=None):
-    config = getattr(model, 'config', None)
-    model_type = getattr(config, 'model_type', None)
-    if model_type not in model_assets.MODEL_TYPES:
-        raise ValueError('LoRA supports model.config.model_type qwen3 or llama only')
-    family = {'qwen3': 'Qwen3', 'llama': 'Llama'}[model_type]
+def _gemma4_plan(config, model):
+    """Gemma 4 text decoder targets as (layer index, projection, output rows, path).
+
+    q_proj is wrapped in every layer and v_proj only in a layer that owns its values: a
+    shared layer reads the cache of an earlier layer. The sliding and global layers have
+    different head sizes. The decoder layers are model.model.language_model.layers of a
+    Gemma 4 conditional-generation model; the vision and audio towers are never wrapped.
+    """
+    text = getattr(config, 'text_config', None)
+    shape = {}
+    for key, name, maximum in (
+            ('layers', 'num_hidden_layers', 128), ('hidden', 'hidden_size', 16_384),
+            ('heads', 'num_attention_heads', 256), ('kv_heads', 'num_key_value_heads', 256),
+            ('head_dim', 'head_dim', 512), ('global_head_dim', 'global_head_dim', 512)):
+        value = getattr(text, name, None)
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise ValueError(f'invalid Gemma4 config {name}')
+        shape[key] = value
+    if shape['kv_heads'] > shape['heads'] or shape['heads'] % shape['kv_heads']:
+        raise ValueError('invalid Gemma4 query/key-value head counts')
+    shared = getattr(text, 'num_kv_shared_layers', None)
+    if type(shared) is not int or not 0 <= shared <= shape['layers'] - 2:
+        raise ValueError('invalid Gemma4 config num_kv_shared_layers')
+    shape['kv_shared'] = shared
+    types = getattr(text, 'layer_types', None)
+    if not isinstance(types, (list, tuple)) or len(types) != shape['layers'] or \
+            any(kind not in (gemma4_layout.SLIDING, gemma4_layout.FULL) for kind in types):
+        raise ValueError('invalid Gemma4 config layer_types')
+    shape['sliding'] = [kind == gemma4_layout.SLIDING for kind in types]
+    first = shape['layers'] - shared
+    if shared and (shape['sliding'][first - 1] or not shape['sliding'][first - 2]):
+        raise ValueError('invalid Gemma4 config layer_types')
+    language = getattr(getattr(model, 'model', None), 'language_model', None)
+    layers = getattr(language, 'layers', None)
+    if layers is None or len(layers) != shape['layers']:
+        raise ValueError('Gemma4 model.model.language_model.layers must match '
+                         'text_config.num_hidden_layers')
+    plan = []
+    for path, output in gemma4_layout.adapter_targets(shape).items():
+        index, name = int(path.split('.')[3]), path.rsplit('.', 1)[1]
+        plan.append((index, name, output, path))
+    return shape['hidden'], layers, plan
+
+
+def _decoder_plan(config, model, model_type, family):
+    """Qwen3 and Llama targets: q_proj and v_proj in every model.layers entry."""
     layer_count = getattr(config, 'num_hidden_layers', None)
     hidden_size = getattr(config, 'hidden_size', None)
     query_heads = getattr(config, 'num_attention_heads', None)
@@ -74,45 +115,58 @@ def _projection_targets(model, rank, *, require_adapters=False, alpha=None):
     layers = getattr(getattr(model, 'model', None), 'layers', None)
     if layers is None or len(layers) != layer_count:
         raise ValueError(f'{family} causal LM model.layers must match config.num_hidden_layers')
+    plan = [(index, name, (query_heads if name == 'q_proj' else key_value_heads) * head_dim,
+             f'model.layers.{index}.self_attn.{name}')
+            for index in range(layer_count) for name in TARGETS]
+    return hidden_size, layers, plan
+
+
+def _projection_targets(model, rank, *, require_adapters=False, alpha=None):
+    config = getattr(model, 'config', None)
+    model_type = getattr(config, 'model_type', None)
+    if model_type not in model_assets.MODEL_TYPES:
+        raise ValueError('LoRA supports model.config.model_type qwen3, llama, or gemma4 only')
+    family = {'qwen3': 'Qwen3', 'llama': 'Llama', 'gemma4': 'Gemma4'}[model_type]
+    if model_type == gemma4_layout.MODEL_TYPE:
+        hidden_size, layers, plan = _gemma4_plan(config, model)
+    else:
+        hidden_size, layers, plan = _decoder_plan(config, model, model_type, family)
 
     targets = []
     expected_wrappers = set()
-    for index, layer in enumerate(layers):
-        attention = getattr(layer, 'self_attn', None)
+    for index, name, expected_output, path in plan:
+        attention = getattr(layers[index], 'self_attn', None)
         if attention is None:
             raise ValueError(f'{family} layer {index} is missing self_attn')
-        for name in TARGETS:
-            path = f'model.layers.{index}.self_attn.{name}'
-            module = getattr(attention, name, None)
-            if require_adapters:
-                if not isinstance(module, LoRALinear):
-                    raise ValueError(f'{path} is missing a LoRA adapter')
-                if module.rank != rank or module.alpha != alpha:
-                    raise ValueError(f'{path} adapter rank/alpha mismatch')
-                base = module.base
-                expected_wrappers.add(path)
-            else:
-                if isinstance(module, LoRALinear):
-                    raise ValueError('LoRA adapters are already injected')
-                base = module
-            try:
-                _validate_linear(base, rank)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f'{path}: {exc}') from exc
-            expected_output = query_heads * head_dim if name == 'q_proj' else key_value_heads * head_dim
-            if base.in_features != hidden_size or base.out_features != expected_output:
-                raise ValueError(f'{path} dimensions differ from {family} config')
-            if require_adapters:
-                if module.lora_A.shape != (rank, hidden_size) or \
-                        module.lora_B.shape != (expected_output, rank):
-                    raise ValueError(f'{path} adapter tensor shape mismatch')
-                if module.lora_A.dtype is not torch.float32 or module.lora_B.dtype is not torch.float32:
-                    raise ValueError(f'{path} adapter tensors must use f32')
-                if module.lora_A.device != base.weight.device or module.lora_B.device != base.weight.device:
-                    raise ValueError(f'{path} adapter device differs from base weights')
-                if module.base.weight.requires_grad:
-                    raise ValueError(f'{path} base weight must be frozen')
-            targets.append((path, attention, name, module if require_adapters else base))
+        module = getattr(attention, name, None)
+        if require_adapters:
+            if not isinstance(module, LoRALinear):
+                raise ValueError(f'{path} is missing a LoRA adapter')
+            if module.rank != rank or module.alpha != alpha:
+                raise ValueError(f'{path} adapter rank/alpha mismatch')
+            base = module.base
+            expected_wrappers.add(path)
+        else:
+            if isinstance(module, LoRALinear):
+                raise ValueError('LoRA adapters are already injected')
+            base = module
+        try:
+            _validate_linear(base, rank)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f'{path}: {exc}') from exc
+        if base.in_features != hidden_size or base.out_features != expected_output:
+            raise ValueError(f'{path} dimensions differ from {family} config')
+        if require_adapters:
+            if module.lora_A.shape != (rank, hidden_size) or \
+                    module.lora_B.shape != (expected_output, rank):
+                raise ValueError(f'{path} adapter tensor shape mismatch')
+            if module.lora_A.dtype is not torch.float32 or module.lora_B.dtype is not torch.float32:
+                raise ValueError(f'{path} adapter tensors must use f32')
+            if module.lora_A.device != base.weight.device or module.lora_B.device != base.weight.device:
+                raise ValueError(f'{path} adapter device differs from base weights')
+            if module.base.weight.requires_grad:
+                raise ValueError(f'{path} base weight must be frozen')
+        targets.append((path, attention, name, module if require_adapters else base))
 
     if require_adapters:
         actual_wrappers = {name for name, module in model.named_modules()
@@ -169,7 +223,8 @@ class LoRALinear(nn.Module):
 
 
 def attach_lora(model, rank, alpha, seed):
-    """Attach adapters to q_proj and v_proj in each Qwen3 or Llama transformer layer."""
+    """Attach adapters to q_proj and v_proj in each Qwen3 or Llama transformer layer, and to
+    the Gemma 4 targets of _gemma4_plan."""
     _validate_parameters(rank, alpha, seed)
     _, targets = _projection_targets(model, rank)
 

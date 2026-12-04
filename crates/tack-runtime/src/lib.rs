@@ -24,6 +24,7 @@ pub use acceptance::{
     RELEASE_ACCEPTANCE_FORMAT,
 };
 mod quantized;
+mod quantized_gemma4;
 pub use quantized::{
     ReleaseAdapter, ReleaseFile, ReleaseIdentity, ReleaseManifestV1, QUANTIZATION_FORMATS,
     RELEASE_FORMAT, RELEASE_MANIFEST_FILE, RELEASE_WEIGHTS_FILE,
@@ -151,7 +152,15 @@ struct FilePin {
 
 /// Decoder families with LoRA attention targets and a known quantized GGUF layout.
 pub(crate) fn is_decoder_family(model_type: &str) -> bool {
-    matches!(model_type, "qwen3" | "llama")
+    matches!(model_type, "qwen3" | "llama" | "gemma4")
+}
+
+/// The special token that ends a chat turn and every scored answer sequence.
+pub(crate) fn end_turn_token(model_type: &str) -> &'static str {
+    match model_type {
+        "gemma4" => "<turn|>",
+        _ => "<|im_end|>",
+    }
 }
 
 impl ModelPin {
@@ -280,21 +289,26 @@ pub fn admit_tokens(ids: &[u32]) -> Result<(), ValidationError> {
     Ok(())
 }
 
-fn chat_head(system: &str) -> String {
-    format!("<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n")
+/// The system turn and the opening of the user turn. Gemma 4 starts with its BOS token,
+/// which the template renders and the tokenizer does not add.
+fn chat_head(kind: &str, system: &str) -> String {
+    match kind {
+        "gemma4" => format!("<bos><|turn>system\n{system}<turn|>\n<|turn>user\n"),
+        _ => format!("<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n"),
+    }
 }
 
 pub fn render_chat(kind: &str, system: &str, user: &str) -> Result<String, ValidationError> {
-    let mut prompt = format!(
-        "{}{user}<|im_end|>\n<|im_start|>assistant\n",
-        chat_head(system)
-    );
-    match kind {
-        "qwen3" => prompt.push_str("<think>\n\n</think>\n\n"),
-        "qwen3-instruct" => (),
-        "llama" => (),
+    let head = chat_head(kind, system);
+    let prompt = match kind {
+        "qwen3" => {
+            format!("{head}{user}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        }
+        "qwen3-instruct" | "llama" => format!("{head}{user}<|im_end|>\n<|im_start|>assistant\n"),
+        // With thinking disabled, the Gemma 4 template closes an empty thought channel.
+        "gemma4" => format!("{head}{user}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"),
         _ => return Err(error("unsupported chat profile")),
-    }
+    };
     Ok(prompt)
 }
 
@@ -826,11 +840,14 @@ impl LocalTokenizer {
         &self.device_report
     }
 
-    /// Select the prompt layout. V2 scoring needs offset prefill. Qwen3 and quantized Llama
-    /// models support it; an F32 Llama checkpoint can prepare v2 prompts but cannot score them.
+    /// Select the prompt layout. V2 scoring needs offset prefill. Qwen3, Gemma4, and quantized
+    /// Llama models support it; an F32 Llama checkpoint can prepare v2 prompts but cannot
+    /// score them.
     pub fn with_input_format(mut self, format: InputFormat) -> Result<Self, ValidationError> {
         if format == InputFormat::V2 && !is_decoder_family(&self.pin.model_type) {
-            return Err(error("input format v2 requires a Qwen3 or Llama model"));
+            return Err(error(
+                "input format v2 requires a Qwen3, Llama, or Gemma4 model",
+            ));
         }
         self.input_format = format;
         Ok(self)
@@ -1039,12 +1056,14 @@ impl LocalTokenizer {
             (ScoreFormat::SequenceLogsum, InputFormat::V2) => question_messages_v2(request)?,
             (ScoreFormat::MarkerChoice, layout) => marked_messages(request, layout, &markers)?,
         };
+        let kind = self
+            .pin
+            .chat_profile
+            .as_deref()
+            .unwrap_or(&self.pin.model_type);
         for question in messages {
             let prompt = render_chat(
-                self.pin
-                    .chat_profile
-                    .as_deref()
-                    .unwrap_or(&self.pin.model_type),
+                kind,
                 &question.messages[0].content,
                 &question.messages[1].content,
             )?;
@@ -1058,7 +1077,8 @@ impl LocalTokenizer {
                         .split_once('\n')
                         .map(|(line, _)| line)
                         .ok_or_else(|| error("v2 user content lacks its segment boundary"))?;
-                    let head = format!("{}{line}\n", chat_head(&question.messages[0].content));
+                    let head =
+                        format!("{}{line}\n", chat_head(kind, &question.messages[0].content));
                     let tail = prompt
                         .strip_prefix(head.as_str())
                         .ok_or_else(|| error("v2 prompt prefix differs from its layout"))?;
@@ -1140,6 +1160,14 @@ pub(crate) mod test_support {
     /// A tiny Qwen3 shape shared by the tokenizer, F32, and GGUF fixtures.
     pub(crate) const CONFIG: &str = r#"{"model_type":"qwen3","vocab_size":64,"hidden_size":64,"intermediate_size":64,"num_hidden_layers":2,"num_attention_heads":4,"head_dim":16,"attention_bias":false,"num_key_value_heads":2,"max_position_embeddings":4096,"sliding_window":null,"max_window_layers":2,"tie_word_embeddings":false,"rope_theta":10000.0,"rms_norm_eps":1e-6,"use_sliding_window":false,"hidden_act":"silu","eos_token_id":1}"#;
 
+    /// A tiny Gemma 4 text shape: five layers, the last two read the caches of layers 1
+    /// and 2, a double-wide MLP in those two, PLE, and an eight-token sliding window.
+    pub(crate) const GEMMA4_CONFIG: &str = r#"{"model_type":"gemma4","architectures":["Gemma4ForConditionalGeneration"],"eos_token_id":[1,53],"tie_word_embeddings":true,"text_config":{"model_type":"gemma4_text","attention_bias":false,"attention_k_eq_v":false,"enable_moe_block":false,"eos_token_id":1,"final_logit_softcapping":30.0,"global_head_dim":32,"head_dim":16,"hidden_activation":"gelu_pytorch_tanh","hidden_size":64,"hidden_size_per_layer_input":64,"intermediate_size":256,"layer_types":["sliding_attention","sliding_attention","full_attention","sliding_attention","full_attention"],"max_position_embeddings":4096,"num_attention_heads":4,"num_global_key_value_heads":null,"num_hidden_layers":5,"num_key_value_heads":2,"num_kv_shared_layers":2,"rms_norm_eps":1e-6,"rope_parameters":{"full_attention":{"partial_rotary_factor":0.25,"rope_theta":1000000.0,"rope_type":"proportional"},"sliding_attention":{"rope_theta":10000.0,"rope_type":"default"}},"sliding_window":8,"tie_word_embeddings":true,"use_bidirectional_attention":null,"use_double_wide_mlp":true,"vocab_size":64,"vocab_size_per_layer_input":64},"vision_config":{"model_type":"gemma4_vision","hidden_size":8},"audio_config":{"model_type":"gemma4_audio","hidden_size":8}}"#;
+
+    /// Gemma 4 turn markup tokens, appended after the shared vocabulary.
+    pub(crate) const GEMMA4_SPECIAL: [&str; 5] =
+        ["<bos>", "<|turn>", "<turn|>", "<|channel>", "<channel|>"];
+
     const WORDS: [&str; 49] = [
         "\"",
         "yes",
@@ -1213,6 +1241,25 @@ pub(crate) mod test_support {
         tokenizer
     }
 
+    /// The shared tokenizer; a Gemma 4 fixture also knows the Gemma 4 turn markup.
+    pub(crate) fn tokenizer_for(model_type: &str) -> Tokenizer {
+        let mut tokenizer = tokenizer();
+        if model_type == "gemma4" {
+            tokenizer
+                .add_special_tokens(GEMMA4_SPECIAL.map(|token| AddedToken::from(token, true)))
+                .unwrap();
+        }
+        tokenizer
+    }
+
+    pub(crate) fn config_for(model_type: &str) -> &'static str {
+        if model_type == "gemma4" {
+            GEMMA4_CONFIG
+        } else {
+            CONFIG
+        }
+    }
+
     pub(crate) struct Folder(pub(crate) PathBuf);
     impl Drop for Folder {
         fn drop(&mut self) {
@@ -1239,10 +1286,12 @@ pub(crate) mod test_support {
         }
     }
 
-    /// A Qwen3 tokenizer fixture whose folder holds the pinned config.json.
+    /// A tokenizer fixture whose folder holds the pinned config.json. Every family but
+    /// Gemma 4 uses the tiny Qwen3 config.
     pub(crate) fn local(model_type: &str) -> (LocalTokenizer, Folder) {
         let guard = folder("v2");
-        std::fs::write(guard.0.join("config.json"), CONFIG).unwrap();
+        let config = config_for(model_type);
+        std::fs::write(guard.0.join("config.json"), config).unwrap();
         let local = LocalTokenizer {
             key: "fixture".into(),
             pin: ModelPin {
@@ -1252,7 +1301,7 @@ pub(crate) mod test_support {
                 shard_payload: None,
                 adapter: None,
                 files: BTreeMap::from([
-                    ("config.json".into(), pin(CONFIG.as_bytes(), "metadata")),
+                    ("config.json".into(), pin(config.as_bytes(), "metadata")),
                     (
                         "tokenizer.json".into(),
                         FilePin {
@@ -1272,7 +1321,7 @@ pub(crate) mod test_support {
                 ]),
             },
             folder: guard.0.clone(),
-            tokenizer: tokenizer(),
+            tokenizer: tokenizer_for(model_type),
             template_sha256: "3".repeat(64),
             trained: None,
             release: None,
@@ -1377,7 +1426,7 @@ mod tests {
             // The prefix text segment is a prompt prefix whose own encoding is the
             // exact segmented prefix token IDs.
             let line = a.messages[1].content.split_once('\n').unwrap().0;
-            let head = format!("{}{line}\n", chat_head(SYSTEM));
+            let head = format!("{}{line}\n", chat_head("qwen3", SYSTEM));
             assert!(a.prompt.starts_with(&head) && b.prompt.starts_with(&head));
             assert_eq!(
                 a.prefix_sha256.as_deref(),
@@ -1408,7 +1457,7 @@ mod tests {
             .err()
             .unwrap()
             .0
-            .contains("Qwen3 or Llama"));
+            .contains("Qwen3, Llama, or Gemma4"));
     }
 
     fn marker_local(format: InputFormat) -> (LocalTokenizer, test_support::Folder) {

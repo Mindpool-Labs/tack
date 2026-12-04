@@ -365,9 +365,17 @@ def prepare_examples(binary, directory, key, pin, cases, tokenizer, config, temp
     marker_choice = objective == MARKER_CHOICE_OBJECTIVE
     command_flags = ['--v2', '--marker-choice'] if marker_choice else []
     examples = []
-    end = tokenizer.token_to_id('<|im_end|>')
+    model_type = pin.get('model_type', 'qwen3')
+    markup = chat_markup(model_type)
+    end = tokenizer.token_to_id(markup['end'])
     special = {id for id, token in tokenizer.get_added_tokens_decoder().items() if token.special}
-    require(end in special and config['eos_token_id'] == end, 'invalid pinned end token')
+    eos = config['eos_token_id']
+    # A Gemma 4 root config lists every EOS id and keeps the text limits in text_config.
+    gemma = model_type == GEMMA4
+    require(end in special and type(end) is int and
+            (eos == end or (gemma and isinstance(eos, list) and end in eos)),
+            'invalid pinned end token')
+    limits = config['text_config'] if gemma else config
     for case in cases:
         require(case['split'] == 'train', 'non-training case reached preparation')
         source_kind = None
@@ -392,7 +400,7 @@ def prepare_examples(binary, directory, key, pin, cases, tokenizer, config, temp
             question = case['request']['questions'][question_id]
             if marker_choice:
                 examples.append(_marker_example(case, question_id, question, item, tokenizer,
-                                                config, special))
+                                                limits, special, markup))
                 require(len(examples) <= max_training_questions,
                         f'pilot training supports at most {max_training_questions} questions')
                 continue
@@ -402,7 +410,7 @@ def prepare_examples(binary, directory, key, pin, cases, tokenizer, config, temp
             require(hashlib.sha256(item['prompt'].encode()).hexdigest() == item['prompt_sha256'], 'prompt hash differs')
             require(1 <= len(prompt_ids) <= 2048, 'invalid prompt token budget')
             lengths = admission.answer_lengths(tokenizer, question, end, special)
-            require(len(prompt_ids) + max(lengths) <= config['max_position_embeddings'], 'answer exceeds model context')
+            require(len(prompt_ids) + max(lengths) <= limits['max_position_embeddings'], 'answer exceeds model context')
             answers = []
             for label in admission.answer_ids(question):
                 weight = case['targets'][question_id][label]
@@ -445,8 +453,36 @@ def _marked_question(question, markers):
                        for marker, detail in zip(markers, details)]}
 
 
-def _marker_example(case, question_id, question, item, tokenizer, config, special):
+GEMMA4 = 'gemma4'
+
+
+def chat_markup(model_type):
+    """The pinned chat template pieces that crates/tack-runtime/src/lib.rs renders.
+
+    head(system, line) is the static v2 prefix; tails(state_line) lists the accepted
+    endings after it. Gemma 4 closes an empty thought channel when thinking is off.
+    """
+    if model_type == GEMMA4:
+        return {
+            'end': '<turn|>',
+            'head': lambda system, line: (f'<bos><|turn>system\n{system}<turn|>\n'
+                                          f'<|turn>user\n{line}\n'),
+            'tails': lambda state_line: (
+                f'{state_line}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>',),
+        }
+    return {
+        'end': '<|im_end|>',
+        'head': lambda system, line: (f'<|im_start|>system\n{system}<|im_end|>\n'
+                                      f'<|im_start|>user\n{line}\n'),
+        'tails': lambda state_line: (
+            f'{state_line}<|im_end|>\n<|im_start|>assistant\n',
+            f'{state_line}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'),
+    }
+
+
+def _marker_example(case, question_id, question, item, tokenizer, config, special, markup=None):
     """Check one v2 marker prompt against the Python tokenizer and build its training example."""
+    markup = markup or chat_markup('qwen3')
     labels = admission.answer_ids(question)
     markers = item.get('markers')
     require(isinstance(markers, list) and
@@ -471,11 +507,10 @@ def _marker_example(case, question_id, question, item, tokenizer, config, specia
             json.loads(state_line, object_pairs_hook=model_assets.unique_object) ==
             {'state': case['request']['state']}, 'prepared question content differs')
     prompt = item['prompt']
-    head = f'<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{line}\n'
+    head = markup['head'](system, line)
     require(prompt.startswith(head), 'v2 prompt prefix differs from its layout')
     tail = prompt[len(head):]
-    base_tail = f'{state_line}<|im_end|>\n<|im_start|>assistant\n'
-    require(tail in (base_tail, base_tail + '<think>\n\n</think>\n\n'),
+    require(tail in markup['tails'](state_line),
             'v2 prompt tail differs from its verified state and chat template')
     head_ids = tokenizer.encode(head, add_special_tokens=False).ids
     tail_ids = tokenizer.encode(tail, add_special_tokens=False).ids

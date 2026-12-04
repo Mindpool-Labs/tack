@@ -58,7 +58,7 @@ def labels_of(question):
             for level in question['levels']]
 
 
-def native_prepare(request, tokenizer, change=None):
+def native_prepare(request, tokenizer, change=None, gemma4=False):
     """A stand-in for `tack prepare --v2 --marker-choice` over the stub tokenizer."""
     questions = []
     for question_id, question in sorted(request['questions'].items()):
@@ -71,9 +71,14 @@ def native_prepare(request, tokenizer, change=None):
                        for marker, (_, detail) in zip(markers, labels)]}},
             separators=(',', ':'))
         content = line + '\n' + json.dumps({'state': request['state']}, separators=(',', ':'))
-        head = f'<|im_start|>system\n{SYSTEM}<|im_end|>\n<|im_start|>user\n{line}\n'
-        prompt = (f'<|im_start|>system\n{SYSTEM}<|im_end|>\n<|im_start|>user\n{content}'
-                  '<|im_end|>\n<|im_start|>assistant\n')
+        if gemma4:
+            head = f'<bos><|turn>system\n{SYSTEM}<turn|>\n<|turn>user\n{line}\n'
+            prompt = (f'<bos><|turn>system\n{SYSTEM}<turn|>\n<|turn>user\n{content}'
+                      '<turn|>\n<|turn>model\n<|channel>thought\n<channel|>')
+        else:
+            head = f'<|im_start|>system\n{SYSTEM}<|im_end|>\n<|im_start|>user\n{line}\n'
+            prompt = (f'<|im_start|>system\n{SYSTEM}<|im_end|>\n<|im_start|>user\n{content}'
+                      '<|im_end|>\n<|im_start|>assistant\n')
         head_ids = tokenizer.encode(head).ids
         token_ids = head_ids + tokenizer.encode(prompt[len(head):]).ids
         questions.append({
@@ -133,6 +138,58 @@ class MarkerPreparationTests(unittest.TestCase):
                 root / 'binary', root, 'fixture', self.pin, cases, tokenizer,
                 config or self.config, root, objective=objective)
         return examples, commands
+
+    def test_gemma4_marker_preparation_binds_the_turn_markup_eos_list_and_text_limits(self):
+        pin = dict(self.pin, model_type='gemma4')
+        config = {'eos_token_id': [1, END], 'text_config': {'max_position_embeddings': 4096}}
+        requested = []
+
+        def prepare(pin, config, gemma4=True):
+            tokenizer = RecordingTokenizer()
+
+            def run(command, **_kwargs):
+                request = json.loads(Path(command[4]).read_text())
+                return subprocess.CompletedProcess(
+                    command, 0, json.dumps(native_prepare(request, tokenizer, gemma4=gemma4)), '')
+
+            with tempfile.TemporaryDirectory() as temporary, \
+                    patch.object(train_local.subprocess, 'run', side_effect=run):
+                root = Path(temporary)
+                examples = train_local.prepare_examples(
+                    root / 'binary', root, 'fixture', pin, [choice_case()], tokenizer,
+                    config, root, objective=MARKER)
+            requested.append(tokenizer.requested)
+            return examples
+
+        class RecordingTokenizer(SegmentTokenizer):
+            def __init__(self):
+                self.requested = []
+
+            def token_to_id(self, token):
+                self.requested.append(token)
+                return END
+
+        [example] = prepare(pin, config)
+        self.assertEqual(requested[-1], ['<turn|>'])
+        tokenizer = SegmentTokenizer()
+        prepared = native_prepare(choice_case()['request'], tokenizer, gemma4=True)['questions'][0]
+        self.assertEqual(example['prompt_ids'], prepared['token_ids'])
+        train_local.validate_marker_examples([example])
+        prepare(dict(self.pin), self.config, gemma4=False)
+        self.assertEqual(requested[-1], ['<|im_end|>'])
+        for case_pin, case_config, gemma4, message in [
+                (pin, config, False, 'prefix differs'),
+                (dict(self.pin), self.config, True, 'prefix differs'),
+                (pin, dict(config, eos_token_id=[1, 106]), True, 'invalid pinned end token'),
+                (pin, dict(config, eos_token_id=END + 1), True, 'invalid pinned end token'),
+                (dict(self.pin), dict(self.config, eos_token_id=[END]), False, 'invalid pinned end token'),
+                (pin, dict(config, text_config={'max_position_embeddings': 8}), True,
+                 'exceeds model context')]:
+            with self.subTest(message=message, gemma4=gemma4), \
+                    self.assertRaisesRegex(ValueError, message):
+                prepare(case_pin, case_config, gemma4)
+        self.assertEqual(train_local.chat_markup('gemma4')['end'], '<turn|>')
+        self.assertEqual(train_local.chat_markup('llama')['end'], '<|im_end|>')
 
     def test_objective_choice_and_input_format_binding(self):
         self.assertEqual(MARKER, 'marker-choice-distribution-nll-v1')

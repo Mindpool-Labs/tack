@@ -62,12 +62,39 @@ impl AdapterConfig {
 #[derive(Deserialize)]
 struct ModelShape {
     model_type: String,
+    #[serde(default)]
     num_hidden_layers: usize,
+    #[serde(default)]
     hidden_size: usize,
+    #[serde(default)]
     num_attention_heads: usize,
+    #[serde(default)]
     num_key_value_heads: usize,
     #[serde(default)]
     head_dim: Option<usize>,
+}
+
+/// Gemma 4 targets every q_proj and the v_proj of each layer that owns its values. A
+/// global layer projects to the wider global head.
+fn gemma4_shapes(
+    config: &[u8],
+    adapter: &AdapterConfig,
+) -> Result<BTreeMap<String, [usize; 2]>, ValidationError> {
+    let shape = crate::quantized_gemma4::Gemma4Shape::from_config(config)?;
+    let mut shapes = BTreeMap::new();
+    let mut total = 0u64;
+    for (prefix, output) in shape.adapter_targets() {
+        if adapter.rank > shape.hidden.min(output) {
+            return Err(error("adapter rank exceeds base dimensions"));
+        }
+        shapes.insert(format!("{prefix}.lora_A"), [adapter.rank, shape.hidden]);
+        shapes.insert(format!("{prefix}.lora_B"), [output, adapter.rank]);
+        total += (adapter.rank * (shape.hidden + output) * 4) as u64;
+    }
+    if total > MAX_ADAPTER_BYTES {
+        return Err(error("adapter tensor payload exceeds 128 MB"));
+    }
+    Ok(shapes)
 }
 
 impl ModelShape {
@@ -94,6 +121,9 @@ pub(crate) fn expected_shapes(
     let text = std::str::from_utf8(config).map_err(|_| error("invalid adapter base config"))?;
     let model: ModelShape =
         tack_core::parse_json(text).map_err(|_| error("invalid adapter base config"))?;
+    if model.model_type == crate::quantized_gemma4::MODEL_TYPE {
+        return gemma4_shapes(config, adapter);
+    }
     let head_dim = model.head_dim().unwrap_or(0);
     if !(1..=128).contains(&model.num_hidden_layers)
         || !(1..=16_384).contains(&model.hidden_size)
@@ -291,6 +321,59 @@ pub(crate) mod tests {
         assert!(shapes(qwen).is_ok());
         assert!(shapes(&qwen.replace(r#","head_dim":2"#, "")).is_err());
     }
+    #[test]
+    fn gemma4_targets_follow_layer_heads_and_skip_shared_values() {
+        let config = crate::test_support::GEMMA4_CONFIG;
+        let shapes = expected_shapes(config.as_bytes(), &config_with_rank(2)).unwrap();
+        // Golden vector shared with tools/tests/test_merge_adapter.py.
+        let names: Vec<_> = shapes
+            .iter()
+            .map(|(name, shape)| format!("{name}={}x{}", shape[0], shape[1]))
+            .collect();
+        let prefix = "model.language_model.layers";
+        let mut expected = Vec::new();
+        for (layer, q, v) in [
+            (0, 64, Some(32)),
+            (1, 64, Some(32)),
+            (2, 128, Some(64)),
+            (3, 64, None),
+            (4, 128, None),
+        ] {
+            expected.push(format!("{prefix}.{layer}.self_attn.q_proj.lora_A=2x64"));
+            expected.push(format!("{prefix}.{layer}.self_attn.q_proj.lora_B={q}x2"));
+            if let Some(v) = v {
+                expected.push(format!("{prefix}.{layer}.self_attn.v_proj.lora_A=2x64"));
+                expected.push(format!("{prefix}.{layer}.self_attn.v_proj.lora_B={v}x2"));
+            }
+        }
+        expected.sort();
+        assert_eq!(names, expected);
+        // An invalid Gemma 4 text config fails before any shape exists.
+        for (from, to) in [
+            (r#""num_kv_shared_layers":2"#, r#""num_kv_shared_layers":4"#),
+            (
+                r#""model_type":"gemma4_text""#,
+                r#""model_type":"gemma3_text""#,
+            ),
+            (r#""global_head_dim":32"#, r#""global_head_dim":31"#),
+        ] {
+            let changed = config.replace(from, to);
+            assert_ne!(changed, config);
+            assert!(expected_shapes(changed.as_bytes(), &config_with_rank(2)).is_err());
+        }
+        // Rank cannot exceed the smallest target, the 32-row sliding v_proj.
+        assert!(expected_shapes(config.as_bytes(), &config_with_rank(32)).is_ok());
+        let narrow = config.replace(r#""head_dim":16"#, r#""head_dim":8"#);
+        assert!(expected_shapes(narrow.as_bytes(), &config_with_rank(32))
+            .unwrap_err()
+            .0
+            .contains("rank exceeds"));
+    }
+
+    fn config_with_rank(rank: usize) -> AdapterConfig {
+        AdapterConfig { rank, ..config() }
+    }
+
     #[test]
     fn adapter_bytes_reject_wrong_names_shapes_offsets_types_and_nonfinite_values() {
         let good = fixture();

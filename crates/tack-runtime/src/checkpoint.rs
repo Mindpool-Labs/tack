@@ -1,3 +1,4 @@
+use super::quantized_gemma4::{model::Gemma4Model, Gemma4Shape};
 use super::{
     answer_text, checked_file, error, normalize_scores, prefix_token_ids_sha256,
     token_log_probabilities, token_log_probability, validate_sequence_budget, DeviceSelection,
@@ -700,6 +701,8 @@ enum Model {
         Box<llama::Cache>,
         Device,
     ),
+    /// F32 or quantized Gemma 4 weights with the same decoder and cache.
+    Gemma4(Box<Gemma4Model>, Device, KvLayout),
 }
 impl Model {
     fn from_quantized(
@@ -711,6 +714,7 @@ impl Model {
         match weights {
             Weights::Qwen3(model) => Self::Quantized(model, device, layout),
             Weights::Llama(model) => Self::QuantizedLlama(model.clone(), model, device, layout),
+            Weights::Gemma4(model) => Self::Gemma4(model, device, layout),
         }
     }
     fn reset(&mut self) {
@@ -719,6 +723,7 @@ impl Model {
             Self::Quantized(model, _, _) => model.clear_kv_cache(),
             Self::QuantizedLlama(model, empty, _, _) => *model = empty.clone(),
             Self::Llama(_, cache, empty, _) => *cache = empty.clone(),
+            Self::Gemma4(model, _, _) => model.reset(),
         }
     }
     /// Only models whose attention masks honor an offset can prefill in two segments.
@@ -726,7 +731,8 @@ impl Model {
         match self {
             Self::Qwen(_, _, layout)
             | Self::Quantized(_, _, layout)
-            | Self::QuantizedLlama(_, _, _, layout) => Some(*layout),
+            | Self::QuantizedLlama(_, _, _, layout)
+            | Self::Gemma4(_, _, layout) => Some(*layout),
             Self::Llama(..) => None,
         }
     }
@@ -737,7 +743,8 @@ impl Model {
             Self::Qwen(_, device, _)
             | Self::Quantized(_, device, _)
             | Self::QuantizedLlama(_, _, device, _)
-            | Self::Llama(_, _, _, device) => device.clone(),
+            | Self::Llama(_, _, _, device)
+            | Self::Gemma4(_, device, _) => device.clone(),
         };
         let input = Tensor::from_slice(ids, (1, ids.len()), &device)
             .map_err(|_| error("cannot create model input"))?;
@@ -746,6 +753,7 @@ impl Model {
             Self::Quantized(model, _, _) => model.forward(&input, offset),
             Self::QuantizedLlama(model, _, _, _) => model.forward(&input, offset),
             Self::Llama(model, cache, _, _) => model.forward(&input, offset, cache),
+            Self::Gemma4(model, _, _) => model.forward(&input, offset),
         }
         .map_err(|_| error("model forward failed"))?;
         logits
@@ -873,6 +881,12 @@ impl LocalTokenizer {
                     device,
                 ))
             }
+            crate::quantized_gemma4::MODEL_TYPE => {
+                let shape = Gemma4Shape::from_config(&config)?;
+                let model = Gemma4Model::from_varbuilder(&shape, builder, &device)?;
+                let layout = model.kv_layout();
+                Ok(Model::Gemma4(Box::new(model), device, layout))
+            }
             _ => Err(error("unsupported checkpoint model")),
         }
     }
@@ -914,15 +928,28 @@ impl LocalTokenizer {
         let config = checked_file(&self.folder, "config.json", &self.pin.files["config.json"])?;
         let config: serde_json::Value =
             serde_json::from_slice(&config).map_err(|_| error("invalid model configuration"))?;
-        let context = config["max_position_embeddings"]
+        // A Gemma 4 root config keeps the text limits in text_config and lists every EOS.
+        let gemma4 = self.pin.model_type == crate::quantized_gemma4::MODEL_TYPE;
+        let limits = if gemma4 {
+            &config["text_config"]
+        } else {
+            &config
+        };
+        let context = limits["max_position_embeddings"]
             .as_u64()
             .and_then(|x| usize::try_from(x).ok())
             .ok_or_else(|| error("invalid model context limit"))?;
         let end = self
             .tokenizer
-            .token_to_id("<|im_end|>")
+            .token_to_id(crate::end_turn_token(&self.pin.model_type))
             .ok_or_else(|| error("missing end-turn token"))?;
-        if config["eos_token_id"].as_u64() != Some(end as u64) {
+        let eos = &config["eos_token_id"];
+        let eos_matches = eos.as_u64() == Some(end as u64)
+            || (gemma4
+                && eos
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id.as_u64() == Some(end as u64))));
+        if !eos_matches {
             return Err(error("end-turn token differs from pinned model EOS"));
         }
         let special: BTreeSet<_> = self
@@ -1670,6 +1697,8 @@ impl LocalTokenizer {
     }
 }
 
+#[cfg(test)]
+mod gemma4_tests;
 #[cfg(test)]
 mod llama_tests;
 #[cfg(test)]

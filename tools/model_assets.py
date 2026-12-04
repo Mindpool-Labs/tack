@@ -14,7 +14,7 @@ import urllib.request
 
 MANIFEST = Path(__file__).with_name("models.json")
 # config.json model_type values of the supported decoder families.
-MODEL_TYPES = ("qwen3", "llama")
+MODEL_TYPES = ("qwen3", "llama", "gemma4")
 METADATA_LIMIT = 16_000_000
 INDEX_LIMIT = 1_048_576
 SHARD_LIMIT = 4_000_000_000

@@ -454,7 +454,10 @@ fn llama_gguf_tensors_and_config_fail_closed() {
 
     // config.json values that the header contradicts or the loader cannot honor.
     for (changes, message) in [
-        (serde_json::json!({"model_type": "gpt2"}), "Qwen3 or Llama"),
+        (
+            serde_json::json!({"model_type": "gpt2"}),
+            "Qwen3, Llama, or Gemma4",
+        ),
         (serde_json::json!({"model_type": "qwen3"}), "head_dim"),
         (
             serde_json::json!({"num_hidden_layers": 3}),
@@ -700,5 +703,9 @@ fn llama_release_directory_loads_verifies_and_serves_a_session() {
         .contains("pinned base type"));
     let mut unknown = fixture.base.clone();
     unknown.model_type = "gpt2".into();
-    assert!(load(&unknown).err().unwrap().0.contains("Qwen3 or Llama"));
+    assert!(load(&unknown)
+        .err()
+        .unwrap()
+        .0
+        .contains("Qwen3, Llama, or Gemma4"));
 }

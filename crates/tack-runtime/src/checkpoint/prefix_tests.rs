@@ -558,7 +558,9 @@ pub(super) fn release() -> Release {
 
 pub(super) fn release_with(model_type: &str, config: &str, gguf: Vec<u8>) -> Release {
     let folder = test_support::folder("release");
-    let tokenizer = test_support::tokenizer().to_string(false).unwrap();
+    let tokenizer = test_support::tokenizer_for(model_type)
+        .to_string(false)
+        .unwrap();
     let mut files = BTreeMap::new();
     for (name, bytes) in [
         ("config.json", config.as_bytes()),

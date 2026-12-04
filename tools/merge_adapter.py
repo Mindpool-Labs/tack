@@ -1,6 +1,8 @@
 """Fold a verified tack-qwen3-lora-v1 adapter into an F32 checkpoint offline.
 
-The base is a pinned Qwen3 or Llama-family checkpoint. Both use the same adapter format.
+The base is a pinned Qwen3, Llama-family, or Gemma 4 checkpoint. All use the same adapter
+format. A Gemma 4 adapter targets the text decoder only, and has no v_proj in a layer
+that reads the keys and values of an earlier layer.
 
 W_merged = W_base + (alpha / rank) * B @ A for every q_proj and v_proj weight.
 The tool reads only pinned local files, rejects every nonfinite tensor value, and
@@ -26,6 +28,7 @@ import stat
 import struct
 import sys
 
+import gemma4_layout
 import model_assets
 
 
@@ -318,7 +321,9 @@ def expected_adapter_shapes(config_bytes, adapter):
     config = json.loads(config_bytes.decode('utf-8'), object_pairs_hook=unique_object)
     require(isinstance(config, dict) and isinstance(config.get('model_type'), str)
             and config['model_type'] in model_assets.MODEL_TYPES,
-            'adapters require a Qwen3 or Llama base config')
+            'adapters require a Qwen3, Llama, or Gemma4 base config')
+    if config['model_type'] == gemma4_layout.MODEL_TYPE:
+        return gemma4_adapter_shapes(config, adapter)
     fields = {}
     for field, maximum in (('num_hidden_layers', 128), ('hidden_size', 16_384),
                            ('num_attention_heads', 256), ('num_key_value_heads', 256),
@@ -344,6 +349,17 @@ def expected_adapter_shapes(config_bytes, adapter):
             shapes[prefix] = ([output, fields['hidden_size']],
                               [adapter['rank'], fields['hidden_size']],
                               [output, adapter['rank']])
+    return shapes
+
+
+def gemma4_adapter_shapes(config, adapter):
+    """Gemma 4 targets: q_proj in every layer and v_proj in each layer that owns its
+    values. The head size differs between sliding and global layers."""
+    shape = gemma4_layout.text_shape(config)
+    hidden, shapes = shape['hidden'], {}
+    for prefix, output in gemma4_layout.adapter_targets(shape).items():
+        require(adapter['rank'] <= min(hidden, output), 'adapter rank exceeds base dimensions')
+        shapes[prefix] = ([output, hidden], [adapter['rank'], hidden], [output, adapter['rank']])
     return shapes
 
 
@@ -375,7 +391,7 @@ def load_export(export, manifest_path=model_assets.MANIFEST, backend=None):
     require(record.get('base_model') in manifest['models'], 'unknown training base model')
     pin = manifest['models'][record['base_model']]
     require(pin['model_type'] in model_assets.MODEL_TYPES,
-            'adapters require a pinned Qwen3 or Llama base')
+            'adapters require a pinned Qwen3, Llama, or Gemma4 base')
     base_weights_sha256 = model_assets.weights_sha256(pin)
     require(record.get('base_revision') == pin['revision']
             and record.get('base_weights_sha256') == base_weights_sha256,

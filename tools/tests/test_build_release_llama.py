@@ -98,8 +98,8 @@ class LlamaLayoutTests(unittest.TestCase):
                 ({'tie_word_embeddings': None}, 'Llama configuration tie_word_embeddings'),
                 ({'num_hidden_layers': 0}, 'Llama configuration num_hidden_layers'),
                 ({'rope_theta': 0}, 'Llama configuration rope_theta'),
-                ({'model_type': 'gpt2'}, 'Qwen3 or Llama'),
-                ({'model_type': ['llama']}, 'Qwen3 or Llama')]:
+                ({'model_type': 'gpt2'}, 'Qwen3, Llama, or Gemma4'),
+                ({'model_type': ['llama']}, 'Qwen3, Llama, or Gemma4')]:
             with self.subTest(changes), self.assertRaisesRegex(ValueError, message):
                 shape(**changes)
         with self.assertRaisesRegex(ValueError, 'invalid release config.json'):

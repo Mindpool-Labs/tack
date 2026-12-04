@@ -279,8 +279,8 @@ class MergeAdapterTests(unittest.TestCase):
         for fields, message in [({'head_dim': 4}, 'head_dim'),
                                 ({'hidden_size': 5}, 'head_dim'),
                                 ({'num_attention_heads': 0}, 'num_attention_heads'),
-                                ({'model_type': 'gpt2'}, 'Qwen3 or Llama'),
-                                ({'model_type': None}, 'Qwen3 or Llama')]:
+                                ({'model_type': 'gpt2'}, 'Qwen3, Llama, or Gemma4'),
+                                ({'model_type': None}, 'Qwen3, Llama, or Gemma4')]:
             with self.subTest(fields), self.assertRaisesRegex(ValueError, message):
                 shapes(**fields)
         with self.assertRaisesRegex(ValueError, 'head_dim'):
@@ -290,7 +290,7 @@ class MergeAdapterTests(unittest.TestCase):
             fixture.model['model_type'] = 'gpt2'
             with mock.patch.object(merge.model_assets, 'load_manifest',
                                    return_value={'models': {'fixture': fixture.model}}):
-                with self.assertRaisesRegex(ValueError, 'pinned Qwen3 or Llama base'):
+                with self.assertRaisesRegex(ValueError, 'pinned Qwen3, Llama, or Gemma4 base'):
                     fixture.run()
 
     def test_safetensors_parser_rejects_duplicates_gaps_and_trailing_bytes(self):

@@ -16,6 +16,11 @@ fn chat_wrappers_have_one_assistant_prefix_and_qwen_thinking_is_disabled() {
         render_chat("qwen3", "system", "user").unwrap(),
         format!("{plain}<think>\n\n</think>\n\n")
     );
+    // Gemma 4 opens with BOS, uses turn markup, and closes an empty thought channel.
+    assert_eq!(
+        render_chat("gemma4", "system", "user").unwrap(),
+        "<bos><|turn>system\nsystem<turn|>\n<|turn>user\nuser<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+    );
     assert!(render_chat("other", "system", "user").is_err());
 }
 

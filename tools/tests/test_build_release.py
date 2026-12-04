@@ -91,9 +91,12 @@ source, target, kind = args
 with open(source, 'rb') as stream:
     header = br.read_gguf_header(stream.read)
 matrix = {'Q8_0': br.GGML_Q8_0, 'Q4_K_M': br.GGML_Q4_K}[kind]
-# As llama-quantize: a Llama row that is not whole K blocks takes the fallback type.
-short_rows = (kind == 'Q4_K_M' and mode != 'no-fallback'
-              and header['metadata']['general.architecture'][1] == 'llama')
+# As llama-quantize: a Llama or Gemma4 row that is not whole K blocks takes the fallback
+# type, per_layer_model_proj is never quantized, and --token-embedding-type sets both
+# embedding tables.
+architecture = header['metadata']['general.architecture'][1]
+short_rows = (kind == 'Q4_K_M' and mode != 'no-fallback' and architecture in ('llama', 'gemma4'))
+embeddings = {'token_embd.weight', 'per_layer_token_embd.weight'}
 file_type = 1 if mode == 'wrong-file-type' else {'Q8_0': 7, 'Q4_K_M': 15}[kind]
 metadata = [(key, kind_id, file_type if key == 'general.file_type' else value)
             for key, (kind_id, value) in header['metadata'].items()
@@ -105,8 +108,10 @@ for item in header['tensors']:
     kind_id = br.GGML_F32 if len(dims) == 1 else matrix
     if short_rows and len(dims) == 2 and dims[1] % 256:
         kind_id = br.GGML_Q5_0
-    if item['name'] == 'token_embd.weight' and embedding is not None:
+    if item['name'] in embeddings and embedding is not None:
         kind_id = {'Q6_K': br.GGML_Q6_K, 'Q8_0': br.GGML_Q8_0}[embedding]
+    if item['name'] == 'per_layer_model_proj.weight' and mode != 'quantize-ple-proj':
+        kind_id = br.GGML_F32
     if mode == 'f16-matrix' and len(dims) == 2:
         kind_id = br.GGML_F16
     tensors.append((item['name'], dims, kind_id))
@@ -437,7 +442,7 @@ class GGUFFormatTests(unittest.TestCase):
                                  ({'head_dim': 0}, 'head_dim'),
                                  ({'tie_word_embeddings': None}, 'tie_word_embeddings'),
                                  ({'rms_norm_eps': -1.0}, 'rms_norm_eps'),
-                                 ({'model_type': 'gpt2'}, 'Qwen3 or Llama')]:
+                                 ({'model_type': 'gpt2'}, 'Qwen3, Llama, or Gemma4')]:
             with self.subTest(message), self.assertRaisesRegex(ValueError, message):
                 br.config_shape(json_bytes(dict(CONFIG, **changes)))
 

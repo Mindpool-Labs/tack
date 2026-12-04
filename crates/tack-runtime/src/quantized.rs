@@ -117,7 +117,7 @@ impl ReleaseManifestV1 {
         }
         if !crate::is_decoder_family(&base.model_type) {
             return Err(error(
-                "quantized releases require a pinned Qwen3 or Llama base",
+                "quantized releases require a pinned Qwen3, Llama, or Gemma4 base",
             ));
         }
         if self.base_revision != base.revision
@@ -404,7 +404,13 @@ pub(crate) mod backend {
     use super::{
         file_state, verify_open_file, ReleaseIdentity, HASH_CHUNK_BYTES, RELEASE_WEIGHTS_FILE,
     };
-    use crate::{checked_file, checkpoint::KvLayout, error, open_regular_file, LocalTokenizer};
+    use crate::{
+        checked_file,
+        checkpoint::KvLayout,
+        error, open_regular_file,
+        quantized_gemma4::{self as gemma4, model::Gemma4Model, Gemma4Shape},
+        LocalTokenizer,
+    };
     use candle_core::{
         quantized::{gguf_file, GgmlDType},
         Device,
@@ -427,6 +433,7 @@ pub(crate) mod backend {
     pub(crate) enum Family {
         Qwen3,
         Llama,
+        Gemma4,
     }
 
     impl Family {
@@ -434,6 +441,7 @@ pub(crate) mod backend {
             match model_type {
                 "qwen3" => Some(Self::Qwen3),
                 "llama" => Some(Self::Llama),
+                gemma4::MODEL_TYPE => Some(Self::Gemma4),
                 _ => None,
             }
         }
@@ -442,6 +450,7 @@ pub(crate) mod backend {
             match self {
                 Self::Qwen3 => "qwen3",
                 Self::Llama => "llama",
+                Self::Gemma4 => gemma4::MODEL_TYPE,
             }
         }
 
@@ -449,6 +458,7 @@ pub(crate) mod backend {
             match self {
                 Self::Qwen3 => "Qwen3",
                 Self::Llama => "Llama",
+                Self::Gemma4 => "Gemma4",
             }
         }
     }
@@ -456,6 +466,18 @@ pub(crate) mod backend {
     pub(crate) enum Weights {
         Qwen3(Box<quantized_qwen3::ModelWeights>),
         Llama(Box<quantized_llama::ModelWeights>),
+        Gemma4(Box<Gemma4Model>),
+    }
+
+    fn config_family(config: &[u8]) -> Result<Family, ValidationError> {
+        let value: serde_json::Value =
+            serde_json::from_slice(config).map_err(|_| error("invalid release config.json"))?;
+        value["model_type"]
+            .as_str()
+            .and_then(Family::parse)
+            .ok_or_else(|| {
+                error("quantized releases require a Qwen3, Llama, or Gemma4 configuration")
+            })
     }
 
     pub(crate) fn load(
@@ -468,7 +490,7 @@ pub(crate) mod backend {
             "config.json",
             &local.pin.files["config.json"],
         )?;
-        if config_shape(&config)?.family.architecture() != local.pin.model_type {
+        if config_family(&config)?.architecture() != local.pin.model_type {
             return Err(error(
                 "release config.json differs from the pinned base type",
             ));
@@ -533,6 +555,14 @@ pub(crate) mod backend {
         unchanged: &dyn Fn() -> Result<(), ValidationError>,
     ) -> Result<(Weights, KvLayout), ValidationError> {
         let content = gguf_file::Content::read(reader).map_err(|_| error("invalid GGUF header"))?;
+        if config_family(config)? == Family::Gemma4 {
+            let shape = Gemma4Shape::from_config(config)?;
+            let layout = gemma4::gguf::validate(&content, file_len, &shape, quantization_format)?;
+            unchanged()?;
+            let model = Gemma4Model::from_gguf(&shape, &content, reader, device)?;
+            unchanged()?;
+            return Ok((Weights::Gemma4(Box::new(model)), layout));
+        }
         let (family, layout) = validate(&content, file_len, config, quantization_format, device)?;
         unchanged()?;
         let model = match family {
@@ -540,6 +570,7 @@ pub(crate) mod backend {
                 .map(|model| Weights::Qwen3(Box::new(model))),
             Family::Llama => quantized_llama::ModelWeights::from_gguf(content, reader, device)
                 .map(|model| Weights::Llama(Box::new(model))),
+            Family::Gemma4 => unreachable!("Gemma4 releases return above"),
         }
         .map_err(|_| {
             error(format!(
@@ -569,10 +600,10 @@ pub(crate) mod backend {
     fn config_shape(config: &[u8]) -> Result<Shape, ValidationError> {
         let value: serde_json::Value =
             serde_json::from_slice(config).map_err(|_| error("invalid release config.json"))?;
-        let family = value["model_type"]
-            .as_str()
-            .and_then(Family::parse)
-            .ok_or_else(|| error("quantized releases require a Qwen3 or Llama configuration"))?;
+        let family = config_family(config)?;
+        if family == Family::Gemma4 {
+            return Err(error("Gemma4 releases use their own layout"));
+        }
         let label = family.label();
         let invalid = |name: &str| error(format!("invalid {label} configuration {name}"));
         let field = |name: &str| {
@@ -594,6 +625,7 @@ pub(crate) mod backend {
             field("num_key_value_heads")?,
         );
         let head_dim = match family {
+            Family::Gemma4 => unreachable!("config_shape rejects Gemma4 above"),
             Family::Qwen3 => field("head_dim")?,
             Family::Llama => {
                 // The Llama loader takes head_dim as hidden / heads, rotates it in pairs,
@@ -682,7 +714,9 @@ pub(crate) mod backend {
         Ok(tensors)
     }
 
-    fn expected_file_type(quantization_format: &str) -> Result<(u32, GgmlDType), ValidationError> {
+    pub(crate) fn expected_file_type(
+        quantization_format: &str,
+    ) -> Result<(u32, GgmlDType), ValidationError> {
         // llama.cpp LLAMA_FTYPE_MOSTLY_* values.
         match quantization_format {
             "gguf-q4_k_m-v1" => Ok((15, GgmlDType::Q4K)),
@@ -691,10 +725,10 @@ pub(crate) mod backend {
         }
     }
 
-    /// `columns` is the row length of the matrix. For a Llama Q4_K_M release, a row that
-    /// is not whole K-quant blocks must hold the llama-quantize fallback of its K type:
-    /// Q4_K -> Q5_0, Q5_K -> Q5_1, Q6_K -> Q8_0. Qwen3 rows never take a fallback.
-    fn allowed_matrix_dtype(
+    /// `columns` is the row length of the matrix. For a Llama or Gemma4 Q4_K_M release, a
+    /// row that is not whole K-quant blocks must hold the llama-quantize fallback of its K
+    /// type: Q4_K -> Q5_0, Q5_K -> Q5_1, Q6_K -> Q8_0. Qwen3 rows never take a fallback.
+    pub(crate) fn allowed_matrix_dtype(
         family: Family,
         quantization_format: &str,
         dtype: GgmlDType,
@@ -702,7 +736,7 @@ pub(crate) mod backend {
     ) -> bool {
         match quantization_format {
             "gguf-q4_k_m-v1" => {
-                if family == Family::Llama && !columns.is_multiple_of(K_QUANT_BLOCK) {
+                if family != Family::Qwen3 && !columns.is_multiple_of(K_QUANT_BLOCK) {
                     matches!(dtype, GgmlDType::Q5_0 | GgmlDType::Q5_1 | GgmlDType::Q8_0)
                 } else {
                     matches!(dtype, GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K)
@@ -715,7 +749,10 @@ pub(crate) mod backend {
 
     /// Every tensor's encoded bytes must lie inside the file, after the header, and apart
     /// from every other tensor.
-    fn validate_spans(content: &gguf_file::Content, file_len: u64) -> Result<(), ValidationError> {
+    pub(crate) fn validate_spans(
+        content: &gguf_file::Content,
+        file_len: u64,
+    ) -> Result<(), ValidationError> {
         let start = content.tensor_data_offset;
         let payload = file_len
             .checked_sub(start)
@@ -766,6 +803,10 @@ pub(crate) mod backend {
         quantization_format: &str,
         device: &Device,
     ) -> Result<KvLayout, ValidationError> {
+        if config_family(config)? == Family::Gemma4 {
+            let shape = Gemma4Shape::from_config(config)?;
+            return gemma4::gguf::validate(content, file_len, &shape, quantization_format);
+        }
         validate(content, file_len, config, quantization_format, device).map(|(_, layout)| layout)
     }
 
@@ -812,6 +853,7 @@ pub(crate) mod backend {
         // Keys the loader does not need. A present key must still agree with config.json.
         let mut optional = Vec::new();
         match family {
+            Family::Gemma4 => unreachable!("config_shape rejects Gemma4"),
             Family::Qwen3 => {
                 required.push(("attention.key_length", shape.head_dim));
                 optional.push(("attention.value_length", shape.head_dim));
@@ -896,6 +938,7 @@ pub(crate) mod backend {
         validate_spans(content, file_len)?;
         let per_value = KvLayout::per_token(shape.layers, shape.kv_heads, shape.head_dim);
         let layout = match family {
+            Family::Gemma4 => unreachable!("config_shape rejects Gemma4"),
             Family::Qwen3 => KvLayout {
                 bytes_per_token: per_value,
                 fixed_bytes: if device.is_cpu() {
@@ -1202,7 +1245,7 @@ mod tests {
             .validate(&other, "8".repeat(64))
             .unwrap_err()
             .0
-            .contains("Qwen3 or Llama"));
+            .contains("Qwen3, Llama, or Gemma4"));
         let text = serde_json::to_string(&release).unwrap();
         for changed in [
             text.replacen("\"format\":", "\"extra\":1,\"format\":", 1),

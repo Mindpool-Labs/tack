@@ -231,7 +231,7 @@ class LoRATests(unittest.TestCase):
 
         wrong = QwenFixture(torch)
         wrong.config.model_type = 'gpt2'
-        with self.assertRaisesRegex(ValueError, 'qwen3 or llama'):
+        with self.assertRaisesRegex(ValueError, 'qwen3, llama, or gemma4'):
             lora.attach_lora(wrong, rank=2, alpha=4, seed=1)
 
         model = QwenFixture(torch)
@@ -246,6 +246,81 @@ class LoRATests(unittest.TestCase):
             lora.attach_lora(model, rank=2, alpha=4, seed=2)
         self.assertEqual(dict(model.named_modules()), after)
         self.assertEqual(len(adapters), 4)
+
+    def test_gemma4_wraps_text_queries_and_owned_values_only(self):
+        torch = self.torch
+        import lora
+
+        model = Gemma4Fixture(torch)
+        tower = dict(model.model.vision_tower.named_parameters())
+        adapters = lora.attach_lora(model, rank=2, alpha=4, seed=1)
+        prefix = 'model.language_model.layers'
+        # Layers 3 and 4 read the caches of layers 1 and 2, so they get no v_proj adapter.
+        self.assertEqual(sorted(adapters), sorted(
+            [f'{prefix}.{layer}.self_attn.q_proj' for layer in range(5)]
+            + [f'{prefix}.{layer}.self_attn.v_proj' for layer in range(3)]))
+        for layer, (q_rows, v_rows) in enumerate([(8, 4), (8, 4), (16, 8), (8, None), (16, None)]):
+            self.assertEqual(adapters[f'{prefix}.{layer}.self_attn.q_proj'].lora_B.shape, (q_rows, 2))
+            if v_rows is None:
+                self.assertIsInstance(model.model.language_model.layers[layer].self_attn.v_proj,
+                                      torch.nn.Linear)
+            else:
+                self.assertEqual(adapters[f'{prefix}.{layer}.self_attn.v_proj'].lora_B.shape,
+                                 (v_rows, 2))
+        self.assertTrue(all(not parameter.requires_grad for parameter in tower.values()))
+        state = lora.adapter_state_dict(model)
+        self.assertEqual(len(state), 16)
+        self.assertEqual(state[f'{prefix}.2.self_attn.v_proj.lora_A'].shape, (2, 8))
+
+        # llama.cpp and Hugging Face disagree on the shared sources of this layer order.
+        wrong = Gemma4Fixture(torch)
+        wrong.config.text_config.layer_types = [
+            'sliding_attention', 'full_attention', 'sliding_attention', 'sliding_attention',
+            'full_attention']
+        with self.assertRaisesRegex(ValueError, 'layer_types'):
+            lora.attach_lora(wrong, rank=2, alpha=4, seed=1)
+        flat = Gemma4Fixture(torch)
+        flat.model.layers = flat.model.language_model.layers
+        del flat.model.language_model
+        with self.assertRaisesRegex(ValueError, 'language_model.layers'):
+            lora.attach_lora(flat, rank=2, alpha=4, seed=1)
+
+
+class Gemma4Fixture:
+    """A Gemma 4 conditional-generation module tree: five text layers, the last two
+    shared, sliding head size 4, global head size 8, and a vision tower."""
+
+    def __new__(cls, torch):
+        sliding = [True, True, False, True, False]
+
+        class Attention(torch.nn.Module):
+            def __init__(self, head_dim):
+                super().__init__()
+                self.q_proj = torch.nn.Linear(8, 2 * head_dim, bias=False)
+                self.k_proj = torch.nn.Linear(8, head_dim, bias=False)
+                self.v_proj = torch.nn.Linear(8, head_dim, bias=False)
+
+        class Layer(torch.nn.Module):
+            def __init__(self, head_dim):
+                super().__init__()
+                self.self_attn = Attention(head_dim)
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                text = SimpleNamespace(
+                    model_type='gemma4_text', num_hidden_layers=5, hidden_size=8,
+                    num_attention_heads=2, num_key_value_heads=1, head_dim=4,
+                    global_head_dim=8, num_kv_shared_layers=2,
+                    layer_types=['sliding_attention' if s else 'full_attention' for s in sliding])
+                self.config = SimpleNamespace(model_type='gemma4', text_config=text)
+                self.model = torch.nn.Module()
+                self.model.language_model = torch.nn.Module()
+                self.model.language_model.layers = torch.nn.ModuleList(
+                    [Layer(4 if s else 8) for s in sliding])
+                self.model.vision_tower = torch.nn.Linear(8, 8, bias=False)
+
+        return Model()
 
 
 class QwenFixture:

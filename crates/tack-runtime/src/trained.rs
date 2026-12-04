@@ -176,7 +176,7 @@ fn validate_record(record: &TrainingRecord, base: &ModelPin) -> Result<(), Valid
             )?;
             require(
                 crate::is_decoder_family(&base.model_type),
-                "adapters require a pinned Qwen3 or Llama base",
+                "adapters require a pinned Qwen3, Llama, or Gemma4 base",
             )?;
             true
         }
