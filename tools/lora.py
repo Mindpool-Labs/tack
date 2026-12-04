@@ -55,26 +55,47 @@ def _gemma4_plan(config, model):
     Gemma 4 conditional-generation model; the vision and audio towers are never wrapped.
     """
     text = getattr(config, 'text_config', None)
+    if text is None:
+        text_values = {}
+    elif hasattr(text, 'to_dict'):
+        text_values = text.to_dict()
+    else:
+        text_values = vars(text)
     shape = {}
     for key, name, maximum in (
             ('layers', 'num_hidden_layers', 128), ('hidden', 'hidden_size', 16_384),
             ('heads', 'num_attention_heads', 256), ('kv_heads', 'num_key_value_heads', 256),
-            ('head_dim', 'head_dim', 512), ('global_head_dim', 'global_head_dim', 512)):
-        value = getattr(text, name, None)
+            ('head_dim', 'head_dim', 512)):
+        value = text_values.get(name)
         if type(value) is not int or not 1 <= value <= maximum:
             raise ValueError(f'invalid Gemma4 config {name}')
         shape[key] = value
     if shape['kv_heads'] > shape['heads'] or shape['heads'] % shape['kv_heads']:
         raise ValueError('invalid Gemma4 query/key-value head counts')
-    shared = getattr(text, 'num_kv_shared_layers', None)
+    shared = text_values.get('num_kv_shared_layers')
     if type(shared) is not int or not 0 <= shared <= shape['layers'] - 2:
         raise ValueError('invalid Gemma4 config num_kv_shared_layers')
     shape['kv_shared'] = shared
-    types = getattr(text, 'layer_types', None)
+    types = text_values.get('layer_types')
     if not isinstance(types, (list, tuple)) or len(types) != shape['layers'] or \
             any(kind not in (gemma4_layout.SLIDING, gemma4_layout.FULL) for kind in types):
         raise ValueError('invalid Gemma4 config layer_types')
     shape['sliding'] = [kind == gemma4_layout.SLIDING for kind in types]
+    global_head_dim = text_values.get('global_head_dim')
+    if global_head_dim is None:
+        # transformers >=5.19 folds global_head_dim into text_config.per_layer_config[i].head_dim.
+        per_layer = getattr(text, 'per_layer_config', None)
+        if per_layer is not None and len(per_layer) == shape['layers']:
+            full_dims = {
+                getattr(per_layer[i], 'head_dim', None)
+                for i, is_sliding in enumerate(shape['sliding'])
+                if not is_sliding
+            }
+            if len(full_dims) == 1:
+                global_head_dim = next(iter(full_dims))
+    if type(global_head_dim) is not int or not 1 <= global_head_dim <= 512:
+        raise ValueError('invalid Gemma4 config global_head_dim')
+    shape['global_head_dim'] = global_head_dim
     first = shape['layers'] - shared
     if shared and (shape['sliding'][first - 1] or not shape['sliding'][first - 2]):
         raise ValueError('invalid Gemma4 config layer_types')
