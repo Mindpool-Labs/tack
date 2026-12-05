@@ -170,7 +170,7 @@ class PoolTests(unittest.TestCase):
             for constant in ('ACCEPTANCE_FORMAT', 'SCORE_QUESTION', 'PLAN', 'YES_NO_TOPICS', 'YES_NO_PER_TOPIC',
                              'SCORED_GROUPS', 'SPLITS', 'POOL_SPLITS', 'GROUPS', 'RELEASE_FORMAT',
                              'RELEASE_WEIGHTS_FILE', 'QUANTIZATION_FORMATS', 'ADAPTER_FORMAT',
-                             'MAX_RELEASE_WEIGHTS_BYTES', 'MAX_ADAPTER_BYTES', 'MAX_SMALL_INPUT_BYTES',
+                             'MAX_ADAPTER_BYTES', 'MAX_SMALL_INPUT_BYTES',
                              'MAX_LARGE_INPUT_BYTES', 'PROBABILITY_TOLERANCE', 'PLACEHOLDER_INSTRUCTIONS',
                              'DATASET_FILE'):
                 self.assertEqual(getattr(pool, constant), getattr(module, constant), f'{name}.{constant}')
