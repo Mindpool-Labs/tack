@@ -58,6 +58,9 @@ pub struct DaemonConfig {
     pub idle_timeout: Option<Duration>,
     /// Optional loopback HTTP transport with bearer token.
     pub http: Option<crate::server::Config>,
+    /// Serve OIPS v1.0.0-draft decision responses: flat `status` with `label` or `reason`,
+    /// and neutral `signals` / `signal_question_id` next to the Bowline fields.
+    pub oips_v1: bool,
 }
 
 impl DaemonConfig {
@@ -67,6 +70,7 @@ impl DaemonConfig {
             queue_depth: DEFAULT_QUEUE_DEPTH,
             idle_timeout: Some(Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)),
             http: None,
+            oips_v1: false,
         }
     }
 
@@ -384,15 +388,71 @@ fn prepare_job<'a>(
     }
 }
 
+/// Rewrite a serialized Tack v1.0 outcome into the OIPS v1.0.0-draft shape in place.
+fn to_oips_v1(value: &mut serde_json::Value) {
+    let Some(outcome) = value.as_object_mut() else {
+        return;
+    };
+    if let Some(decisions) = outcome
+        .get_mut("decisions")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for decision in decisions.values_mut() {
+            let Some(decision) = decision.as_object_mut() else {
+                continue;
+            };
+            let Some(nested) = decision
+                .get("status")
+                .and_then(serde_json::Value::as_object)
+            else {
+                continue;
+            };
+            let detail = match nested.get("status").and_then(serde_json::Value::as_str) {
+                Some("selected") => "label",
+                Some("uncertain") => "reason",
+                _ => continue,
+            };
+            let Some(field) = nested.get(detail).cloned() else {
+                continue;
+            };
+            let status = nested["status"].clone();
+            decision.insert("status".to_owned(), status);
+            decision.insert(detail.to_owned(), field);
+        }
+    }
+    if let Some(signals) = outcome.get("bowline_signals").cloned() {
+        outcome.insert("signals".to_owned(), signals);
+        if let Some(question) = outcome.get("bowline_signal_question_id").cloned() {
+            outcome.insert("signal_question_id".to_owned(), question);
+        }
+    }
+}
+
+fn encode_outcome(outcome: &impl serde::Serialize, oips_v1: bool) -> Result<Vec<u8>, String> {
+    let encoded = if oips_v1 {
+        serde_json::to_value(outcome).and_then(|mut value| {
+            to_oips_v1(&mut value);
+            serde_json::to_vec(&value)
+        })
+    } else {
+        serde_json::to_vec(outcome)
+    };
+    encoded.map_err(|_| "cannot encode decision".to_owned())
+}
+
 fn execute_job(
     backend: &mut dyn DecisionBackend,
     prepared: Prepared<'_>,
+    oips_v1: bool,
 ) -> Result<Vec<u8>, String> {
-    let encoded = match prepared {
-        Prepared::Decide(prepared) => serde_json::to_vec(&prepared.run(backend).map_err(|e| e.0)?),
-        Prepared::Pack(prepared) => serde_json::to_vec(&prepared.run(backend).map_err(|e| e.0)?),
-    };
-    encoded.map_err(|_| "cannot encode decision".to_owned())
+    match prepared {
+        Prepared::Decide(prepared) => {
+            encode_outcome(&prepared.run(backend).map_err(|e| e.0)?, oips_v1)
+        }
+        Prepared::Pack(prepared) => {
+            encode_outcome(&prepared.run(backend).map_err(|e| e.0)?, oips_v1)
+        }
+    }
 }
 
 /// Validate first, then load weights only for a request that can run.
@@ -401,6 +461,7 @@ fn run_job(
     packs: &PackRegistry,
     stats: &Stats,
     work: Work,
+    oips_v1: bool,
 ) -> Result<Vec<u8>, String> {
     let prepared = prepare_job(&*backend, packs, work)?;
     if !backend.is_loaded() {
@@ -409,7 +470,7 @@ fn run_job(
             .map_err(|error| format!("cannot load model: {error}"))?;
         stats.loads.fetch_add(1, Ordering::SeqCst);
     }
-    execute_job(backend, prepared)
+    execute_job(backend, prepared, oips_v1)
 }
 
 type Ready = Result<(BackendIdentity, BTreeSet<String>), String>;
@@ -418,6 +479,7 @@ fn worker(
     factory: BackendFactory,
     packs: Vec<DecisionPackV1>,
     idle_timeout: Option<Duration>,
+    oips_v1: bool,
     jobs: std_mpsc::Receiver<Job>,
     stats: Arc<Stats>,
     ready: std_mpsc::SyncSender<Ready>,
@@ -473,7 +535,7 @@ fn worker(
             continue;
         }
         stats.in_flight.fetch_add(1, Ordering::SeqCst);
-        let result = run_job(backend.as_mut(), &registry, &stats, work);
+        let result = run_job(backend.as_mut(), &registry, &stats, work, oips_v1);
         stats.loaded.store(backend.is_loaded(), Ordering::SeqCst);
         stats.in_flight.fetch_sub(1, Ordering::SeqCst);
         let counter = if result.is_ok() {
@@ -723,9 +785,20 @@ fn start(
     let stats = Arc::new(Stats::default());
     let worker_stats = stats.clone();
     let idle_timeout = config.idle_timeout;
+    let oips_v1 = config.oips_v1;
     let worker = std::thread::Builder::new()
         .name("tackd-worker".into())
-        .spawn(move || worker(factory, packs, idle_timeout, queue, worker_stats, ready))?;
+        .spawn(move || {
+            worker(
+                factory,
+                packs,
+                idle_timeout,
+                oips_v1,
+                queue,
+                worker_stats,
+                ready,
+            )
+        })?;
     let (identity, ids) = match started.recv() {
         Ok(Ok(ready)) => ready,
         Ok(Err(error)) => {
@@ -882,5 +955,140 @@ pub fn spawn(
             let _ = thread.join();
             Err("tackd stopped during startup".into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pack_runner::{DecideOutcome, PackOutcome};
+    use serde_json::json;
+    use tack_core::{BowlineSignal, DecisionResult, DecisionStatus, UncertainReason};
+
+    fn decision(status: DecisionStatus) -> DecisionResult {
+        DecisionResult {
+            status,
+            probabilities: BTreeMap::from([("a".to_owned(), 0.75), ("b".to_owned(), 0.25)]),
+            top_probability: 0.75,
+            margin: 0.5,
+            expected_score: None,
+        }
+    }
+
+    fn decisions() -> BTreeMap<String, DecisionResult> {
+        BTreeMap::from([
+            (
+                "cause".to_owned(),
+                decision(DecisionStatus::Selected { label: "a".into() }),
+            ),
+            (
+                "risk".to_owned(),
+                decision(DecisionStatus::Uncertain {
+                    reason: UncertainReason::BelowMargin,
+                }),
+            ),
+        ])
+    }
+
+    fn pack_outcome() -> PackOutcome {
+        PackOutcome {
+            pack_id: "triage".into(),
+            pack_sha256: "00".repeat(32),
+            calibrated: true,
+            model_identity_sha256: "11".repeat(32),
+            controls: BTreeMap::from([
+                ("cause".to_owned(), ConfidenceControls::default()),
+                ("risk".to_owned(), ConfidenceControls::default()),
+            ]),
+            decisions: decisions(),
+            bowline_signals: Some(vec![BowlineSignal::TestFailed]),
+            bowline_signal_question_id: Some("cause".into()),
+        }
+    }
+
+    fn encoded(outcome: &impl serde::Serialize, oips_v1: bool) -> serde_json::Value {
+        serde_json::from_slice(&encode_outcome(outcome, oips_v1).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn default_encoding_is_unchanged() {
+        let outcome = pack_outcome();
+        let bytes = encode_outcome(&outcome, false).unwrap();
+        assert_eq!(bytes, serde_json::to_vec(&outcome).unwrap());
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            value["decisions"]["cause"]["status"],
+            json!({"status": "selected", "label": "a"})
+        );
+        assert_eq!(
+            value["decisions"]["risk"]["status"],
+            json!({"status": "uncertain", "reason": "below_margin"})
+        );
+        assert!(value["decisions"]["cause"].get("label").is_none());
+        assert!(value["decisions"]["risk"].get("reason").is_none());
+        assert_eq!(value["bowline_signals"], json!(["test-failed"]));
+        assert_eq!(value["bowline_signal_question_id"], json!("cause"));
+        assert!(value.get("signals").is_none());
+        assert!(value.get("signal_question_id").is_none());
+    }
+
+    #[test]
+    fn oips_v1_flattens_selected_status() {
+        let value = encoded(&pack_outcome(), true);
+        let cause = &value["decisions"]["cause"];
+        assert_eq!(cause["status"], json!("selected"));
+        assert_eq!(cause["label"], json!("a"));
+        assert!(cause.get("reason").is_none());
+        assert_eq!(cause["top_probability"], json!(0.75));
+    }
+
+    #[test]
+    fn oips_v1_flattens_uncertain_status() {
+        let value = encoded(&pack_outcome(), true);
+        let risk = &value["decisions"]["risk"];
+        assert_eq!(risk["status"], json!("uncertain"));
+        assert_eq!(risk["reason"], json!("below_margin"));
+        assert!(risk.get("label").is_none());
+    }
+
+    #[test]
+    fn oips_v1_emits_neutral_signals() {
+        let value = encoded(&pack_outcome(), true);
+        assert_eq!(value["signals"], json!(["test-failed"]));
+        assert_eq!(value["signal_question_id"], json!("cause"));
+        assert_eq!(value["bowline_signals"], json!(["test-failed"]));
+        assert_eq!(value["bowline_signal_question_id"], json!("cause"));
+    }
+
+    #[test]
+    fn oips_v1_omits_signals_without_bowline_signals() {
+        let mut outcome = pack_outcome();
+        outcome.bowline_signals = None;
+        outcome.bowline_signal_question_id = None;
+        let value = encoded(&outcome, true);
+        assert!(value.get("signals").is_none());
+        assert!(value.get("signal_question_id").is_none());
+        assert_eq!(value["decisions"]["cause"]["status"], json!("selected"));
+    }
+
+    #[test]
+    fn oips_v1_flattens_decide_outcome() {
+        let outcome = DecideOutcome {
+            calibrated: true,
+            model_identity_sha256: "11".repeat(32),
+            controls: BTreeMap::new(),
+            decisions: decisions(),
+        };
+        let value = encoded(&outcome, true);
+        assert_eq!(value["decisions"]["cause"]["status"], json!("selected"));
+        assert_eq!(value["decisions"]["cause"]["label"], json!("a"));
+        assert_eq!(value["decisions"]["risk"]["status"], json!("uncertain"));
+        assert_eq!(value["decisions"]["risk"]["reason"], json!("below_margin"));
+        assert!(value.get("signals").is_none());
+    }
+
+    #[test]
+    fn oips_v1_defaults_off() {
+        assert!(!DaemonConfig::new("/tmp/tackd.sock").oips_v1);
     }
 }
