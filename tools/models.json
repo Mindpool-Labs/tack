@@ -278,6 +278,45 @@
         "index_total_size": 8045591552,
         "tensor_payload_size": 8044936192
       }
+    },
+    "gemma-4-e4b-it": {
+      "files": {
+        "README.md": {
+          "role": "metadata",
+          "sha256": "b21e4f69614ccd77baa2f3797d05311040dee07b989cb9f0d25111aa4b605b2c",
+          "size": 27956
+        },
+        "config.json": {
+          "role": "metadata",
+          "sha256": "33b10c02df3c2e8536cf323d29d53262aaa2f4d11dbe19bc729373fbe90295d4",
+          "size": 5145
+        },
+        "generation_config.json": {
+          "role": "metadata",
+          "sha256": "d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de",
+          "size": 208
+        },
+        "model.safetensors": {
+          "role": "weights",
+          "sha256": "cfbd3d2f1cd71bd471c37fe2bf8546d5028d41e5736f64e1ca6c6b8893125503",
+          "size": 15992595884
+        },
+        "tokenizer.json": {
+          "role": "metadata",
+          "sha256": "91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc",
+          "size": 32156428
+        },
+        "tokenizer_config.json": {
+          "role": "metadata",
+          "sha256": "9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633",
+          "size": 3082
+        }
+      },
+      "license": "Apache-2.0",
+      "license_evidence": "README.md",
+      "model_type": "gemma4",
+      "repository": "google/gemma-4-E4B-it",
+      "revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c"
     }
   },
   "version": 1

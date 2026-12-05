@@ -159,7 +159,12 @@ def worker(task_path):
     model = AutoModelForCausalLM.from_pretrained(
         task['folder'], local_files_only=True, trust_remote_code=False,
         use_safetensors=True, dtype=torch.float32,
-        attn_implementation='eager').to(device)
+        attn_implementation='eager')
+    if getattr(getattr(model, 'config', None), 'model_type', None) == 'gemma4' and hasattr(model, 'model'):
+        for tower in ('vision_tower', 'audio_tower', 'embed_vision', 'embed_audio'):
+            if hasattr(model.model, tower):
+                setattr(model.model, tower, None)
+    model = model.to(device)
     require(all(parameter.dtype is torch.float32 for parameter in model.parameters()),
             'base model parameters must use f32')
     model.config.use_cache = False

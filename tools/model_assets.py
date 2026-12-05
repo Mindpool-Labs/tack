@@ -18,7 +18,7 @@ MODEL_TYPES = ("qwen3", "llama", "gemma4")
 METADATA_LIMIT = 40_000_000
 INDEX_LIMIT = 1_048_576
 SHARD_LIMIT = 4_000_000_000
-WEIGHTS_TOTAL_LIMIT = 12_000_000_000
+WEIGHTS_TOTAL_LIMIT = 20_000_000_000
 REQUIRED_METADATA = {
     "README.md", "config.json", "generation_config.json", "tokenizer.json",
     "tokenizer_config.json",
