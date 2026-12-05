@@ -221,7 +221,7 @@ class PoolTests(unittest.TestCase):
     def test_every_earlier_generator_is_covered(self):
         """A new pool or suite generator in the tree must join EARLIER_TOOLS before this test passes."""
         found = {path.stem for pattern in ('build_qualification_pool*.py', 'build_developer_suite*.py')
-                 for path in TOOLS.glob(pattern)} - {'build_qualification_pool_v10'}
+                 for path in TOOLS.glob(pattern)} - {'build_qualification_pool_v10', 'build_qualification_pool_v11'}
         self.assertEqual(found, set(EARLIER_TOOLS))
         self.assertFalse((TOOLS / 'build_qualification_pool.py').exists())
         self.assertFalse((TOOLS / 'build_qualification_pool_v1.py').exists())
