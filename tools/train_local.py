@@ -142,6 +142,29 @@ def marker_choice_loss(logits, answers):
     return -(weights * log_probs).sum()
 
 
+def marker_choice_pair_consistency(logits_a, answers_a, logits_b, answers_b):
+    """Symmetric Jensen-Shannon divergence between two option-order views aligned by label_id."""
+    import torch
+    require(logits_a.ndim == 1 and logits_b.ndim == 1,
+            'marker pair consistency needs two 1D logit vectors')
+    by_label_a = {answer['label_id']: answer['ids'][0] for answer in answers_a}
+    by_label_b = {answer['label_id']: answer['ids'][0] for answer in answers_b}
+    require(set(by_label_a) == set(by_label_b) and len(by_label_a) >= 2,
+            'option-order pair must share the same label set')
+    labels = sorted(by_label_a)
+    aligned_a = torch.stack([logits_a[by_label_a[label]] for label in labels])
+    aligned_b = torch.stack([logits_b[by_label_b[label]] for label in labels])
+    log_p_a = torch.nn.functional.log_softmax(aligned_a, dim=0)
+    log_p_b = torch.nn.functional.log_softmax(aligned_b, dim=0)
+    p_a = torch.exp(log_p_a)
+    p_b = torch.exp(log_p_b)
+    mean_p = torch.clamp(0.5 * (p_a + p_b), min=1e-7)
+    log_mean = torch.log(mean_p)
+    kl_a = (p_a * (log_p_a - log_mean)).sum()
+    kl_b = (p_b * (log_p_b - log_mean)).sum()
+    return 0.5 * (kl_a + kl_b)
+
+
 def validate_public_answers(answers):
     require(isinstance(answers, list) and bool(answers),
             'public answer-token example needs answers')
@@ -215,22 +238,42 @@ def sequence_nll(logits, prompt_length, answer_ids):
 
 def train_loop(model, examples, steps, learning_rate, seed,
                objective=ANSWER_TOKEN_OBJECTIVE, gradient_checkpointing=False,
-               second_epoch_views=None):
+               second_epoch_views=None, cosine_min_lr_ratio=None,
+               order_consistency_weight=0.0):
     import torch
     validate_objective(objective)
     require(bool(examples) and 1 <= steps <= 10_000, 'training needs examples and 1..10000 steps')
     require(math.isfinite(learning_rate) and 0 < learning_rate <= 0.1, 'invalid learning rate')
     require(type(gradient_checkpointing) is bool,
             'gradient_checkpointing must be a boolean')
+    if cosine_min_lr_ratio is not None:
+        require(isinstance(cosine_min_lr_ratio, (int, float)) and
+                not isinstance(cosine_min_lr_ratio, bool) and
+                math.isfinite(cosine_min_lr_ratio) and 0 < cosine_min_lr_ratio <= 1.0,
+                'cosine_min_lr_ratio must be finite and within (0, 1]')
+    require(isinstance(order_consistency_weight, (int, float)) and
+            not isinstance(order_consistency_weight, bool) and
+            math.isfinite(order_consistency_weight) and order_consistency_weight >= 0.0,
+            'order_consistency_weight must be a finite nonnegative number')
     candidate_distribution = objective == CANDIDATE_DISTRIBUTION_OBJECTIVE
     mixed_objective = objective == PUBLIC_ANSWER_SYNTHETIC_CANDIDATE_OBJECTIVE
     marker_choice = objective == MARKER_CHOICE_OBJECTIVE
+    if order_consistency_weight > 0.0:
+        require(marker_choice, 'order_consistency_weight requires the marker-choice objective')
     if candidate_distribution:
         validate_candidate_examples(examples)
     elif mixed_objective:
         validate_mixed_examples(examples)
     elif marker_choice:
         validate_marker_examples(examples)
+    order_groups = {}
+    if order_consistency_weight > 0.0:
+        for example in examples:
+            group = example.get('order_group')
+            if isinstance(group, str) and group:
+                order_groups.setdefault(group, []).append(example)
+        order_groups = {group: members for group, members in order_groups.items()
+                        if len(members) >= 2}
     schedule = second_by_id = None
     if second_epoch_views is not None:
         import public_order_epochs
@@ -283,6 +326,13 @@ def train_loop(model, examples, steps, learning_rate, seed,
                 require(all(answer['ids'][0] < vocab_size for answer in example['answers']),
                         'marker token ID exceeds the model vocabulary')
     for step in range(steps):
+        if cosine_min_lr_ratio is not None:
+            progress = step / max(1, steps - 1)
+            step_lr = learning_rate * (
+                cosine_min_lr_ratio + 0.5 * (1.0 - cosine_min_lr_ratio) * (1.0 + math.cos(math.pi * progress))
+            )
+            for group in optimizer.param_groups:
+                group['lr'] = step_lr
         if schedule is None:
             if step % len(order) == 0:
                 randomizer.shuffle(order)
@@ -299,7 +349,19 @@ def train_loop(model, examples, steps, learning_rate, seed,
             tokens = torch.tensor([example['prompt_ids']], dtype=torch.long, device=device)
             logits = model(input_ids=tokens, use_cache=False,
                            logits_to_keep=1).logits[0, -1, :].float()
-            loss = marker_choice_loss(logits, example['answers'])
+            group_key = example.get('order_group') if order_consistency_weight > 0.0 else None
+            peers = [m for m in order_groups.get(group_key, ()) if m['case_id'] != example['case_id']] if group_key else ()
+            if peers:
+                twin = randomizer.choice(peers)
+                twin_tokens = torch.tensor([twin['prompt_ids']], dtype=torch.long, device=device)
+                twin_logits = model(input_ids=twin_tokens, use_cache=False,
+                                    logits_to_keep=1).logits[0, -1, :].float()
+                loss_a = marker_choice_loss(logits, example['answers'])
+                loss_b = marker_choice_loss(twin_logits, twin['answers'])
+                js_loss = marker_choice_pair_consistency(logits, example['answers'], twin_logits, twin['answers'])
+                loss = 0.5 * (loss_a + loss_b) + float(order_consistency_weight) * js_loss
+            else:
+                loss = marker_choice_loss(logits, example['answers'])
             require(bool(torch.isfinite(loss)), 'nonfinite marker training loss')
             loss.backward()
             question_loss = float(loss.detach())

@@ -62,6 +62,10 @@ def _validate_task(task):
     require(isinstance(task, dict), 'adapter worker task must be an object')
     if 'second_epoch_views' in task:
         expected.add('second_epoch_views')
+    if 'cosine_min_lr_ratio' in task:
+        expected.add('cosine_min_lr_ratio')
+    if 'order_consistency_weight' in task:
+        expected.add('order_consistency_weight')
     require(set(task) == expected,
             'adapter worker task has invalid fields')
     require(type(task['steps']) is int and 1 <= task['steps'] <= 10_000,
@@ -187,6 +191,8 @@ def worker(task_path):
         model, task['examples'], task['steps'], task['learning_rate'], task['seed'],
         objective=task['objective'],
         gradient_checkpointing=task['gradient_checkpointing'],
+        cosine_min_lr_ratio=task.get('cosine_min_lr_ratio'),
+        order_consistency_weight=task.get('order_consistency_weight', 0.0),
         **({'second_epoch_views': task['second_epoch_views']}
            if schedule_binding is not None else {}))
     require(_schedule_binding(task) == schedule_binding,

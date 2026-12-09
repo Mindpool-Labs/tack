@@ -846,5 +846,52 @@ class NativeMarkerTests(unittest.TestCase):
                                                  adapter)
 
 
+@unittest.skipUnless(TRAINING_AVAILABLE, f'training dependencies unavailable: {TRAINING_IMPORT_ERROR}')
+class MarkerOrderConsistencyTests(unittest.TestCase):
+    def test_pair_consistency_zero_when_label_aligned_probabilities_match(self):
+        import torch
+
+        logits_a = torch.zeros(200, dtype=torch.float32, requires_grad=True)
+        logits_b = torch.zeros(200, dtype=torch.float32, requires_grad=True)
+        with torch.no_grad():
+            # View A: build=165 (2.0), test=166 (-1.0); View B reversed: test=165 (-1.0), build=166 (2.0)
+            logits_a[165], logits_a[166] = 2.0, -1.0
+            logits_b[165], logits_b[166] = -1.0, 2.0
+        answers_a = [
+            {'label_id': 'build', 'ids': [165], 'weight': 1.0},
+            {'label_id': 'test', 'ids': [166], 'weight': 0.0},
+        ]
+        answers_b = [
+            {'label_id': 'test', 'ids': [165], 'weight': 0.0},
+            {'label_id': 'build', 'ids': [166], 'weight': 1.0},
+        ]
+        js = train_local.marker_choice_pair_consistency(logits_a, answers_a, logits_b, answers_b)
+        self.assertAlmostEqual(float(js.detach()), 0.0, places=6)
+
+    def test_pair_consistency_positive_and_symmetric_when_views_disagree(self):
+        import torch
+
+        logits_a = torch.zeros(200, dtype=torch.float32, requires_grad=True)
+        logits_b = torch.zeros(200, dtype=torch.float32, requires_grad=True)
+        with torch.no_grad():
+            logits_a[165], logits_a[166] = 2.0, -1.0
+            logits_b[165], logits_b[166] = 2.0, -1.0  # reversed labels => opposite prediction
+        answers_a = [
+            {'label_id': 'build', 'ids': [165], 'weight': 1.0},
+            {'label_id': 'test', 'ids': [166], 'weight': 0.0},
+        ]
+        answers_b = [
+            {'label_id': 'test', 'ids': [165], 'weight': 0.0},
+            {'label_id': 'build', 'ids': [166], 'weight': 1.0},
+        ]
+        js_ab = train_local.marker_choice_pair_consistency(logits_a, answers_a, logits_b, answers_b)
+        js_ba = train_local.marker_choice_pair_consistency(logits_b, answers_b, logits_a, answers_a)
+        self.assertGreater(float(js_ab.detach()), 0.3)
+        self.assertAlmostEqual(float(js_ab.detach()), float(js_ba.detach()), places=6)
+        js_ab.backward()
+        self.assertTrue(bool(torch.isfinite(logits_a.grad).all()))
+        self.assertTrue(bool(torch.isfinite(logits_b.grad).all()))
+
+
 if __name__ == '__main__':
     unittest.main()
