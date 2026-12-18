@@ -1,5 +1,7 @@
 //! Draft decision contracts and evaluation data checks. No inference backend yet.
 
+mod advisory;
+pub use advisory::PackAuthority;
 mod calibration;
 mod calibration_binding;
 mod contract;

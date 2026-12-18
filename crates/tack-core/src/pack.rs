@@ -106,6 +106,10 @@ pub struct DecisionPackV1 {
     pub pack_id: String,
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<crate::PackAuthority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_identity_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibration_fit_sha256: Option<String>,
@@ -166,6 +170,7 @@ impl DecisionPackV1 {
         for controls in self.default_controls.values() {
             controls.validate()?;
         }
+        self.validate_advisory_manifest()?;
         if let Some(map) = &self.bowline_signal_map {
             map.validate(&self.questions)?;
         }
@@ -186,6 +191,7 @@ impl DecisionPackV1 {
         caller_controls: Option<&BTreeMap<String, ConfidenceControls>>,
     ) -> Result<DecisionInput, ValidationError> {
         self.validate()?;
+        self.validate_advisory_state(&state)?;
         let mut controls = self.default_controls.clone();
         if let Some(overrides) = caller_controls {
             for (id, caller) in overrides {
@@ -216,16 +222,23 @@ impl DecisionPackV1 {
         &self,
         decisions: &BTreeMap<String, DecisionResult>,
     ) -> Result<Option<Vec<BowlineSignal>>, ValidationError> {
+        self.validate_advisory_manifest()?;
         match &self.bowline_signal_map {
             Some(map) => map.project(decisions).map(Some),
             None => Ok(None),
         }
     }
 
-    /// Canonical SHA-256 digest over the validated pack JSON.
+    /// Canonical SHA-256 digest over the validated pack JSON excluding the digest itself.
     pub fn digest(&self) -> Result<String, ValidationError> {
         self.validate()?;
-        let bytes = serde_json::to_vec(self)
+        self.manifest_digest()
+    }
+
+    pub(crate) fn manifest_digest(&self) -> Result<String, ValidationError> {
+        let mut manifest = self.clone();
+        manifest.manifest_sha256 = None;
+        let bytes = serde_json::to_vec(&manifest)
             .map_err(|_| ValidationError("decision pack cannot be serialized".into()))?;
         let mut hasher = Sha256::new();
         hasher.update(b"tack.decision.pack.v1\0");

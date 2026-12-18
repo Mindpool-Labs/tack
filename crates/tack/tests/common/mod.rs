@@ -34,6 +34,7 @@ pub struct MockBackend {
     pub fitted: Option<ConfidenceControls>,
     /// Ignore the supplied controls and always select the top label (misbehaving backend).
     pub ignore_controls: bool,
+    pub scripted_status: Option<tack_core::DecisionStatus>,
     pub delay: Duration,
     pub stats: Arc<MockStats>,
     loaded: bool,
@@ -51,6 +52,7 @@ impl MockBackend {
             },
             fitted: None,
             ignore_controls: false,
+            scripted_status: None,
             delay: Duration::ZERO,
             stats,
             loaded: false,
@@ -170,7 +172,16 @@ impl DecisionBackend for MockBackend {
                 } else {
                     input.controls[id].clone()
                 };
-                Ok((id.clone(), tack_core::decide(question, &answer, &controls)?))
+                let mut result = tack_core::decide(question, &answer, &controls)?;
+                if let Some(status) = &self.scripted_status {
+                    if let tack_core::DecisionStatus::Selected { label } = status {
+                        for (key, p) in &mut result.probabilities {
+                            *p = if key == label { 1.0 } else { 0.0 };
+                        }
+                    }
+                    result.status = status.clone();
+                }
+                Ok((id.clone(), result))
             })
             .collect();
         self.stats.active.fetch_sub(1, Ordering::SeqCst);

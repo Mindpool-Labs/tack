@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "pack_id": "interrupt-triage-v1",
+  "description": "Classify an event for observation only.",
+  "authority": "observe_only",
+  "allow_uncalibrated": true,
+  "default_controls": {
+    "triage": {
+      "minimum_top_probability": 0.8,
+      "minimum_margin": 0.2
+    }
+  },
+  "questions": {
+    "triage": {
+      "type": "choice",
+      "instructions": "Use the event source, exit class, consecutive failures and any guard reason to classify the event. A classification grants no permission to act.",
+      "options": [
+        {
+          "id": "retry_candidate",
+          "description": "The event appears transient."
+        },
+        {
+          "id": "review_candidate",
+          "description": "The event suggests a persistent problem that needs review."
+        },
+        {
+          "id": "critical_signal",
+          "description": "The event indicates a serious risk or a policy violation."
+        }
+      ]
+    }
+  },
+  "manifest_sha256": "53751f8a3d50a5090c60ff6d1070caa785b39cd9e0c170795a08ff0df6e762f2"
+}

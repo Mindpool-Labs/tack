@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "pack_id": "compaction-advisory-v1",
+  "description": "Estimate context pressure for observation only.",
+  "authority": "observe_only",
+  "allow_uncalibrated": true,
+  "default_controls": {
+    "compaction": {
+      "minimum_top_probability": 0.8,
+      "minimum_margin": 0.2
+    }
+  },
+  "questions": {
+    "compaction": {
+      "type": "choice",
+      "instructions": "Use context fill in parts per million, turns since compaction, recent errors, tool turns and stage to assess whether compaction could help.",
+      "options": [
+        {
+          "id": "compact_recommended",
+          "description": "Context pressure suggests that compaction could help."
+        },
+        {
+          "id": "defer",
+          "description": "The current context has enough space or compaction was recent."
+        }
+      ]
+    }
+  },
+  "manifest_sha256": "aa9673531254a58bb5e5f7d064ebffaa8e03aa337bfca10a45a34b80e2bd0b52"
+}

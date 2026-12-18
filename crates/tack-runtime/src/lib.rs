@@ -7,8 +7,59 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
-use tack_core::{Question, Request, ValidationError};
+use tack_core::{
+    Answer, DecisionInput, DecisionResult, DecisionStatus, Question, Request, UncertainReason,
+    ValidationError,
+};
 use tokenizers::Tokenizer;
+
+/// Recompute each backend decision under the effective controls. A backend `Uncertain`
+/// stays `Uncertain`; a backend `Selected` that fails the controls becomes `Uncertain`.
+pub fn enforce_controls(
+    input: &DecisionInput,
+    raw: BTreeMap<String, DecisionResult>,
+) -> Result<BTreeMap<String, DecisionResult>, ValidationError> {
+    input.validate()?;
+    if !raw.keys().eq(input.request.questions.keys()) {
+        return Err(error("backend decisions must exactly match question IDs"));
+    }
+    raw.into_iter()
+        .map(|(id, result)| {
+            if let DecisionStatus::Selected { label } = &result.status {
+                if !result.probabilities.contains_key(label) {
+                    return Err(error("backend selected an unknown label"));
+                }
+            }
+            let abstained = matches!(
+                result.status,
+                DecisionStatus::Uncertain {
+                    reason: UncertainReason::CallerAbstained
+                }
+            );
+            let answer = Answer {
+                probabilities: result.probabilities.clone(),
+                abstained,
+            };
+            let checked =
+                tack_core::decide(&input.request.questions[&id], &answer, &input.controls[&id])?;
+            let enforced = match (&result.status, &checked.status) {
+                (DecisionStatus::Uncertain { .. }, _) => DecisionResult {
+                    status: result.status.clone(),
+                    ..checked
+                },
+                (DecisionStatus::Selected { label }, DecisionStatus::Selected { label: top })
+                    if label != top =>
+                {
+                    return Err(error(
+                        "backend selected a label that is not the top probability",
+                    ))
+                }
+                _ => checked,
+            };
+            Ok((id, enforced))
+        })
+        .collect()
+}
 
 mod adapter;
 pub use adapter::AdapterConfig;

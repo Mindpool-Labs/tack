@@ -12,10 +12,10 @@ use std::path::Path;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tack_core::{
-    Answer, BowlineSignal, CalibrationModel, ConfidenceControls, DecisionInput, DecisionPackV1,
-    DecisionResult, DecisionStatus, Question, Request, UncertainReason, ValidationError,
-    MAX_PACK_BYTES,
+    BowlineSignal, CalibrationModel, ConfidenceControls, DecisionInput, DecisionPackV1,
+    DecisionResult, DecisionStatus, Question, Request, ValidationError, MAX_PACK_BYTES,
 };
+use tack_runtime::enforce_controls;
 
 /// Reference pack that backs the `triage_failed_check` convenience tool.
 pub const TRIAGE_PACK_ID: &str = "triage-ci-v1";
@@ -276,48 +276,6 @@ fn apply_fitted_floor(
         }
     }
     input.validate()
-}
-
-/// Recompute each backend decision under the effective controls. A backend `Uncertain`
-/// stays `Uncertain`; a backend `Selected` that fails the controls becomes `Uncertain`.
-fn enforce_controls(
-    input: &DecisionInput,
-    raw: BTreeMap<String, DecisionResult>,
-) -> Result<BTreeMap<String, DecisionResult>, ValidationError> {
-    if !raw.keys().eq(input.request.questions.keys()) {
-        return Err(invalid("backend decisions must exactly match question IDs"));
-    }
-    raw.into_iter()
-        .map(|(id, result)| {
-            let abstained = matches!(
-                result.status,
-                DecisionStatus::Uncertain {
-                    reason: UncertainReason::CallerAbstained
-                }
-            );
-            let answer = Answer {
-                probabilities: result.probabilities.clone(),
-                abstained,
-            };
-            let checked =
-                tack_core::decide(&input.request.questions[&id], &answer, &input.controls[&id])?;
-            let enforced = match (&result.status, &checked.status) {
-                (DecisionStatus::Uncertain { .. }, _) => DecisionResult {
-                    status: result.status.clone(),
-                    ..checked
-                },
-                (DecisionStatus::Selected { label }, DecisionStatus::Selected { label: top })
-                    if label != top =>
-                {
-                    return Err(invalid(
-                        "backend selected a label that is not the top probability",
-                    ))
-                }
-                _ => checked,
-            };
-            Ok((id, enforced))
-        })
-        .collect()
 }
 
 /// Result of a pack run. Contains typed decisions only, never the request state.

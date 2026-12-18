@@ -411,3 +411,58 @@ fn accepted_fit_read_rejects_symlinks_and_fifos_without_blocking() {
         .0
         .contains("exceeds 1 MiB"));
 }
+
+#[test]
+fn advisory_outputs_change_only_decisions() {
+    use serde_json::json;
+    use UncertainReason::*;
+    for (raw, state, labels) in [
+        (
+            include_str!("../../../packs/compaction-advisory-v1.json"),
+            json!({"context_fill_ppm":900000,"turns_since_last_compaction":8,"recent_error_count":0,"recent_tool_turns":3,"stage_code":"efficient"}),
+            vec!["compact_recommended", "defer"],
+        ),
+        (
+            include_str!("../../../packs/interrupt-triage-v1.json"),
+            json!({"event_source_code":"tool_cmd","exit_class_code":"timeout","consecutive_failures":1}),
+            vec!["retry_candidate", "review_candidate", "critical_signal"],
+        ),
+    ] {
+        let mut backend = MockBackend::uncalibrated(Arc::default());
+        let pack = DecisionPackV1::from_json_str(raw).unwrap();
+        let (id, question) = pack.questions.first_key_value().unwrap();
+        assert_eq!(question.labels(), labels);
+        let loaded = bind_pack(pack.clone(), &backend.identity).unwrap();
+        assert!(prepare_pack(&backend, &loaded, json!({"stderr":"text"}), None).is_err());
+        assert_eq!(backend.stats.decides.load(Ordering::SeqCst), 0);
+        let selected = labels.into_iter().map(|label| DecisionStatus::Selected {
+            label: label.into(),
+        });
+        let uncertain = [
+            CallerAbstained,
+            TiedTopLabels,
+            BelowProbability,
+            BelowMargin,
+        ]
+        .into_iter()
+        .map(|reason| DecisionStatus::Uncertain { reason });
+        for status in selected.chain(uncertain) {
+            backend.scripted_status = Some(status.clone());
+            let outcome = run_pack(&mut backend, &loaded, state.clone(), None).unwrap();
+            assert_eq!(outcome.decisions[id].status, status);
+            assert!(!backend.identity.quality_accepted());
+            // The complete non-decision response is constant. No routing signals,
+            // billing, compaction dispatch or interrupt commands cross this boundary.
+            let mut wire = serde_json::to_value(outcome).unwrap();
+            wire.as_object_mut().unwrap().remove("decisions").unwrap();
+            assert_eq!(
+                wire,
+                json!({"pack_id":pack.pack_id,"pack_sha256":pack.digest().unwrap(),"model_identity_sha256":MODEL,"calibrated":false,"controls":pack.default_controls})
+            );
+        }
+        backend.scripted_status = Some(DecisionStatus::Selected {
+            label: "write".into(),
+        });
+        assert!(run_pack(&mut backend, &loaded, state, None).is_err());
+    }
+}
